@@ -79,7 +79,7 @@ html[data-wfx-wx='sleet'] [data-wfx-pill]::before {
   display: none;
 }
 
-/* Dendritic 60-degree crystals + hoarfrost corners on frosted pills */
+/* Dendritic 60-degree crystals + FFT-seeded per-element corner composition */
 html[data-wfx-frost='on'] .wfx-pill::after,
 html[data-wfx-frost='on'] [data-wfx-pill]::after {
   content: '';
@@ -89,16 +89,21 @@ html[data-wfx-frost='on'] [data-wfx-pill]::after {
   overflow: hidden;
   pointer-events: none;
   z-index: 2;
-  opacity: var(--wfx-frost-corner-op, 0);
+  opacity: calc(var(--wfx-frost-corner-op, 0) * var(--wfx-el-op, 1));
   background-image:
-    var(--wfx-frost-top-url, none),
-    var(--wfx-frost-tl-url, none),
-    var(--wfx-frost-tr-url, none),
-    var(--wfx-frost-bl-url, none),
-    var(--wfx-frost-br-url, none);
-  background-position: top left, top left, top right, bottom left, bottom right;
+    var(--wfx-el-frost-top, var(--wfx-frost-top-url, none)),
+    var(--wfx-el-frost-tl, var(--wfx-frost-tl-url, none)),
+    var(--wfx-el-frost-tr, var(--wfx-frost-tr-url, none)),
+    var(--wfx-el-frost-bl, var(--wfx-frost-bl-url, none)),
+    var(--wfx-el-frost-br, var(--wfx-frost-br-url, none));
+  background-position: var(--wfx-el-top-x, 0px) top, top left, top right, bottom left, bottom right;
   background-repeat: repeat-x, no-repeat, no-repeat, no-repeat, no-repeat;
-  background-size: 256px 32px, 140px 95px, 140px 95px, 140px 95px, 140px 95px;
+  background-size:
+    256px 32px,
+    var(--wfx-el-tl-w, 140px) var(--wfx-el-tl-h, 95px),
+    var(--wfx-el-tr-w, 140px) var(--wfx-el-tr-h, 95px),
+    var(--wfx-el-bl-w, 140px) var(--wfx-el-bl-h, 95px),
+    var(--wfx-el-br-w, 140px) var(--wfx-el-br-h, 95px);
   transition: opacity 0.45s ease;
 }
 
@@ -116,26 +121,32 @@ html[data-wfx-frost='on'] [data-wfx-surface]::after {
   overflow: hidden;
   pointer-events: none;
   z-index: 2;
-  opacity: var(--wfx-frost-corner-op, 0);
+  opacity: calc(var(--wfx-frost-corner-op, 0) * var(--wfx-el-op, 1));
   box-shadow:
     inset 0 0 0 1px rgba(186, 230, 253, 0.22),
     inset 0 1px 0 rgba(224, 242, 254, 0.5);
   background-image:
     var(--wfx-snow-tile-url, none),
-    var(--wfx-frost-top-url, none),
-    var(--wfx-frost-tl-url, none),
-    var(--wfx-frost-tr-url, none),
-    var(--wfx-frost-bl-url, none),
-    var(--wfx-frost-br-url, none);
-  background-position: top left, top left, top left, top right, bottom left, bottom right;
+    var(--wfx-el-frost-top, var(--wfx-frost-top-url, none)),
+    var(--wfx-el-frost-tl, var(--wfx-frost-tl-url, none)),
+    var(--wfx-el-frost-tr, var(--wfx-frost-tr-url, none)),
+    var(--wfx-el-frost-bl, var(--wfx-frost-bl-url, none)),
+    var(--wfx-el-frost-br, var(--wfx-frost-br-url, none));
+  background-position:
+    var(--wfx-el-snow-x, 0px) top,
+    var(--wfx-el-top-x, 0px) top,
+    top left,
+    top right,
+    bottom left,
+    bottom right;
   background-repeat: repeat-x, repeat-x, no-repeat, no-repeat, no-repeat, no-repeat;
   background-size:
     256px var(--wfx-frost-cap-h, 10px),
     256px 34px,
-    150px 102px,
-    150px 102px,
-    150px 102px,
-    150px 102px;
+    var(--wfx-el-tl-w, 150px) var(--wfx-el-tl-h, 102px),
+    var(--wfx-el-tr-w, 150px) var(--wfx-el-tr-h, 102px),
+    var(--wfx-el-bl-w, 150px) var(--wfx-el-bl-h, 102px),
+    var(--wfx-el-br-w, 150px) var(--wfx-el-br-h, 102px);
   transition: opacity 0.45s ease;
 }
 
@@ -220,12 +231,17 @@ html[data-wfx-wx='haze'] [data-wfx-header] {
   z-index: 4;
   opacity: var(--wfx-s-frost-op, 0.52);
   background-image:
+    var(--wfx-s-frost-tl, none),
     var(--wfx-s-frost-tr, none),
     var(--wfx-s-frost-bl, none),
     var(--wfx-s-frost-top, none);
-  background-repeat: no-repeat, no-repeat, repeat-x;
-  background-position: top right, bottom left, top left;
-  background-size: 132px 92px, 132px 92px, 300px 38px;
+  background-repeat: no-repeat, no-repeat, no-repeat, repeat-x;
+  background-position: top left, top right, bottom left, var(--wfx-s-top-x, 0px) top;
+  background-size:
+    var(--wfx-s-tl-w, 100px) var(--wfx-s-tl-h, 72px),
+    var(--wfx-s-tr-w, 132px) var(--wfx-s-tr-h, 92px),
+    var(--wfx-s-bl-w, 132px) var(--wfx-s-bl-h, 92px),
+    300px 38px;
 }
 
 .wfx-temp-frost[data-wfx-temp-frost='3'],
@@ -546,13 +562,13 @@ html[data-wfx-event] [data-wfx-header]::after {
 .wfx-basin-btn {
   border: 0;
   border-radius: 9999px;
-  background: #d4a746;
+  background: #38bdf8;
   padding: 4px 12px;
   font-size: 10px;
   font-weight: 800;
   text-transform: uppercase;
   letter-spacing: 0.14em;
-  color: #111916;
+  color: #06131f;
   cursor: pointer;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
   transition: transform 0.15s ease, opacity 0.15s ease;

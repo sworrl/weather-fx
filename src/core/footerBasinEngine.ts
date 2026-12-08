@@ -1,5 +1,6 @@
 import type { PowerLevel } from './frostGenerator';
 import type { Season } from './seasonalTheme';
+import { generateTurbulenceSeries1D } from './spectralNoise';
 import type { WeatherCondition } from './weatherCatalog';
 
 /**
@@ -14,11 +15,11 @@ export type BasinMode = 'snow' | 'water' | 'ice' | 'leaves' | 'mist' | 'dry';
 export type DemoFillKind = 'snow' | 'water' | 'ice' | 'leaves';
 
 export interface BasinBrandConfig {
-  /** Lettering painted along the plow truck side panel. Default: 'HEAVY PLOW #01'. */
+  /** Lettering painted along the plow truck side panel. Default: 'LAB RIG #01'. */
   fleetLabel?: string;
-  /** Primary rig cab & sweeper hull fill color. Default: '#1e4a37'. */
+  /** Primary rig cab & sweeper hull fill color. Default: '#1e293b'. */
   primaryColor?: string;
-  /** Accent stripe & moldboard fill color. Default: '#d4a746'. */
+  /** Accent stripe & moldboard fill color. Default: '#38bdf8'. */
   accentColor?: string;
   /** Dry baseline HUD status label. Default: 'Basin Dry'. */
   dryLabel?: string;
@@ -88,9 +89,9 @@ interface IceStone {
 const BIN_W = 6;
 
 const DEFAULT_BRAND: Required<Omit<BasinBrandConfig, 'clearButtonLabels'>> = {
-  fleetLabel: 'HEAVY PLOW #01',
-  primaryColor: '#1e4a37',
-  accentColor: '#d4a746',
+  fleetLabel: 'LAB RIG #01',
+  primaryColor: '#1e293b',
+  accentColor: '#38bdf8',
   dryLabel: 'Basin Dry',
 };
 
@@ -253,13 +254,16 @@ export class FooterBasinEngine {
       this.waterH.fill(0);
       this.iceBins.fill(0);
       this.mistDensity.fill(0);
+      const sastrugi = generateTurbulenceSeries1D(64, 4100 + power * 131, 5 / 3);
       for (let i = 0; i < this.binsCount; i++) {
         const u = i / Math.max(1, this.binsCount - 1);
+        const sIdx = Math.min(63, Math.floor(u * 64));
+        const fftWave = (sastrugi[sIdx] ?? 0) * 6.8;
         const drift =
-          Math.sin(u * Math.PI * 3.2 + 0.6) * 4.5 +
-          Math.cos(u * Math.PI * 7.1) * 2.2 +
-          (1 - Math.abs(u * 2 - 1) * 0.35) * 10;
-        this.snowBins[i] = Math.max(6, Math.min(44, (14 + power * 5 + drift * 0.65) * scale));
+          fftWave +
+          Math.sin(u * Math.PI * 3.1 + 0.4) * 3.2 +
+          (1 - Math.abs(u * 2 - 1) * 0.3) * 9;
+        this.snowBins[i] = Math.max(6, Math.min(46, (15 + power * 5 + drift * 0.72) * scale));
       }
     } else if (mode === 'water') {
       this.snowBins.fill(0);
@@ -1055,6 +1059,19 @@ export class FooterBasinEngine {
     ctx.fillStyle = g;
     ctx.fill();
 
+    // Subsurface blue drift shadow wave along lower snowbank
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i]!;
+      const dep = H - p.y;
+      ctx.lineTo(p.x, H - dep * 0.46);
+    }
+    ctx.lineTo(this.width, H);
+    ctx.closePath();
+    ctx.fillStyle = isDark ? 'rgba(147, 197, 253, 0.24)' : 'rgba(125, 211, 252, 0.22)';
+    ctx.fill();
+
     ctx.beginPath();
     ctx.moveTo(pts[0]!.x, pts[0]!.y);
     for (let i = 0; i < pts.length - 1; i++) {
@@ -1220,7 +1237,14 @@ export class FooterBasinEngine {
 
     if (this.clearMode === 'snow') {
       const x = e < 0.6 ? -180 + (e / 0.6) * 20 : this.getRigX(0.6, 4.35);
-      const y = H - 3;
+      const bounceY = Math.sin(e * 24) * 0.7;
+      const pitch = Math.sin(e * 15) * 0.018;
+      const y = H - 3 + bounceY;
+
+      ctx.save();
+      ctx.translate(x + 60, y);
+      ctx.rotate(pitch);
+      ctx.translate(-(x + 60), -y);
 
       const coneG = ctx.createLinearGradient(x + 98, y - 22, x + 260, y - 4);
       coneG.addColorStop(0, 'rgba(254, 240, 138, 0.42)');
@@ -1287,9 +1311,19 @@ export class FooterBasinEngine {
         ctx.arc(wx, y - 8, 4.2, 0, Math.PI * 2);
         ctx.fill();
       }
+      ctx.restore();
     } else if (this.clearMode === 'ice') {
       const x = this.getRigX(0.8, 4.25);
       const y = H - 3;
+
+      // Glowing molten water sheen left behind thermal lance
+      if (x > 20) {
+        const trailG = ctx.createLinearGradient(Math.max(0, x - 140), y, x + 40, y);
+        trailG.addColorStop(0, 'rgba(56, 189, 248, 0)');
+        trailG.addColorStop(1, 'rgba(125, 211, 252, 0.42)');
+        ctx.fillStyle = trailG;
+        ctx.fillRect(Math.max(0, x - 140), y - 2, 180, 3);
+      }
 
       const glow = ctx.createRadialGradient(x + 50, y - 4, 4, x + 50, y - 4, 42);
       glow.addColorStop(0, 'rgba(249, 115, 22, 0.72)');

@@ -72,6 +72,8 @@ export interface AtmosphereContextValue {
   setEventOverrides: (next: SpecialEventId[] | 'auto' | 'none') => void;
   toggleEventOverride: (id: SpecialEventId) => void;
   resetOverrides: () => void;
+  spectralSeed: number;
+  randomizeSpectralSeed: () => void;
   badgeDismissed: boolean;
   dismissBadge: () => void;
 }
@@ -226,6 +228,11 @@ export function AtmosphereProvider({
       return false;
     }
   });
+
+  const [spectralSeed, setSpectralSeed] = useState<number>(() => 2026);
+  const randomizeSpectralSeed = useCallback(() => {
+    setSpectralSeed((prev) => (prev + 7919) | 0 || 2026);
+  }, []);
 
   const isDark = useIsDark();
 
@@ -484,7 +491,7 @@ export function AtmosphereProvider({
           ? surface.frostPower
           : 1;
 
-    applyProceduralSurfaceAssets(root, surfMode, surfPower, isDark);
+    applyProceduralSurfaceAssets(root, surfMode, surfPower, isDark, spectralSeed);
 
     if (enabled && surface.frostPower > 0) {
       const lv = surface.frostLevel;
@@ -539,7 +546,7 @@ export function AtmosphereProvider({
       root.style.removeProperty('--wfx-event-glow');
       root.style.removeProperty('--wfx-event-gradient');
     }
-  }, [enabled, condition, power, surface.frostPower, surface.glazePower, surface.frostLevel, activeEvents, isDark]);
+  }, [enabled, condition, power, surface.frostPower, surface.glazePower, surface.frostLevel, activeEvents, isDark, spectralSeed]);
 
   const locationName = location.name ?? 'Local Weather';
 
@@ -573,6 +580,8 @@ export function AtmosphereProvider({
       setEventOverrides,
       toggleEventOverride,
       resetOverrides,
+      spectralSeed,
+      randomizeSpectralSeed,
       badgeDismissed,
       dismissBadge,
     }),
@@ -605,6 +614,8 @@ export function AtmosphereProvider({
       setEventOverrides,
       toggleEventOverride,
       resetOverrides,
+      spectralSeed,
+      randomizeSpectralSeed,
       badgeDismissed,
       dismissBadge,
     ],

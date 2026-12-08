@@ -10,8 +10,13 @@ import {
   parseSpecialEventParam,
   sensorFrostPower,
   sensorFreezeBadgeLabel,
+  getSensorFrostStyle,
   colliderTopYAt,
   colliderBottomYAt,
+  fft1d,
+  generateSpectralField2D,
+  generateTurbulenceSeries1D,
+  CurlWindField,
   type ActiveCollider,
 } from '../dist/core.js';
 
@@ -56,7 +61,7 @@ describe('specialEvents', () => {
   });
 });
 
-describe('frostGenerator sensor thresholds', () => {
+describe('frostGenerator sensor thresholds & non-uniformity', () => {
   it('maps freezer to warm room temperatures accurately', () => {
     assert.equal(sensorFrostPower(-4), 4);
     assert.equal(sensorFrostPower(18), 3);
@@ -69,6 +74,57 @@ describe('frostGenerator sensor thresholds', () => {
     assert.equal(sensorFreezeBadgeLabel(34), 'Cooler Frost');
     assert.equal(sensorFreezeBadgeLabel(44), 'Chill Mist');
     assert.equal(sensorFreezeBadgeLabel(68), null);
+  });
+
+  it('assigns distinct frost dimensions and phase offsets at identical temperatures', () => {
+    const styleA = getSensorFrostStyle(34, true, 'chiller-a', 2026);
+    const styleB = getSensorFrostStyle(34, true, 'chiller-b', 2026);
+    assert.ok(styleA && styleB);
+    const differs =
+      styleA['--wfx-s-tr-w'] !== styleB['--wfx-s-tr-w'] ||
+      styleA['--wfx-s-top-x'] !== styleB['--wfx-s-top-x'] ||
+      styleA['--wfx-s-frost-op'] !== styleB['--wfx-s-frost-op'];
+    assert.ok(differs);
+  });
+});
+
+describe('spectralNoise FFT engine', () => {
+  it('recovers signal accurately across forward and inverse fft1d', () => {
+    const orig = Float32Array.from([1.5, -0.4, 2.2, 0.0, -1.8, 0.9, 3.1, -0.7]);
+    const re = new Float32Array(orig);
+    const im = new Float32Array(orig.length);
+    fft1d(re, im, false);
+    fft1d(re, im, true);
+    for (let i = 0; i < orig.length; i++) {
+      assert.ok(Math.abs(re[i]! - orig[i]!) < 1e-4);
+      assert.ok(Math.abs(im[i]!) < 1e-4);
+    }
+  });
+
+  it('synthesizes bounded 1D/2D spectral fields sensitive to seed', () => {
+    const s1 = generateTurbulenceSeries1D(64, 101);
+    assert.equal(s1.length, 64);
+    for (const v of s1) assert.ok(v >= -1.0001 && v <= 1.0001);
+
+    const f1 = generateSpectralField2D(32, { seed: 101, anisotropy: 1.8 });
+    const f2 = generateSpectralField2D(32, { seed: 202, anisotropy: 1.8 });
+    assert.equal(f1.length, 32 * 32);
+    let diffSum = 0;
+    for (let i = 0; i < f1.length; i++) {
+      assert.ok(f1[i]! >= 0 && f1[i]! <= 1);
+      diffSum += Math.abs(f1[i]! - f2[i]!);
+    }
+    assert.ok(diffSum > 10);
+  });
+
+  it('samples spatially and temporally varying curl wind vectors', () => {
+    const wind = new CurlWindField(2026, 20);
+    const a = wind.sample(120, 80, 0.5, 16, 3);
+    const b = wind.sample(480, 320, 0.5, 16, 3);
+    const c = wind.sample(120, 80, 2.5, 16, 3);
+    assert.ok(Number.isFinite(a.vx) && Number.isFinite(a.vy));
+    assert.ok(Math.abs(a.vx - b.vx) > 0.1 || Math.abs(a.vy - b.vy) > 0.1);
+    assert.ok(Math.abs(a.vx - c.vx) > 0.05 || Math.abs(a.gustFactor - c.gustFactor) > 0.01);
   });
 });
 

@@ -3,9 +3,9 @@ import { useAtmosphere } from './AtmosphereContext';
 import { useIsDark } from './useIsDark';
 import type { WeatherCondition } from '../core/weatherCatalog';
 
-type ShaderKind = 'drops' | 'mist' | 'solar' | 'none';
+type ShaderKind = 'drops' | 'mist' | 'solar' | 'frostglass' | 'none';
 
-function resolveShaderKind(condition: WeatherCondition, isDay: boolean): ShaderKind {
+function resolveShaderKind(condition: WeatherCondition, power: number, isDay: boolean): ShaderKind {
   switch (condition) {
     case 'rain':
     case 'freezing_rain':
@@ -17,6 +17,10 @@ function resolveShaderKind(condition: WeatherCondition, isDay: boolean): ShaderK
     case 'haze':
     case 'cloudy':
       return 'mist';
+    case 'frost':
+      return power >= 3 ? 'frostglass' : 'none';
+    case 'snow':
+      return power >= 3 ? 'frostglass' : 'none';
     case 'heat':
       return 'solar';
     case 'clear':
@@ -110,12 +114,61 @@ void main() {
   vec3 shadeCol = mix(vec3(0.08, 0.22, 0.34), vec3(0.03, 0.08, 0.14), u_dark);
 
   float anvil = u_storm * smoothstep(0.55, 1.0, gl_FragCoord.y / u_res.y) * (0.14 + 0.16 * u_power);
+  vec3 anvilCol = vec3(0.04, 0.07, 0.11) * anvil;
+  float edgeCond = smoothstep(0.38, 1.0, length((gl_FragCoord.xy / u_res.xy - 0.5) * vec2(1.15, 1.35))) * wipeMask * 0.08 * (0.5 + u_power);
   vec3 dropCol = mix(shadeCol, icyCol, clamp(spec * 1.35 + rim * 0.45, 0.0, 1.0));
-  float dropA = clamp(alphaMask * (0.14 + 0.14 * u_power) + spec * 0.28, 0.0, 0.42);
-  vec3 premul = dropCol * dropA + vec3(0.04, 0.07, 0.11) * anvil;
+  float dropA = clamp(alphaMask * (0.14 + 0.14 * u_power) + spec * 0.28 + edgeCond, 0.0, 0.46);
+  vec3 premul = dropCol * dropA + anvilCol;
   float outA = clamp(dropA + anvil * (1.0 - dropA), 0.0, 0.55);
 
   gl_FragColor = vec4(premul, outA);
+}
+`;
+
+const FROSTGLASS_FRAG = `
+precision highp float;
+uniform float u_time;
+uniform vec2 u_res;
+uniform float u_power;
+uniform float u_dark;
+uniform vec2 u_mouse;
+uniform float u_mouse_power;
+
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
+float noise(vec2 p){
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+float fbm(vec2 p){
+  float v = 0.0;
+  float a = 0.5;
+  for (int i = 0; i < 4; i++) {
+    v += a * noise(p);
+    p *= 2.15;
+    a *= 0.5;
+  }
+  return v;
+}
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_res.xy;
+  vec2 aspect = vec2(u_res.x / max(1.0, u_res.y), 1.0);
+  vec2 centered = (uv - 0.5) * 2.0;
+  float rimDist = max(abs(centered.x) * 0.92, abs(centered.y));
+  float n = fbm(uv * aspect * 7.5 + vec2(u_time * 0.015, -u_time * 0.01));
+  float fine = fbm(uv * aspect * 22.0);
+  float crystal = smoothstep(0.45, 0.85, n * 0.65 + fine * 0.35);
+
+  float rimBand = smoothstep(0.58 - u_power * 0.14, 1.06, rimDist + (n - 0.5) * 0.28);
+  float meltDist = length((gl_FragCoord.xy - u_mouse * u_res.xy) / max(1.0, u_res.y));
+  float meltMask = mix(1.0, smoothstep(0.08, 0.24, meltDist), clamp(u_mouse_power, 0.0, 1.0) * 0.92);
+
+  float glint = smoothstep(0.76, 0.96, fine) * rimBand;
+  vec3 col = mix(vec3(0.76, 0.91, 1.0), vec3(0.95, 0.98, 1.0), glint + (1.0 - u_dark) * 0.25);
+  float alpha = clamp((rimBand * crystal * (0.09 + u_power * 0.11) + glint * 0.08) * meltMask, 0.0, 0.26);
+  gl_FragColor = vec4(col * alpha, alpha);
 }
 `;
 
@@ -210,7 +263,7 @@ export function AtmosphereWebGL() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   const isDay = weather.available ? weather.isDay !== false : slot !== 'night' && slot !== 'pre-dawn' && slot !== 'dusk';
-  const shaderKind = enabled ? resolveShaderKind(condition, isDay) : 'none';
+  const shaderKind = enabled ? resolveShaderKind(condition, power, isDay) : 'none';
 
   const powerRef = useRef(power);
   const conditionRef = useRef(condition);
@@ -229,7 +282,14 @@ export function AtmosphereWebGL() {
     const gl = cv.getContext('webgl', { antialias: false, alpha: true, premultipliedAlpha: true });
     if (!gl) return;
 
-    const fragSrc = shaderKind === 'drops' ? DROPS_FRAG : shaderKind === 'mist' ? MIST_FRAG : SOLAR_FRAG;
+    const fragSrc =
+      shaderKind === 'drops'
+        ? DROPS_FRAG
+        : shaderKind === 'mist'
+          ? MIST_FRAG
+          : shaderKind === 'frostglass'
+            ? FROSTGLASS_FRAG
+            : SOLAR_FRAG;
 
     const compile = (type: number, src: string) => {
       const sh = gl.createShader(type);

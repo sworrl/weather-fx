@@ -1,3 +1,4 @@
+export * from './spectralNoise';
 export * from './weatherCatalog';
 export * from './specialEvents';
 export * from './frostGenerator';

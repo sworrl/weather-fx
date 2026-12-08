@@ -1,5 +1,10 @@
-import type { PowerLevel } from './frostGenerator';
+import {
+  applyElementFrostVariation,
+  clearElementFrostVariation,
+  type PowerLevel,
+} from './frostGenerator';
 import type { Season } from './seasonalTheme';
+import { createSeededRng, generateTurbulenceSeries1D, hashSeed } from './spectralNoise';
 import type { WeatherCondition } from './weatherCatalog';
 
 /**
@@ -56,6 +61,19 @@ export interface IcicleCone {
   targetLength: number;
   baseWidth: number;
   glintPhase: number;
+  lean: number;
+}
+
+export interface FallingIceShard {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  rot: number;
+  rotSpeed: number;
+  len: number;
+  width: number;
+  alpha: number;
 }
 
 export interface SettledLeaf {
@@ -74,6 +92,11 @@ export interface ColliderState {
   icicles: IcicleCone[];
   leaves: SettledLeaf[];
   lastWidth: number;
+  seed?: number | undefined;
+  thermalBias?: number | undefined;
+  roughness?: number | undefined;
+  driftProfile?: Float32Array | undefined;
+  frostKey?: string | undefined;
 }
 
 export interface FallingDropFragment {
@@ -143,8 +166,10 @@ export function defaultClassifyElement(el: Element): ColliderKind {
   return 'rect';
 }
 
-function createColliderState(width: number): ColliderState {
+function createColliderState(width: number, elKey: number): ColliderState {
   const bins = Math.max(4, Math.ceil(width / BIN_WIDTH));
+  const seed = hashSeed(`collider-${elKey}`);
+  const rng = createSeededRng(seed);
   return {
     binWidth: BIN_WIDTH,
     snowBins: new Float32Array(bins),
@@ -152,6 +177,11 @@ function createColliderState(width: number): ColliderState {
     icicles: [],
     leaves: [],
     lastWidth: width,
+    seed,
+    thermalBias: 0.72 + rng() * 0.58,
+    roughness: 0.75 + rng() * 0.5,
+    driftProfile: generateTurbulenceSeries1D(64, seed, 5 / 3),
+    frostKey: '',
   };
 }
 
@@ -253,33 +283,40 @@ export function sampleBottomAttachX(col: ActiveCollider, biasAbsX?: number): num
   return localBias * 0.65 + randomX * 0.35;
 }
 
-/** Max snow depth envelope tapers cleanly off rounded pill/circle ends so drifts look sculpted. */
+/** Max snow depth envelope tapers cleanly off rounded pill/circle ends and varies per-element via FFT drift profile. */
 export function maxSnowDepthAtBin(col: ActiveCollider, binIdx: number, globalMax: number): number {
   const count = col.state.snowBins.length;
   if (count <= 2) return globalMax;
   const x = (binIdx + 0.5) * col.state.binWidth;
+  const u = (binIdx + 0.5) / count;
+  const dp = col.state.driftProfile;
+  const spectralMod = dp ? 0.78 + ((dp[Math.min(dp.length - 1, Math.floor(u * dp.length))] ?? 0) + 1) * 0.24 : 1.0;
+  const thermal = col.state.thermalBias ?? 1.0;
+  const effMax = globalMax * spectralMod * thermal;
+
   if (col.kind === 'circle') {
     const r = col.radius;
     const dx = Math.abs(x - r);
     const norm = dx / Math.max(1, r * 0.88);
     if (norm >= 1) return 0;
     const dome = Math.sqrt(Math.max(0, 1 - norm * norm));
-    return globalMax * dome * dome;
+    return effMax * dome * dome;
   }
   if (col.kind === 'pill' || col.borderRadius >= 12) {
     const corner = Math.max(12, col.borderRadius, Math.min(20, col.width * 0.14));
     const edgeDist = Math.min(x, col.width - x);
     const taper = Math.min(1, edgeDist / Math.max(1, corner));
-    return globalMax * Math.pow(taper, 0.7);
+    return effMax * Math.pow(taper, 0.7);
   }
   const margin = Math.min(10, col.width * 0.06);
   const edgeDist = Math.min(x, col.width - x);
   const taper = Math.min(1, edgeDist / Math.max(1, margin));
-  return globalMax * (0.45 + 0.55 * taper);
+  return effMax * (0.45 + 0.55 * taper);
 }
 
 export class SurfacePhysicsEngine {
   private states = new WeakMap<Element, ColliderState>();
+  private nextElId = 1;
   private selector: string;
   private classify: (el: Element) => ColliderKind;
   private circleRingOutset: number;
@@ -287,6 +324,7 @@ export class SurfacePhysicsEngine {
 
   public colliders: ActiveCollider[] = [];
   public fallingDrops: FallingDropFragment[] = [];
+  public iceShards: FallingIceShard[] = [];
   public puffs: DislodgedPuff[] = [];
   public pointer: PointerWakeState = {
     active: false,
@@ -316,7 +354,30 @@ export class SurfacePhysicsEngine {
     this.lastScanAt = 0;
   }
 
-  /** Update bounds of every currently tracked collider in <0.1ms so animations stay scroll-locked. */
+  /** Sync non-uniform FFT frost variables across every discovered DOM collider. */
+  public syncElementFrost(
+    frostPower: 0 | PowerLevel,
+    dark: boolean,
+    windDeg: number,
+    globalSeed: number,
+  ): void {
+    const targetKey = frostPower === 0 ? 'off' : `${frostPower}:${dark ? 'd' : 'l'}:${Math.round(windDeg)}:${globalSeed}`;
+    for (let i = 0; i < this.colliders.length; i++) {
+      const col = this.colliders[i]!;
+      if (!(col.el instanceof HTMLElement)) continue;
+      if (col.el.hasAttribute('data-wfx-temp-frost')) continue;
+      if (col.kind === 'header' || col.kind === 'circle') continue;
+      if (col.state.frostKey === targetKey) continue;
+      col.state.frostKey = targetKey;
+      if (frostPower === 0) {
+        clearElementFrostVariation(col.el);
+      } else {
+        applyElementFrostVariation(col.el, col.state.seed ?? i + 1, frostPower, dark, windDeg, globalSeed);
+      }
+    }
+  }
+
+  /** Advance bounds of every currently tracked collider in <0.1ms so animations stay scroll-locked. */
   public syncBounds(): void {
     for (let i = 0; i < this.colliders.length; i++) {
       const col = this.colliders[i]!;
@@ -362,7 +423,7 @@ export class SurfacePhysicsEngine {
 
       let state = this.states.get(el);
       if (!state) {
-        state = createColliderState(effW);
+        state = createColliderState(effW, this.nextElId++);
         this.states.set(el, state);
       } else if (Math.abs(state.lastWidth - effW) > 6) {
         const needed = Math.max(4, Math.ceil(effW / BIN_WIDTH));
@@ -548,6 +609,7 @@ export class SurfacePhysicsEngine {
             targetLength: 10 + Math.random() * 16,
             baseWidth: 2.8 + Math.random() * 2.4,
             glintPhase: Math.random() * Math.PI * 2,
+            lean: (Math.random() - 0.35) * 1.4,
           });
         }
         return { hitY: topY, col };
@@ -743,6 +805,7 @@ export class SurfacePhysicsEngine {
             targetLength: (col.kind === 'header' ? 12 : 9) + Math.random() * (6 + power * 3.5),
             baseWidth: 2.6 + Math.random() * 2.2,
             glintPhase: Math.random() * Math.PI * 2,
+            lean: Math.min(2.6, windMph * 0.035) + (Math.random() - 0.5) * 0.8,
           });
         }
         for (let k = st.icicles.length - 1; k >= 0; k--) {
@@ -752,12 +815,38 @@ export class SurfacePhysicsEngine {
             st.icicles.splice(k, 1);
             continue;
           }
+          const ix = col.left + ic.relX;
+          const midY = attachY + ic.length * 0.5;
+          const swiped =
+            this.pointer.active &&
+            this.pointer.speed > 140 &&
+            Math.hypot(ix - this.pointer.x, midY - this.pointer.y) < 32;
+          const burstSnap = this.pointer.bursts.some(
+            (b) => b.age < 0.08 && Math.hypot(ix - b.x, midY - b.y) < 75,
+          );
+          if (swiped || burstSnap) {
+            if (ic.length >= 4 && this.iceShards.length < 48) {
+              this.iceShards.push({
+                x: ix + ic.lean * 0.5,
+                y: midY,
+                vx: swiped ? this.pointer.vx * 0.28 + (Math.random() - 0.5) * 80 : (Math.random() - 0.5) * 140,
+                vy: swiped ? Math.max(25, this.pointer.vy * 0.2) : -40 + Math.random() * 60,
+                rot: 0,
+                rotSpeed: (Math.random() - 0.5) * 12,
+                len: ic.length * 0.72,
+                width: ic.baseWidth * 0.85,
+                alpha: 0.92,
+              });
+            }
+            st.icicles.splice(k, 1);
+            continue;
+          }
           ic.glintPhase += dt * 1.8;
           if (ic.length < ic.targetLength) {
             ic.length = Math.min(ic.targetLength, ic.length + dt * (1.8 + power * 0.8));
           } else if (ic.length >= 10 && Math.random() < dt * 0.14 && this.fallingDrops.length < 48) {
             this.fallingDrops.push({
-              x: col.left + ic.relX,
+              x: ix + ic.lean,
               y: attachY + ic.length,
               vx: 0,
               vy: 28,
@@ -832,6 +921,28 @@ export class SurfacePhysicsEngine {
       }
     }
 
+    for (let i = this.iceShards.length - 1; i >= 0; i--) {
+      const sh = this.iceShards[i]!;
+      const prevY = sh.y;
+      sh.vy += 920 * dt;
+      sh.x += sh.vx * dt;
+      sh.y += sh.vy * dt;
+      sh.rot += sh.rotSpeed * dt;
+      sh.alpha -= dt * 0.35;
+      if (sh.vy > 80 && this.tryCollideDrop(sh.x, sh.y, prevY, false)) {
+        sh.vy = -Math.abs(sh.vy) * 0.28;
+        sh.vx += (Math.random() - 0.5) * 90;
+        sh.len *= 0.65;
+        if (sh.len < 2.5) {
+          this.iceShards.splice(i, 1);
+          continue;
+        }
+      }
+      if (sh.alpha <= 0.05 || sh.y > window.innerHeight + 30) {
+        this.iceShards.splice(i, 1);
+      }
+    }
+
     for (let i = this.puffs.length - 1; i >= 0; i--) {
       const p = this.puffs[i]!;
       p.age += dt;
@@ -887,36 +998,53 @@ export class SurfacePhysicsEngine {
           const iy = colliderBottomYAt(col, ic.relX);
           if (iy === null) continue;
           const ix = col.left + ic.relX;
+          const tipX = ix + ic.lean;
           const hw = ic.baseWidth * 0.5;
 
           ctx.beginPath();
-          ctx.ellipse(ix, iy + 0.5, hw * 1.15, 1.4, 0, 0, Math.PI * 2);
+          ctx.ellipse(ix, iy + 0.5, hw * 1.18, 1.4, 0, 0, Math.PI * 2);
           ctx.fillStyle = isDark ? 'rgba(224,242,254,0.62)' : 'rgba(255,255,255,0.72)';
           ctx.fill();
 
-          const grad = ctx.createLinearGradient(ix, iy, ix, iy + ic.length);
+          const grad = ctx.createLinearGradient(ix, iy, tipX, iy + ic.length);
           grad.addColorStop(0, isDark ? 'rgba(224,242,254,0.92)' : 'rgba(240,249,255,0.95)');
-          grad.addColorStop(0.55, 'rgba(186,230,253,0.74)');
-          grad.addColorStop(1, 'rgba(125,211,252,0.22)');
+          grad.addColorStop(0.42, 'rgba(186,230,253,0.76)');
+          grad.addColorStop(0.75, 'rgba(147,197,253,0.52)');
+          grad.addColorStop(1, 'rgba(125,211,252,0.20)');
           ctx.fillStyle = grad;
           ctx.beginPath();
           ctx.moveTo(ix - hw, iy);
-          ctx.quadraticCurveTo(ix - hw * 0.35, iy + ic.length * 0.55, ix, iy + ic.length);
-          ctx.quadraticCurveTo(ix + hw * 0.35, iy + ic.length * 0.55, ix + hw, iy);
+          ctx.quadraticCurveTo(ix - hw * 0.32 + ic.lean * 0.45, iy + ic.length * 0.55, tipX, iy + ic.length);
+          ctx.quadraticCurveTo(ix + hw * 0.32 + ic.lean * 0.45, iy + ic.length * 0.55, ix + hw, iy);
           ctx.closePath();
           ctx.fill();
 
+          // Subtle growth ring bands along mid-cone
+          if (ic.length > 8) {
+            ctx.strokeStyle = 'rgba(255,255,255,0.34)';
+            ctx.lineWidth = 0.6;
+            for (const f of [0.28, 0.56]) {
+              const rw = hw * (1 - f * 0.62);
+              const rx = ix + ic.lean * f;
+              const ry = iy + ic.length * f;
+              ctx.beginPath();
+              ctx.moveTo(rx - rw, ry);
+              ctx.lineTo(rx + rw, ry);
+              ctx.stroke();
+            }
+          }
+
           const glint = 0.42 + 0.48 * Math.sin(ic.glintPhase);
           ctx.strokeStyle = `rgba(255,255,255,${glint.toFixed(3)})`;
-          ctx.lineWidth = 0.7;
+          ctx.lineWidth = 0.75;
           ctx.beginPath();
-          ctx.moveTo(ix - hw * 0.35, iy + 1);
-          ctx.lineTo(ix, iy + ic.length * 0.85);
+          ctx.moveTo(ix - hw * 0.34, iy + 1);
+          ctx.lineTo(ix + ic.lean * 0.85, iy + ic.length * 0.85);
           ctx.stroke();
 
           if (ic.length >= 10) {
             ctx.beginPath();
-            ctx.arc(ix, iy + ic.length, 0.85, 0, Math.PI * 2);
+            ctx.arc(tipX, iy + ic.length, 0.85, 0, Math.PI * 2);
             ctx.fillStyle = 'rgba(224,242,254,0.88)';
             ctx.fill();
           }
@@ -978,6 +1106,23 @@ export class SurfacePhysicsEngine {
           ctx.ellipse(f.x, f.y, f.r * 0.8, f.r * 1.6, 0, 0, Math.PI * 2);
           ctx.fillStyle = `rgba(186,230,253,${f.alpha.toFixed(3)})`;
           ctx.fill();
+        }
+      }
+
+      if (this.iceShards.length > 0) {
+        for (let i = 0; i < this.iceShards.length; i++) {
+          const sh = this.iceShards[i]!;
+          ctx.save();
+          ctx.translate(sh.x, sh.y);
+          ctx.rotate(sh.rot);
+          ctx.fillStyle = `rgba(224,242,254,${sh.alpha.toFixed(3)})`;
+          ctx.beginPath();
+          ctx.moveTo(-sh.width * 0.5, -sh.len * 0.5);
+          ctx.lineTo(sh.width * 0.5, -sh.len * 0.4);
+          ctx.lineTo(0, sh.len * 0.55);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
         }
       }
 

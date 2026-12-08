@@ -1,35 +1,104 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AtmosphereLayer,
   AtmosphereProvider,
   AtmosphereWebGL,
+  CurlWindField,
+  EVENT_CATALOG,
   FooterBasin,
   WEATHER_CATALOG,
-  EVENT_CATALOG,
   getSensorFrostStyle,
   sensorFreezeBadgeLabel,
   sensorFrostPower,
   useAtmosphere,
   useIsDark,
+  type AtmosphereTelemetry,
   type PowerLevel,
 } from '../src';
 
-interface SensorRoom {
+interface ThermalZone {
   id: string;
   name: string;
   baseTempF: number;
   note: string;
 }
 
-const DEFAULT_ROOMS: SensorRoom[] = [
-  { id: 'blast', name: 'Blast Freezer #1', baseTempF: -4, note: 'Deep freeze storage' },
-  { id: 'ice', name: 'Ice Cream Vault', baseTempF: 18, note: 'Hard freeze holding' },
-  { id: 'cooler', name: 'Produce Cooler', baseTempF: 34, note: 'High-humidity chill' },
-  { id: 'dock', name: 'Loading Bay #3', baseTempF: 44, note: 'Chilled staging air' },
-  { id: 'dry', name: 'Dry Pantry', baseTempF: 68, note: 'Ambient storage' },
+const THERMAL_ZONES: ThermalZone[] = [
+  { id: 'probe-01', name: 'Thermal Probe 01', baseTempF: -12, note: 'P4 Deep freeze' },
+  { id: 'probe-02', name: 'Thermal Probe 02', baseTempF: 8, note: 'P4 Heavy edge rime' },
+  { id: 'probe-03', name: 'Thermal Probe 03', baseTempF: 22, note: 'P3 Crystal dendrites' },
+  { id: 'probe-04a', name: 'Thermal Probe 04A', baseTempF: 34, note: 'Unique FFT seed A' },
+  { id: 'probe-04b', name: 'Thermal Probe 04B', baseTempF: 34, note: 'Unique FFT seed B' },
+  { id: 'probe-05', name: 'Thermal Probe 05', baseTempF: 68, note: 'Above frost threshold' },
 ];
 
-function DemoContent() {
+function SpectralFieldCanvas({ spectralSeed, windAngleDeg }: { spectralSeed: number; windAngleDeg: number }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const cv = ref.current;
+    if (!cv) return;
+    const ctx = cv.getContext('2d');
+    if (!ctx) return;
+
+    const field = new CurlWindField(spectralSeed, windAngleDeg);
+    const { size, data } = field.getStreamfunctionGrid();
+    const w = cv.width;
+    const h = cv.height;
+    ctx.clearRect(0, 0, w, h);
+
+    // Draw 2D FFT streamfunction heatmap
+    const cellW = w / size;
+    const cellH = h / size;
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const v = data[y * size + x] ?? 0.5;
+        const r = Math.round(10 + v * 36);
+        const g = Math.round(28 + v * 126);
+        const b = Math.round(52 + v * 188);
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        ctx.fillRect(x * cellW, y * cellH, cellW + 0.6, cellH + 0.6);
+      }
+    }
+
+    // Overlay coarse curl velocity vectors
+    ctx.strokeStyle = 'rgba(248, 250, 252, 0.72)';
+    ctx.lineWidth = 1.1;
+    const cols = 11;
+    const rows = 5;
+    for (let ry = 0; ry < rows; ry++) {
+      for (let rx = 0; rx < cols; rx++) {
+        const px = ((rx + 0.5) / cols) * w;
+        const py = ((ry + 0.5) / rows) * h;
+        const sample = field.sample(px * 4, py * 4, 0.8, 14, 2);
+        const len = Math.min(14, Math.max(5, Math.hypot(sample.vx, sample.vy) * 0.16));
+        const dx = Math.cos(sample.angleRad) * len;
+        const dy = Math.sin(sample.angleRad) * len;
+        ctx.beginPath();
+        ctx.moveTo(px - dx * 0.4, py - dy * 0.4);
+        ctx.lineTo(px + dx * 0.6, py + dy * 0.6);
+        ctx.stroke();
+      }
+    }
+  }, [spectralSeed, windAngleDeg]);
+
+  return (
+    <canvas
+      ref={ref}
+      width={310}
+      height={128}
+      style={{
+        width: '100%',
+        height: 128,
+        borderRadius: 10,
+        border: '1px solid var(--lab-border)',
+        display: 'block',
+      }}
+    />
+  );
+}
+
+function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
   const {
     condition,
     power,
@@ -38,14 +107,16 @@ function DemoContent() {
     wxOverride,
     powerOverride,
     eventOverrides,
+    spectralSeed,
     setWxOverride,
     setPowerOverride,
     setEventOverrides,
     toggleEventOverride,
     resetOverrides,
+    randomizeSpectralSeed,
   } = useAtmosphere();
   const isDark = useIsDark();
-  const [sensorTempOffset, setSensorTempOffset] = useState(0);
+  const [sensorOffset, setSensorOffset] = useState(0);
 
   const toggleTheme = () => {
     const root = document.documentElement;
@@ -53,395 +124,305 @@ function DemoContent() {
       root.classList.remove('dark');
       root.classList.add('light');
       root.setAttribute('data-theme', 'light');
-      document.body.style.background = '#f1f5f9';
-      document.body.style.color = '#0f172a';
     } else {
       root.classList.remove('light');
       root.classList.add('dark');
       root.setAttribute('data-theme', 'dark');
-      document.body.style.background = '#0b1310';
-      document.body.style.color = '#f8fafc';
     }
   };
 
-  const rooms = useMemo(
+  const zones = useMemo(
     () =>
-      DEFAULT_ROOMS.map((room) => ({
-        ...room,
-        tempF: room.baseTempF + sensorTempOffset,
+      THERMAL_ZONES.map((z) => ({
+        ...z,
+        tempF: z.baseTempF + sensorOffset,
       })),
-    [sensorTempOffset],
+    [sensorOffset],
   );
 
-  const bgSurface = isDark ? 'rgba(19, 31, 26, 0.85)' : 'rgba(255, 255, 255, 0.88)';
-  const cardBorder = isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(15, 23, 42, 0.12)';
-  const mutedText = isDark ? 'rgba(226, 232, 240, 0.72)' : 'rgba(15, 23, 42, 0.68)';
-
   return (
-    <div
-      style={{
-        minHeight: '100vh',
-        display: 'flex',
-        flexDirection: 'column',
-        fontFamily: "ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
-      }}
-    >
-      <header
-        data-wfx-header
-        className="wfx-header"
-        style={{
-          position: 'sticky',
-          top: 0,
-          zIndex: 30,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '14px 24px',
-          borderBottom: `1px solid ${cardBorder}`,
-          background: isDark ? 'rgba(11, 19, 16, 0.86)' : 'rgba(248, 250, 252, 0.88)',
-          backdropFilter: 'blur(12px)',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <strong style={{ letterSpacing: '0.06em', fontSize: 15 }}>WEATHER-FX</strong>
-          <span style={{ fontSize: 12, color: mutedText }}>
+    <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
+      <header data-wfx-header className="wfx-header lab-header">
+        <div className="lab-brand">
+          <strong className="lab-title lab-mono">WEATHER-FX // PHYSICS LAB</strong>
+          <span className="lab-mono" style={{ fontSize: 12, color: 'var(--lab-muted)' }}>
             P{power} {tierLabel}
             {activeEvents.length > 0 ? ` · ${activeEvents.map((e) => e.shortLabel).join(' + ')}` : ''}
           </span>
         </div>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span className="lab-mono" style={{ fontSize: 11.5, color: 'var(--lab-accent)', paddingRight: 4 }}>
+            FFT SEED #{spectralSeed} · {telemetry.windMph} MPH ({telemetry.gustFactor}x)
+          </span>
+          <button type="button" data-wfx-ignore onClick={randomizeSpectralSeed} className="lab-pill-btn">
+            Re-Seed FFT
+          </button>
+          <button type="button" data-wfx-ignore onClick={toggleTheme} className="lab-pill-btn">
+            {isDark ? 'Light UI' : 'Dark UI'}
+          </button>
+          <button type="button" data-wfx-ignore onClick={resetOverrides} className="lab-pill-btn lab-pill-btn--accent">
+            Live Auto
+          </button>
           <a
             href="https://github.com/sworrl/weather-fx"
             target="_blank"
             rel="noreferrer"
-            style={{
-              padding: '7px 14px',
-              borderRadius: 9999,
-              border: `1px solid ${cardBorder}`,
-              background: isDark ? 'rgba(255,255,255,0.06)' : '#ffffff',
-              color: isDark ? '#f8fafc' : '#0f172a',
-              fontWeight: 600,
-              fontSize: 12,
-              textDecoration: 'none',
-            }}
+            className="lab-pill-btn"
           >
-            GitHub
+            Repo
           </a>
-          <button
-            type="button"
-            onClick={toggleTheme}
-            style={{
-              padding: '7px 14px',
-              borderRadius: 9999,
-              border: `1px solid ${cardBorder}`,
-              background: isDark ? '#1e293b' : '#ffffff',
-              color: isDark ? '#f8fafc' : '#0f172a',
-              fontWeight: 600,
-              fontSize: 12,
-              cursor: 'pointer',
-            }}
-          >
-            {isDark ? 'Switch Light' : 'Switch Dark'}
-          </button>
-          <button
-            type="button"
-            onClick={() => resetOverrides()}
-            style={{
-              padding: '7px 14px',
-              borderRadius: 9999,
-              border: 0,
-              background: '#d4a746',
-              color: '#111916',
-              fontWeight: 700,
-              fontSize: 12,
-              cursor: 'pointer',
-            }}
-          >
-            Reset Auto
-          </button>
         </div>
       </header>
 
-      <main style={{ flex: 1, maxWidth: 1120, width: '100%', margin: '0 auto', padding: '44px 20px 64px' }}>
-        {/* Hero Section with Circular Crest, Curved Pills, & Interactive Buttons */}
-        <section style={{ textAlign: 'center', marginBottom: 48 }}>
-          <div
-            data-wfx-circle
-            style={{
-              width: 128,
-              height: 128,
-              margin: '0 auto 22px',
-              borderRadius: '9999px',
-              border: '4px solid #d4a746',
-              background: 'radial-gradient(circle at 35% 30%, #245740, #0f241b)',
-              display: 'grid',
-              placeItems: 'center',
-              boxShadow: '0 16px 38px rgba(0,0,0,0.42)',
-              color: '#fef3c7',
-              fontWeight: 800,
-              letterSpacing: '0.08em',
-              fontSize: 14,
-            }}
-          >
-            ATMOSPHERE
-          </div>
+      <main className="lab-main">
+        <div className="lab-grid">
+          {/* Left Console: Weather, Power, Holidays, and 2D FFT Visualizer */}
+          <aside data-wfx-surface className="wfx-surface lab-card">
+            <p className="lab-section-label lab-mono">14 Atmospheric Conditions</p>
+            <div className="lab-chip-grid" style={{ marginBottom: 14 }}>
+              {WEATHER_CATALOG.map((w) => {
+                const active = wxOverride === w.id || (wxOverride === 'auto' && condition === w.id);
+                return (
+                  <button
+                    key={w.id}
+                    type="button"
+                    data-wfx-ignore
+                    onClick={() => setWxOverride(w.id)}
+                    className={`lab-chip ${active ? 'lab-chip--on' : ''}`}
+                  >
+                    {w.label}
+                  </button>
+                );
+              })}
+            </div>
 
-          <div
-            data-wfx-pill
-            className="wfx-pill"
-            style={{
-              display: 'inline-block',
-              padding: '7px 18px',
-              borderRadius: 9999,
-              border: `1px solid ${cardBorder}`,
-              background: bgSurface,
-              fontSize: 12,
-              fontWeight: 700,
-              letterSpacing: '0.12em',
-              textTransform: 'uppercase',
-              marginBottom: 16,
-            }}
-          >
-            Scroll-Locked Surface Physics + WebGL Optics
-          </div>
+            <p className="lab-section-label lab-mono">Intensity Tier</p>
+            <div style={{ display: 'flex', gap: 6, marginBottom: 14 }}>
+              {([1, 2, 3, 4] as PowerLevel[]).map((lv) => {
+                const active = (powerOverride === 'auto' ? power : powerOverride) === lv;
+                return (
+                  <button
+                    key={lv}
+                    type="button"
+                    data-wfx-ignore
+                    onClick={() => setPowerOverride(lv)}
+                    className={`lab-chip ${active ? 'lab-chip--on' : ''}`}
+                    style={{ flex: 1, padding: '6px 0' }}
+                  >
+                    P{lv}
+                  </button>
+                );
+              })}
+            </div>
 
-          <h1 style={{ fontSize: 'clamp(28px, 5vw, 48px)', margin: '0 0 12px', fontWeight: 800 }}>
-            Real-Time Weather & Seasonal Engine
-          </h1>
-          <p style={{ maxWidth: 680, margin: '0 auto 24px', color: mutedText, lineHeight: 1.6 }}>
-            Move your cursor across cards, crest, pills, and buttons to sweep snow drifts, release droplets,
-            scatter settled autumn leaves, or wipe condensation off glass.
-          </p>
+            <p className="lab-section-label lab-mono">Stackable Events</p>
+            <div className="lab-chip-grid" style={{ marginBottom: 16 }}>
+              {EVENT_CATALOG.map((ev) => {
+                const active =
+                  eventOverrides !== 'none' &&
+                  (Array.isArray(eventOverrides)
+                    ? eventOverrides.includes(ev.id)
+                    : activeEvents.some((a) => a.id === ev.id));
+                return (
+                  <button
+                    key={ev.id}
+                    type="button"
+                    data-wfx-ignore
+                    onClick={() => toggleEventOverride(ev.id)}
+                    className={`lab-chip ${active ? 'lab-chip--event' : ''}`}
+                  >
+                    {ev.label}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                data-wfx-ignore
+                onClick={() => setEventOverrides('none')}
+                className="lab-chip"
+              >
+                None
+              </button>
+            </div>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 12 }}>
-            <button
-              type="button"
-              onClick={() => {
-                setWxOverride('snow');
-                setPowerOverride(3);
-              }}
-              style={{
-                padding: '11px 20px',
-                borderRadius: 9999,
-                border: 0,
-                background: '#1e4a37',
-                color: '#ffffff',
-                fontWeight: 700,
-                fontSize: 13,
-                cursor: 'pointer',
-              }}
-            >
-              Preview Heavy Snow (P3)
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setWxOverride('freezing_rain');
-                setPowerOverride(3);
-              }}
-              style={{
-                padding: '11px 20px',
-                borderRadius: 9999,
-                border: `1px solid ${cardBorder}`,
-                background: bgSurface,
-                color: isDark ? '#e0f2fe' : '#0f172a',
-                fontWeight: 700,
-                fontSize: 13,
-                cursor: 'pointer',
-              }}
-            >
-              Preview Freezing Rain + Icicles
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setWxOverride('wind');
-                setPowerOverride(3);
-              }}
-              style={{
-                padding: '11px 20px',
-                borderRadius: 9999,
-                border: 0,
-                background: '#d4a746',
-                color: '#111916',
-                fontWeight: 700,
-                fontSize: 13,
-                cursor: 'pointer',
-              }}
-            >
-              Preview Autumn/Spring Gusts
-            </button>
-          </div>
-        </section>
+            <p className="lab-section-label lab-mono">Live 2D FFT Curl Streamfunction (64x64)</p>
+            <SpectralFieldCanvas spectralSeed={spectralSeed} windAngleDeg={telemetry.windAngleDeg} />
+            <p style={{ margin: '8px 0 0', fontSize: 11, color: 'var(--lab-muted)', lineHeight: 1.45 }}>
+              Inverse 2D FFT drives spatial frost anisotropy, curl eddies, 6 snow crystal habits, and per-card cornice ridges.
+            </p>
+          </aside>
 
-        {/* Controls Panel */}
-        <section
-          data-wfx-surface
-          className="wfx-surface"
-          style={{
-            padding: 20,
-            borderRadius: 16,
-            border: `1px solid ${cardBorder}`,
-            background: bgSurface,
-            marginBottom: 32,
-          }}
-        >
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 20, justifyContent: 'space-between' }}>
-            <div style={{ flex: '1 1 360px' }}>
-              <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.12em', color: mutedText, marginBottom: 8 }}>
-                14 Weather Conditions ({condition.replace('_', ' ')})
+          {/* Right Stress-Test Collider Arena */}
+          <section>
+            <div data-wfx-surface className="wfx-surface lab-card lab-card--wide-rad">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 12, marginBottom: 12 }}>
+                <div>
+                  <p className="lab-section-label lab-mono">Non-Uniform Surface Physics Workbench</p>
+                  <h1 style={{ margin: 0, fontSize: 'clamp(22px, 3.2vw, 32px)', fontWeight: 800 }}>
+                    FFT Weather &amp; DOM Adhesion Lab
+                  </h1>
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWxOverride('snow');
+                      setPowerOverride(3);
+                    }}
+                    className="lab-pill-btn lab-pill-btn--accent"
+                  >
+                    Snow (P3)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWxOverride('freezing_rain');
+                      setPowerOverride(3);
+                    }}
+                    className="lab-pill-btn"
+                  >
+                    Ice + Icicles
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWxOverride('storm');
+                      setPowerOverride(3);
+                    }}
+                    className="lab-pill-btn"
+                  >
+                    Storm (P3)
+                  </button>
+                </div>
               </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                {WEATHER_CATALOG.map((w) => {
-                  const active = wxOverride === w.id || (wxOverride === 'auto' && condition === w.id);
-                  return (
-                    <button
-                      key={w.id}
-                      type="button"
-                      data-wfx-ignore
-                      onClick={() => setWxOverride(w.id)}
-                      style={{
-                        padding: '5px 10px',
-                        borderRadius: 9999,
-                        border: `1px solid ${active ? '#38bdf8' : cardBorder}`,
-                        background: active ? 'rgba(56,189,248,0.22)' : 'transparent',
-                        color: isDark ? '#f8fafc' : '#0f172a',
-                        fontSize: 11,
-                        fontWeight: 700,
-                        cursor: 'pointer',
-                      }}
-                    >
-                      {w.label}
-                    </button>
-                  );
-                })}
+
+              <p style={{ margin: '0 0 14px', fontSize: 13.5, color: 'var(--lab-muted)', lineHeight: 1.55 }}>
+                Drag your pointer across any card ledge to carve snow, flick hanging icicles to snap tumbling ice shards,
+                scatter autumn leaves, or wipe WebGL frost and water droplets off glass.
+              </p>
+
+              <div className="lab-kpi-strip lab-mono">
+                <div className="lab-kpi">
+                  <div style={{ fontSize: 10, color: 'var(--lab-muted)' }}>RENDER FPS</div>
+                  <div style={{ fontSize: 18, fontWeight: 800 }}>{telemetry.fps}</div>
+                </div>
+                <div className="lab-kpi">
+                  <div style={{ fontSize: 10, color: 'var(--lab-muted)' }}>COLLIDERS</div>
+                  <div style={{ fontSize: 18, fontWeight: 800 }}>{telemetry.colliderCount}</div>
+                </div>
+                <div className="lab-kpi">
+                  <div style={{ fontSize: 10, color: 'var(--lab-muted)' }}>PARTICLES</div>
+                  <div style={{ fontSize: 18, fontWeight: 800 }}>{telemetry.particleCount}</div>
+                </div>
+                <div className="lab-kpi">
+                  <div style={{ fontSize: 10, color: 'var(--lab-muted)' }}>GUST MULT</div>
+                  <div style={{ fontSize: 18, fontWeight: 800 }}>{telemetry.gustFactor}x</div>
+                </div>
               </div>
             </div>
 
-            <div style={{ flex: '1 1 260px' }}>
-              <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.12em', color: mutedText, marginBottom: 8 }}>
-                Power Tier (P1 - P4) & Stacked Holidays
-              </div>
-              <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
-                {([1, 2, 3, 4] as PowerLevel[]).map((lv) => {
-                  const active = (powerOverride === 'auto' ? power : powerOverride) === lv;
-                  return (
-                    <button
-                      key={lv}
-                      type="button"
-                      data-wfx-ignore
-                      onClick={() => setPowerOverride(lv)}
-                      style={{
-                        flex: 1,
-                        padding: '6px 0',
-                        borderRadius: 8,
-                        border: `1px solid ${active ? '#38bdf8' : cardBorder}`,
-                        background: active ? 'rgba(56,189,248,0.22)' : 'transparent',
-                        color: isDark ? '#f8fafc' : '#0f172a',
-                        fontWeight: 700,
-                        fontSize: 12,
-                        cursor: 'pointer',
-                      }}
-                    >
-                      P{lv}
-                    </button>
-                  );
-                })}
-              </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                {EVENT_CATALOG.map((ev) => {
-                  const active =
-                    eventOverrides !== 'none' &&
-                    (Array.isArray(eventOverrides)
-                      ? eventOverrides.includes(ev.id)
-                      : activeEvents.some((a) => a.id === ev.id));
-                  return (
-                    <button
-                      key={ev.id}
-                      type="button"
-                      data-wfx-ignore
-                      onClick={() => toggleEventOverride(ev.id)}
-                      style={{
-                        padding: '4px 9px',
-                        borderRadius: 9999,
-                        border: `1px solid ${active ? ev.accent : cardBorder}`,
-                        background: active ? (isDark ? 'rgba(251, 191, 36, 0.22)' : 'rgba(251, 191, 36, 0.28)') : 'transparent',
-                        color: isDark ? '#f8fafc' : '#0f172a',
-                        fontSize: 10.5,
-                        fontWeight: 700,
-                        cursor: 'pointer',
-                      }}
-                    >
-                      {ev.label}
-                    </button>
-                  );
-                })}
-                <button
-                  type="button"
-                  data-wfx-ignore
-                  onClick={() => setEventOverrides('none')}
+            {/* Asymmetric Curved Compass + Barometer Card + Cascading Pill Row */}
+            <div className="lab-arena-row">
+              <div data-wfx-circle className="lab-compass lab-mono">
+                <div style={{ fontSize: 10, opacity: 0.72 }}>VECTOR</div>
+                <div
                   style={{
-                    padding: '4px 9px',
-                    borderRadius: 9999,
-                    border: `1px solid ${cardBorder}`,
-                    background: 'transparent',
-                    color: mutedText,
-                    fontSize: 10.5,
-                    fontWeight: 700,
-                    cursor: 'pointer',
+                    fontSize: 22,
+                    fontWeight: 800,
+                    transform: `rotate(${telemetry.windAngleDeg}deg)`,
+                    margin: '2px 0',
                   }}
                 >
-                  Clear Events
-                </button>
+                  &rarr;
+                </div>
+                <div style={{ fontSize: 12, fontWeight: 700 }}>{telemetry.windAngleDeg}&deg;</div>
+                <div style={{ fontSize: 10, color: '#7dd3fc' }}>FFT #{spectralSeed}</div>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
+                  <div
+                    data-wfx-pill
+                    className="wfx-pill lab-mono"
+                    style={{
+                      padding: '8px 16px',
+                      borderRadius: 9999,
+                      border: '1px solid var(--lab-border)',
+                      background: 'var(--lab-surface)',
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                    }}
+                  >
+                    CURVED UNDERSIDE MENISCUS
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWxOverride('wind');
+                      setPowerOverride(3);
+                    }}
+                    className="lab-pill-btn"
+                  >
+                    Cascade Gusts
+                  </button>
+                </div>
+
+                <div data-wfx-surface className="wfx-surface lab-card lab-card--sharp">
+                  <p className="lab-section-label lab-mono">Asymmetric Catch Deck (4px Radius)</p>
+                  <p style={{ margin: 0, fontSize: 13, color: 'var(--lab-muted)', lineHeight: 1.5 }}>
+                    Every card samples independent 2D FFT corner textures, varied corner sizes, and 1D Kolmogorov drift envelopes.
+                    Melt drops and shattered icicles falling from buttons above bounce off this lower ledge.
+                  </p>
+                </div>
               </div>
             </div>
-          </div>
-        </section>
+          </section>
+        </div>
 
-        {/* Temperature-Reactive Sensor Tiles */}
-        <section id="sensor-section" style={{ marginBottom: 48 }}>
+        {/* Multi-Zone Thermal Sensor Matrix (Proves identical-temp non-uniform frost) */}
+        <section id="sensor-section" style={{ marginTop: 34 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12, marginBottom: 14 }}>
-            <h2 style={{ margin: 0, fontSize: 18 }}>Temperature-Reactive Sensor Overlays</h2>
-            <label style={{ fontSize: 12, color: mutedText, display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-              Temp Offset ({sensorTempOffset >= 0 ? `+${sensorTempOffset}` : sensorTempOffset}°F)
+            <div>
+              <p className="lab-section-label lab-mono" style={{ marginBottom: 4 }}>Independent Per-Element Seeds</p>
+              <h2 style={{ margin: 0, fontSize: 19 }}>Thermal Zone Matrix (Non-Uniform FFT Frost)</h2>
+            </div>
+            <label className="lab-mono" style={{ fontSize: 12, color: 'var(--lab-muted)', display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+              Offset ({sensorOffset >= 0 ? `+${sensorOffset}` : sensorOffset}&deg;F)
               <input
                 type="range"
                 min={-15}
                 max={35}
-                value={sensorTempOffset}
-                onChange={(e) => setSensorTempOffset(Number(e.target.value))}
+                value={sensorOffset}
+                onChange={(e) => setSensorOffset(Number(e.target.value))}
               />
             </label>
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 14 }}>
-            {rooms.map((room) => {
-              const p = sensorFrostPower(room.tempF);
-              const badge = sensorFreezeBadgeLabel(room.tempF);
-              const styleVars = getSensorFrostStyle(room.tempF, isDark);
+
+          <div className="lab-sensor-grid">
+            {zones.map((zone) => {
+              const p = sensorFrostPower(zone.tempF);
+              const badge = sensorFreezeBadgeLabel(zone.tempF);
+              const styleVars = getSensorFrostStyle(zone.tempF, isDark, zone.id, spectralSeed);
               return (
                 <div
-                  key={room.id}
+                  key={zone.id}
                   data-wfx-surface
                   data-wfx-temp-frost={p > 0 ? p : undefined}
-                  className="wfx-surface wfx-temp-frost"
-                  style={{
-                    ...styleVars,
-                    padding: 16,
-                    borderRadius: 14,
-                    border: `1px solid ${cardBorder}`,
-                    background: bgSurface,
-                  }}
+                  className="wfx-surface wfx-temp-frost lab-card"
+                  style={styleVars}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                    <span style={{ fontSize: 12, fontWeight: 700 }}>{room.name}</span>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                    <span style={{ fontSize: 12, fontWeight: 700 }}>{zone.name}</span>
                     {badge && (
                       <span
+                        className="lab-mono"
                         style={{
                           fontSize: 9.5,
-                          fontWeight: 800,
+                          fontWeight: 700,
                           padding: '2px 6px',
                           borderRadius: 9999,
-                          background: 'rgba(125,211,252,0.18)',
+                          background: 'rgba(56, 189, 248, 0.16)',
                           color: isDark ? '#bae6fd' : '#0369a1',
                         }}
                       >
@@ -449,41 +430,23 @@ function DemoContent() {
                       </span>
                     )}
                   </div>
-                  <div style={{ fontSize: 28, fontWeight: 800 }}>{room.tempF}°F</div>
-                  <div style={{ fontSize: 11, color: mutedText, marginTop: 4 }}>{room.note}</div>
+                  <div className="lab-mono" style={{ fontSize: 28, fontWeight: 800 }}>
+                    {zone.tempF}&deg;F
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--lab-muted)', marginTop: 4 }}>{zone.note}</div>
                 </div>
               );
             })}
           </div>
         </section>
-
-        {/* Lower Scroll Section */}
-        <section
-          data-wfx-surface
-          className="wfx-surface"
-          style={{
-            padding: 28,
-            borderRadius: 18,
-            border: `1px solid ${cardBorder}`,
-            background: bgSurface,
-            marginBottom: 120,
-          }}
-        >
-          <h2 style={{ marginTop: 0, fontSize: 18 }}>Scroll-Locked Basin & Colliders</h2>
-          <p style={{ color: mutedText, marginBottom: 0, lineHeight: 1.6 }}>
-            Scroll down to inspect the footer precipitation basin. Accumulated snowdrifts, standing rainwater,
-            fracture ice sheets, and fallen leaves settle along the bottom curb with triggerable multi-stage
-            mechanical clearing animations.
-          </p>
-        </section>
       </main>
 
-      <footer style={{ borderTop: `1px solid ${cardBorder}`, paddingTop: 28 }}>
+      <footer style={{ marginTop: 'auto', borderTop: '1px solid var(--lab-border)' }}>
         <FooterBasin
           brand={{
-            fleetLabel: 'WEATHER-FX #01',
-            primaryColor: '#1e4a37',
-            accentColor: '#d4a746',
+            fleetLabel: 'LAB RIG #04',
+            primaryColor: '#1e293b',
+            accentColor: '#38bdf8',
           }}
         />
       </footer>
@@ -492,15 +455,25 @@ function DemoContent() {
 }
 
 export function DemoApp() {
+  const [telemetry, setTelemetry] = useState<AtmosphereTelemetry>({
+    fps: 60,
+    windMph: 8,
+    windAngleDeg: 18,
+    gustFactor: 1.0,
+    colliderCount: 0,
+    particleCount: 0,
+    spectralSeed: 2026,
+  });
+
   return (
     <AtmosphereProvider
-      location={{ lat: 40.4406, lon: -79.9959, name: 'Pittsburgh, PA', timeZone: 'America/New_York' }}
+      location={{ lat: 47.6062, lon: -122.3321, name: 'Weather Lab', timeZone: 'America/Los_Angeles' }}
       defaultWx="snow"
       defaultPower={3}
     >
       <AtmosphereWebGL />
-      <AtmosphereLayer locationLabel="Pittsburgh, PA" />
-      <DemoContent />
+      <AtmosphereLayer locationLabel="Weather Lab" onTelemetry={setTelemetry} />
+      <WorkbenchContent telemetry={telemetry} />
     </AtmosphereProvider>
   );
 }

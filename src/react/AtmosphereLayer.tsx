@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useAtmosphere } from './AtmosphereContext';
 import { useIsDark } from './useIsDark';
 import type { PowerLevel } from '../core/frostGenerator';
+import { CurlWindField } from '../core/spectralNoise';
 import { EVENT_CATALOG, type SpecialEventId, type SpecialEventInfo } from '../core/specialEvents';
 import {
   SurfacePhysicsEngine,
@@ -10,6 +11,16 @@ import {
 } from '../core/surfacePhysics';
 import { WEATHER_CATALOG, type WeatherCondition } from '../core/weatherCatalog';
 
+export interface AtmosphereTelemetry {
+  fps: number;
+  windMph: number;
+  windAngleDeg: number;
+  gustFactor: number;
+  colliderCount: number;
+  particleCount: number;
+  spectralSeed: number;
+}
+
 export interface AtmosphereLayerProps {
   /** Override surface collider discovery selectors or classifier. */
   colliderOptions?: SurfaceColliderOptions | undefined;
@@ -17,9 +28,11 @@ export interface AtmosphereLayerProps {
   locationLabel?: string | undefined;
   /** Render the bottom-left Atmosphere Studio badge & controls when active/previewing. Default: true. */
   showStudioBadge?: boolean | undefined;
+  /** Optional callback receiving live physics telemetry (~4 Hz). */
+  onTelemetry?: ((telemetry: AtmosphereTelemetry) => void) | undefined;
 }
 
-type FlakeVariant = 0 | 1 | 2;
+type FlakeVariant = 0 | 1 | 2 | 3 | 4 | 5;
 
 type SnowFlake = {
   x: number;
@@ -121,7 +134,7 @@ const EVENT_COLORS: Record<SpecialEventId, [string, string, string]> = {
 
 function buildSnowSpriteAtlas(): HTMLCanvasElement[] {
   const sprites: HTMLCanvasElement[] = [];
-  for (let variant = 0; variant < 3; variant++) {
+  for (let variant = 0; variant < 6; variant++) {
     const c = document.createElement('canvas');
     c.width = 28;
     c.height = 28;
@@ -131,12 +144,13 @@ function buildSnowSpriteAtlas(): HTMLCanvasElement[] {
       continue;
     }
     ctx.translate(14, 14);
-    const col = variant === 1 ? 'rgba(219,239,255,0.95)' : 'rgba(255,255,255,0.96)';
+    const col = variant % 2 === 1 ? 'rgba(219,239,255,0.95)' : 'rgba(255,255,255,0.96)';
     ctx.strokeStyle = col;
     ctx.fillStyle = col;
     ctx.lineCap = 'round';
 
     if (variant === 0) {
+      // Classical fernlike stellar dendrite
       for (let a = 0; a < 6; a++) {
         ctx.save();
         ctx.rotate((a * Math.PI) / 3);
@@ -159,6 +173,7 @@ function buildSnowSpriteAtlas(): HTMLCanvasElement[] {
         ctx.restore();
       }
     } else if (variant === 1) {
+      // Hexagonal sector plate
       ctx.lineWidth = 1.1;
       ctx.beginPath();
       for (let a = 0; a < 6; a++) {
@@ -183,7 +198,55 @@ function buildSnowSpriteAtlas(): HTMLCanvasElement[] {
         ctx.stroke();
         ctx.restore();
       }
+    } else if (variant === 2) {
+      // Solid faceted plate with inner star ribs
+      ctx.fillStyle = 'rgba(224,242,254,0.42)';
+      ctx.beginPath();
+      for (let a = 0; a < 6; a++) {
+        const ang = (a * Math.PI) / 3;
+        const px = Math.cos(ang) * 7.5;
+        const py = Math.sin(ang) * 7.5;
+        if (a === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.lineWidth = 1.0;
+      ctx.stroke();
+      for (let a = 0; a < 6; a++) {
+        const ang = (a * Math.PI) / 3;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(Math.cos(ang) * 9.5, Math.sin(ang) * 9.5);
+        ctx.stroke();
+      }
+    } else if (variant === 3) {
+      // Crossed atmospheric needle prisms
+      ctx.lineWidth = 1.3;
+      for (let a = 0; a < 3; a++) {
+        ctx.save();
+        ctx.rotate((a * Math.PI) / 3 + 0.25);
+        ctx.beginPath();
+        ctx.moveTo(-9, 0);
+        ctx.lineTo(9, 0);
+        ctx.stroke();
+        ctx.restore();
+      }
+    } else if (variant === 4) {
+      // Rimed irregular graupel pellet cluster
+      ctx.fillStyle = 'rgba(241,245,249,0.88)';
+      for (const [ox, oy, rr] of [
+        [-2.2, -1.6, 2.7],
+        [2.0, -0.9, 2.5],
+        [-0.6, 2.2, 2.8],
+        [0.4, -0.2, 2.4],
+      ] as const) {
+        ctx.beginPath();
+        ctx.arc(ox, oy, rr, 0, Math.PI * 2);
+        ctx.fill();
+      }
     } else {
+      // Soft atmospheric foreground bokeh crystal
       const g = ctx.createRadialGradient(0, 0, 0.5, 0, 0, 11);
       g.addColorStop(0, 'rgba(255,255,255,0.95)');
       g.addColorStop(0.42, 'rgba(224,242,254,0.52)');
@@ -380,6 +443,7 @@ export function AtmosphereLayer({
   colliderOptions,
   locationLabel,
   showStudioBadge = true,
+  onTelemetry,
 }: AtmosphereLayerProps = {}) {
   const {
     season,
@@ -389,6 +453,7 @@ export function AtmosphereLayer({
     condition,
     power,
     tierLabel,
+    frostPower,
     frost,
     activeEvents,
     enabled,
@@ -400,6 +465,7 @@ export function AtmosphereLayer({
     setEventOverrides,
     toggleEventOverride,
     resetOverrides,
+    spectralSeed,
     badgeDismissed,
     dismissBadge,
   } = useAtmosphere();
@@ -409,7 +475,12 @@ export function AtmosphereLayer({
   const surfaceCanvasRef = useRef<HTMLCanvasElement>(null);
   const atlasRef = useRef<HTMLCanvasElement[] | null>(null);
   const physicsRef = useRef<SurfacePhysicsEngine | null>(null);
+  const telemetryCbRef = useRef(onTelemetry);
   const [menuOpen, setMenuOpen] = useState(false);
+
+  useEffect(() => {
+    telemetryCbRef.current = onTelemetry;
+  }, [onTelemetry]);
 
   const isDay = weather.available
     ? weather.isDay !== false
@@ -498,7 +569,12 @@ export function AtmosphereLayer({
       sCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
     };
 
+    const baseWindMph = frost.windMph || weather.windMph || 5;
+    const windAngleDeg = (spectralSeed % 50) - 10;
+    const windField = new CurlWindField(spectralSeed, windAngleDeg);
+
     const drawSurfaceFrame = () => {
+      physics.syncElementFrost(frostPower, isDarkTheme, windAngleDeg, spectralSeed);
       physics.syncBounds();
       const sRect = surfaceCanvas.getBoundingClientRect();
       sCtx.clearRect(0, 0, sRect.width || W, sRect.height || bandHeight);
@@ -562,7 +638,7 @@ export function AtmosphereLayer({
         swayAmp: (isSnowing ? 10 : 5) + depth * (condition === 'snow' && power >= 3 ? 28 : 14),
         rot: Math.random() * Math.PI * 2,
         rotSpeed: (Math.random() - 0.5) * 1.4,
-        variant: Math.floor(Math.random() * 3) as FlakeVariant,
+        variant: Math.floor(Math.random() * 6) as FlakeVariant,
         iceBlue: Math.random() > 0.62,
       };
     });
@@ -578,7 +654,6 @@ export function AtmosphereLayer({
       targetDrops = Math.round(([20, 38, 58, 82][power - 1] ?? 38) * dScale);
     }
 
-    const baseWindMph = frost.windMph || weather.windMph || 5;
     const isSolidPellet = condition === 'hail' || condition === 'sleet';
     const rainSkew =
       condition === 'storm' || condition === 'hail'
@@ -693,7 +768,9 @@ export function AtmosphereLayer({
 
     let rafId = 0;
     let lastT = 0;
-    const windDrift = Math.min(48, Math.max(0, baseWindMph)) * 1.05;
+    let timeSec = 0;
+    let fpsEma = 60;
+    let lastTelemetryAt = 0;
 
     const step = (now: number) => {
       if (document.hidden) {
@@ -702,12 +779,17 @@ export function AtmosphereLayer({
       }
       const dt = Math.min(0.1, Math.max(0.004, (now - (lastT || now)) / 1000));
       lastT = now;
+      timeSec += dt;
+      fpsEma = fpsEma * 0.88 + Math.min(120, 1 / Math.max(0.004, dt)) * 0.12;
 
       const isDark = isDarkTheme;
       syncAirSize();
       ctx.clearRect(0, 0, W, H);
       physics.refreshColliders(W, H, false);
+      physics.syncElementFrost(frostPower, isDark, windAngleDeg, spectralSeed);
       physics.syncBounds();
+
+      const centerWind = windField.sample(W * 0.5, H * 0.5, timeSec, baseWindMph, power);
 
       const releasedLeaves: EjectedLeaf[] = [];
       physics.step(dt, condition, power, season, baseWindMph, releasedLeaves);
@@ -754,8 +836,6 @@ export function AtmosphereLayer({
       }
 
       if (flakes.length > 0) {
-        const gustWave =
-          condition === 'snow' && power >= 3 ? Math.sin(now * 0.0008) * (power * 16) : 0;
         const speedScale =
           condition === 'snow'
             ? 0.78 + power * 0.34
@@ -767,9 +847,10 @@ export function AtmosphereLayer({
           const f = flakes[i]!;
           f.phase += dt * f.swayFreq;
           f.rot += f.rotSpeed * dt;
+          const curl = windField.sample(f.x, f.y, timeSec, baseWindMph, power);
           const force = physics.applyAirForce(f, dt, 1.0);
-          f.y += ((14 + f.depth * 26) * speedScale + force.dvy * 12) * dt;
-          f.x += (Math.sin(f.phase) * f.swayAmp + (windDrift + gustWave) * f.depth) * dt + force.dvx * dt * 16;
+          f.y += ((14 + f.depth * 26) * speedScale + curl.vy * 0.22 * f.depth + force.dvy * 12) * dt;
+          f.x += (Math.sin(f.phase) * f.swayAmp * 0.55 + curl.vx * f.depth) * dt + force.dvx * dt * 16;
 
           if (isSnowing && physics.tryDepositSnowflake(f.x, f.y, f.r, power, f.iceBlue)) {
             f.y = -10 - Math.random() * 24;
@@ -1037,9 +1118,10 @@ export function AtmosphereLayer({
           const m = envMotes[i]!;
           m.phase += dt * m.freq;
           m.rot += m.rotSpeed * dt;
+          const curl = windField.sample(m.x, m.y, timeSec, baseWindMph, power);
           const force = physics.applyAirForce(m, dt, 1.35);
-          m.x += (m.vx + Math.sin(m.phase) * 14) * dt + force.dvx * dt * 18;
-          m.y += (m.vy + Math.cos(m.phase * 0.8) * 12) * dt + force.dvy * dt * 14;
+          m.x += (m.vx + curl.vx * 0.48 + Math.sin(m.phase) * 10) * dt + force.dvx * dt * 18;
+          m.y += (m.vy + curl.vy * 0.36 + Math.cos(m.phase * 0.8) * 10) * dt + force.dvy * dt * 14;
           if ((m.leaf || m.petal) && physics.trySettleLeaf(m.x, m.y, m.r, m.colorIdx, Boolean(m.petal))) {
             m.x = -12;
             m.y = 40 + Math.random() * (H * 0.75);
@@ -1154,6 +1236,19 @@ export function AtmosphereLayer({
       const aRect = canvas.getBoundingClientRect();
       physics.render(ctx, isDark, aRect.left, aRect.top, 'fixed');
 
+      if (telemetryCbRef.current && now - lastTelemetryAt >= 240) {
+        lastTelemetryAt = now;
+        telemetryCbRef.current({
+          fps: Math.round(fpsEma),
+          windMph: Math.round(Math.hypot(centerWind.vx, centerWind.vy) * 0.42),
+          windAngleDeg: Math.round((centerWind.angleRad * 180) / Math.PI),
+          gustFactor: Number(centerWind.gustFactor.toFixed(2)),
+          colliderCount: physics.colliders.length,
+          particleCount: flakes.length + drops.length + envMotes.length + ribbons.length + physics.iceShards.length,
+          spectralSeed,
+        });
+      }
+
       rafId = requestAnimationFrame(step);
     };
 
@@ -1181,7 +1276,7 @@ export function AtmosphereLayer({
       window.removeEventListener('scroll', onScroll);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [enabled, condition, power, isDay, season, frost.windMph, weather.windMph, activeEvents, isDarkTheme, colliderOptions]);
+  }, [enabled, condition, power, frostPower, spectralSeed, isDay, season, frost.windMph, weather.windMph, activeEvents, isDarkTheme, colliderOptions]);
 
   const hasPreview = wxOverride !== 'auto' || powerOverride !== 'auto' || eventOverrides !== 'auto';
   const showBadge = showStudioBadge && Boolean(enabled && !badgeDismissed && (activeEvents.length > 0 || hasPreview));
