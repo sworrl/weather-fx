@@ -1,0 +1,1360 @@
+import type { PowerLevel } from './frostGenerator';
+import type { Season } from './seasonalTheme';
+import type { WeatherCondition } from './weatherCatalog';
+
+/**
+ * Physically simulated footer precipitation basin with 4 multi-stage
+ * user-triggerable clearing rigs.
+ *
+ * All simulation arrays allocate zero React state during animation frames;
+ * HUD telemetry notifies subscribers only when quantized labels change.
+ */
+
+export type BasinMode = 'snow' | 'water' | 'ice' | 'leaves' | 'mist' | 'dry';
+export type DemoFillKind = 'snow' | 'water' | 'ice' | 'leaves';
+
+export interface BasinBrandConfig {
+  /** Lettering painted along the plow truck side panel. Default: 'HEAVY PLOW #01'. */
+  fleetLabel?: string;
+  /** Primary rig cab & sweeper hull fill color. Default: '#1e4a37'. */
+  primaryColor?: string;
+  /** Accent stripe & moldboard fill color. Default: '#d4a746'. */
+  accentColor?: string;
+  /** Dry baseline HUD status label. Default: 'Basin Dry'. */
+  dryLabel?: string;
+  /** Custom button labels per basin mode. */
+  clearButtonLabels?: Partial<Record<BasinMode, string>>;
+}
+
+export interface BasinHudState {
+  mode: BasinMode;
+  fillPct: number;
+  depthLabel: string;
+  buttonLabel: string;
+  clearing: boolean;
+  stageLabel: string;
+  hasContent: boolean;
+}
+
+interface RoosterParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  r: number;
+  age: number;
+  maxAge: number;
+  kind: 'snow' | 'salt' | 'spray' | 'shard' | 'steam' | 'spark' | 'bubble';
+  rot: number;
+  rotSpeed: number;
+  iceBlue: boolean;
+}
+
+interface StormSplash {
+  x: number;
+  y: number;
+  age: number;
+  maxAge: number;
+  maxR: number;
+}
+
+interface BasinLeaf {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  r: number;
+  rot: number;
+  rotSpeed: number;
+  colorIdx: number;
+  isPetal: boolean;
+  settled: boolean;
+}
+
+interface IceCrack {
+  x: number;
+  y: number;
+  branches: [number, number, number, number][];
+  alpha: number;
+}
+
+interface IceStone {
+  x: number;
+  y: number;
+  r: number;
+  rot: number;
+}
+
+const BIN_W = 6;
+
+const DEFAULT_BRAND: Required<Omit<BasinBrandConfig, 'clearButtonLabels'>> = {
+  fleetLabel: 'HEAVY PLOW #01',
+  primaryColor: '#1e4a37',
+  accentColor: '#d4a746',
+  dryLabel: 'Basin Dry',
+};
+
+export function mapConditionToBasinMode(condition: WeatherCondition): BasinMode {
+  switch (condition) {
+    case 'snow':
+    case 'sleet':
+      return 'snow';
+    case 'rain':
+    case 'storm':
+      return 'water';
+    case 'freezing_rain':
+    case 'hail':
+      return 'ice';
+    case 'wind':
+      return 'leaves';
+    case 'fog':
+    case 'freezing_fog':
+      return 'mist';
+    default:
+      return 'dry';
+  }
+}
+
+export class FooterBasinEngine {
+  private width = 1200;
+  private height = 156;
+  private binsCount = 200;
+
+  private snowBins: Float32Array<ArrayBuffer> = new Float32Array(200);
+  private waterH: Float32Array<ArrayBuffer> = new Float32Array(200);
+  private waterV: Float32Array<ArrayBuffer> = new Float32Array(200);
+  private iceBins: Float32Array<ArrayBuffer> = new Float32Array(200);
+  private iceStones: IceStone[] = [];
+  private iceCracks: IceCrack[] = [];
+  private leaves: BasinLeaf[] = [];
+  private mistDensity: Float32Array<ArrayBuffer> = new Float32Array(200);
+
+  private particles: RoosterParticle[] = [];
+  private splashes: StormSplash[] = [];
+
+  private condition: WeatherCondition = 'clear';
+  private power: PowerLevel = 2;
+  private season: Season = 'winter';
+  private windMph = 8;
+  private enabled = true;
+  private manualOverrideMode: BasinMode | null = null;
+  private brand: Required<Omit<BasinBrandConfig, 'clearButtonLabels'>> & {
+    clearButtonLabels: Partial<Record<BasinMode, string>>;
+  };
+
+  private clearing = false;
+  private clearMode: BasinMode = 'snow';
+  private clearElapsed = 0;
+  private clearDuration = 4.8;
+  private clearedGlowTimer = 0;
+  private drainLedsGreen = 0;
+
+  private pointer = {
+    active: false,
+    x: -9999,
+    y: -9999,
+    vx: 0,
+    vy: 0,
+    speed: 0,
+    lastAt: 0,
+  };
+
+  private hudCallback: ((hud: BasinHudState) => void) | null = null;
+  private lastHudKey = '';
+
+  constructor(brandConfig: BasinBrandConfig = {}) {
+    this.brand = {
+      fleetLabel: brandConfig.fleetLabel ?? DEFAULT_BRAND.fleetLabel,
+      primaryColor: brandConfig.primaryColor ?? DEFAULT_BRAND.primaryColor,
+      accentColor: brandConfig.accentColor ?? DEFAULT_BRAND.accentColor,
+      dryLabel: brandConfig.dryLabel ?? DEFAULT_BRAND.dryLabel,
+      clearButtonLabels: brandConfig.clearButtonLabels ?? {},
+    };
+  }
+
+  public setBrand(brandConfig: BasinBrandConfig): void {
+    this.brand = {
+      fleetLabel: brandConfig.fleetLabel ?? this.brand.fleetLabel,
+      primaryColor: brandConfig.primaryColor ?? this.brand.primaryColor,
+      accentColor: brandConfig.accentColor ?? this.brand.accentColor,
+      dryLabel: brandConfig.dryLabel ?? this.brand.dryLabel,
+      clearButtonLabels: brandConfig.clearButtonLabels ?? this.brand.clearButtonLabels,
+    };
+    this.emitHud(true);
+  }
+
+  public onHudChange(cb: (hud: BasinHudState) => void): void {
+    this.hudCallback = cb;
+    this.emitHud(true);
+  }
+
+  public resize(w: number, h: number): void {
+    const cleanW = Math.max(120, w);
+    const cleanH = Math.max(100, h);
+    const nextBins = Math.max(24, Math.ceil(cleanW / BIN_W));
+    if (nextBins !== this.binsCount) {
+      const resample = (oldArr: Float32Array): Float32Array<ArrayBuffer> => {
+        const out = new Float32Array(nextBins);
+        for (let i = 0; i < nextBins; i++) {
+          const srcIdx = Math.min(oldArr.length - 1, Math.floor((i / nextBins) * oldArr.length));
+          out[i] = oldArr[srcIdx] ?? 0;
+        }
+        return out;
+      };
+      this.snowBins = resample(this.snowBins);
+      this.waterH = resample(this.waterH);
+      this.waterV = new Float32Array(nextBins);
+      this.iceBins = resample(this.iceBins);
+      this.mistDensity = resample(this.mistDensity);
+      this.binsCount = nextBins;
+    }
+    this.width = cleanW;
+    this.height = cleanH;
+  }
+
+  public setWeather(
+    enabled: boolean,
+    condition: WeatherCondition,
+    power: PowerLevel,
+    season: Season,
+    windMph: number,
+  ): void {
+    const prevBase = mapConditionToBasinMode(this.condition);
+    const nextBase = mapConditionToBasinMode(condition);
+    this.enabled = enabled;
+    this.condition = condition;
+    this.power = power;
+    this.season = season;
+    this.windMph = windMph;
+
+    if (prevBase !== nextBase) {
+      this.manualOverrideMode = null;
+      if (enabled && nextBase !== 'dry' && !this.clearing) {
+        this.seedInitialFill(nextBase, power);
+      }
+    } else if (enabled && nextBase !== 'dry' && !this.clearing && !this.hasAccumulatedContent()) {
+      this.seedInitialFill(nextBase, power);
+    }
+    this.emitHud(true);
+  }
+
+  private effectiveMode(): BasinMode {
+    if (this.clearing) return this.clearMode;
+    if (this.manualOverrideMode) return this.manualOverrideMode;
+    return mapConditionToBasinMode(this.condition);
+  }
+
+  public seedInitialFill(mode: BasinMode, power: PowerLevel = this.power): void {
+    const scale = 0.48 + power * 0.12;
+    const W = this.width;
+    const Y = this.height;
+
+    if (mode === 'snow') {
+      this.waterH.fill(0);
+      this.iceBins.fill(0);
+      this.mistDensity.fill(0);
+      for (let i = 0; i < this.binsCount; i++) {
+        const u = i / Math.max(1, this.binsCount - 1);
+        const drift =
+          Math.sin(u * Math.PI * 3.2 + 0.6) * 4.5 +
+          Math.cos(u * Math.PI * 7.1) * 2.2 +
+          (1 - Math.abs(u * 2 - 1) * 0.35) * 10;
+        this.snowBins[i] = Math.max(6, Math.min(44, (14 + power * 5 + drift * 0.65) * scale));
+      }
+    } else if (mode === 'water') {
+      this.snowBins.fill(0);
+      this.iceBins.fill(0);
+      this.mistDensity.fill(0);
+      const baseDepth = 13 + power * 5.5;
+      for (let i = 0; i < this.binsCount; i++) {
+        this.waterH[i] = baseDepth + Math.sin(i * 0.28) * 1.4;
+        this.waterV[i] = Math.cos(i * 0.22) * 4;
+      }
+    } else if (mode === 'ice') {
+      this.snowBins.fill(0);
+      this.waterH.fill(0);
+      this.mistDensity.fill(0);
+      const thick = 9 + power * 3.5;
+      for (let i = 0; i < this.binsCount; i++) {
+        this.iceBins[i] = thick + Math.sin(i * 0.45) * 2.2;
+      }
+      this.iceStones = Array.from({ length: 14 + power * 6 }, () => ({
+        x: 24 + Math.random() * Math.max(60, W - 48),
+        y: Y - thick - 2 - Math.random() * 4,
+        r: 2.2 + Math.random() * 2.6,
+        rot: Math.random() * Math.PI * 2,
+      }));
+      this.iceCracks = [];
+      for (let k = 0; k < 4; k++) {
+        this.addCrackAt((k + 0.5) * (W / 4), Y - 8);
+      }
+    } else if (mode === 'leaves') {
+      this.snowBins.fill(0);
+      this.waterH.fill(0);
+      this.iceBins.fill(0);
+      this.mistDensity.fill(0);
+      const isPetal = this.season === 'spring';
+      const count = 42 + power * 18;
+      this.leaves = Array.from({ length: count }, (_, idx) => {
+        const rx = Math.random() * W;
+        const pileBias = Math.sin((rx / Math.max(1, W)) * Math.PI * 3.4) * 6 + 6;
+        return {
+          x: rx,
+          y: Y - 4 - Math.random() * Math.max(8, pileBias + power * 4),
+          vx: 0,
+          vy: 0,
+          r: 3.4 + Math.random() * 2.6,
+          rot: (Math.random() - 0.5) * 2.2,
+          rotSpeed: 0,
+          colorIdx: idx % 3,
+          isPetal,
+          settled: true,
+        };
+      });
+    } else if (mode === 'mist') {
+      for (let i = 0; i < this.binsCount; i++) {
+        this.mistDensity[i] = 0.65 + Math.sin(i * 0.18) * 0.25;
+      }
+    }
+  }
+
+  public triggerDemoFill(kind: DemoFillKind): void {
+    this.clearing = false;
+    this.manualOverrideMode = kind;
+    this.seedInitialFill(kind, Math.max(2, this.power) as PowerLevel);
+    this.emitHud(true);
+  }
+
+  public triggerClear(): void {
+    if (this.clearing) return;
+    let mode = this.effectiveMode();
+    if (!this.hasAccumulatedContent()) {
+      if (mode === 'dry') mode = 'snow';
+      this.seedInitialFill(mode, Math.max(2, this.power) as PowerLevel);
+    }
+    this.clearMode = mode === 'dry' ? 'snow' : mode;
+    this.clearing = true;
+    this.clearElapsed = 0;
+    this.clearDuration = this.clearMode === 'water' || this.clearMode === 'leaves' || this.clearMode === 'mist' ? 4.6 : 5.0;
+    this.drainLedsGreen = 0;
+    this.emitHud(true);
+  }
+
+  public clearInstantReducedMotion(): void {
+    this.snowBins.fill(0);
+    this.waterH.fill(0);
+    this.waterV.fill(0);
+    this.iceBins.fill(0);
+    this.mistDensity.fill(0);
+    this.iceStones = [];
+    this.iceCracks = [];
+    this.leaves = [];
+    this.particles = [];
+    this.clearing = false;
+    this.clearedGlowTimer = 1.6;
+    this.emitHud(true);
+  }
+
+  public onPointerMove(x: number, y: number): void {
+    const now = performance.now();
+    const dt = Math.max(0.008, Math.min(0.08, (now - (this.pointer.lastAt || now)) / 1000));
+    const vx = this.pointer.active ? (x - this.pointer.x) / dt : 0;
+    const vy = this.pointer.active ? (y - this.pointer.y) / dt : 0;
+    this.pointer.vx = this.pointer.vx * 0.45 + Math.max(-2200, Math.min(2200, vx)) * 0.55;
+    this.pointer.vy = this.pointer.vy * 0.45 + Math.max(-2200, Math.min(2200, vy)) * 0.55;
+    this.pointer.speed = Math.hypot(this.pointer.vx, this.pointer.vy);
+    this.pointer.x = x;
+    this.pointer.y = y;
+    this.pointer.active = true;
+    this.pointer.lastAt = now;
+
+    const mode = this.effectiveMode();
+    const bin = Math.min(this.binsCount - 1, Math.max(0, Math.floor(x / BIN_W)));
+    if (mode === 'water' && (this.waterH[bin] ?? 0) > 2 && y >= this.height - (this.waterH[bin] ?? 0) - 24) {
+      const imp = Math.max(-180, Math.min(180, this.pointer.vy * 0.14));
+      this.waterV[bin] = (this.waterV[bin] ?? 0) + imp;
+    } else if (mode === 'snow' && this.pointer.speed > 35 && y >= this.height - 52) {
+      for (let k = Math.max(0, bin - 4); k <= Math.min(this.binsCount - 1, bin + 4); k++) {
+        const cur = this.snowBins[k] ?? 0;
+        if (cur > 0.5) {
+          const factor = 1 - Math.abs(k - bin) / 5;
+          const cut = cur * 0.22 * factor;
+          this.snowBins[k] = Math.max(0, cur - cut);
+          if (Math.random() < 0.35 && this.particles.length < 240) {
+            this.particles.push({
+              x: k * BIN_W,
+              y: this.height - cur,
+              vx: this.pointer.vx * 0.28 + (Math.random() - 0.5) * 80,
+              vy: -55 - Math.random() * 65,
+              r: 1.5 + Math.random() * 1.8,
+              age: 0,
+              maxAge: 0.65,
+              kind: 'snow',
+              rot: 0,
+              rotSpeed: 0,
+              iceBlue: Math.random() > 0.5,
+            });
+          }
+        }
+      }
+    } else if (mode === 'leaves' && this.pointer.speed > 35) {
+      for (let i = 0; i < this.leaves.length; i++) {
+        const lf = this.leaves[i]!;
+        if (Math.hypot(lf.x - x, lf.y - y) < 48) {
+          lf.settled = false;
+          lf.vx += this.pointer.vx * 0.25 + (Math.random() - 0.5) * 70;
+          lf.vy -= 65 + Math.random() * 80;
+          lf.rotSpeed = (Math.random() - 0.5) * 9;
+        }
+      }
+    }
+  }
+
+  public onPointerDown(x: number, y: number): void {
+    const mode = this.effectiveMode();
+    if (mode === 'ice') {
+      this.addCrackAt(x, Math.max(this.height - 22, y));
+      for (let k = 0; k < 6; k++) {
+        if (this.particles.length < 240) {
+          this.particles.push({
+            x,
+            y: Math.max(this.height - 18, y),
+            vx: (Math.random() - 0.5) * 140,
+            vy: -70 - Math.random() * 90,
+            r: 1.8 + Math.random() * 2,
+            age: 0,
+            maxAge: 0.7,
+            kind: 'shard',
+            rot: Math.random() * Math.PI,
+            rotSpeed: (Math.random() - 0.5) * 10,
+            iceBlue: true,
+          });
+        }
+      }
+    } else if (mode === 'water') {
+      const bin = Math.min(this.binsCount - 1, Math.max(0, Math.floor(x / BIN_W)));
+      this.waterV[bin] = (this.waterV[bin] ?? 0) - 240;
+      if (bin > 1) this.waterV[bin - 1] = (this.waterV[bin - 1] ?? 0) - 140;
+      if (bin + 1 < this.binsCount) this.waterV[bin + 1] = (this.waterV[bin + 1] ?? 0) - 140;
+      this.splashes.push({ x, y: this.height - (this.waterH[bin] ?? 0), age: 0, maxAge: 0.35, maxR: 16 });
+    }
+  }
+
+  public onPointerLeave(): void {
+    this.pointer.active = false;
+  }
+
+  private addCrackAt(x: number, y: number): void {
+    if (this.iceCracks.length > 22) this.iceCracks.shift();
+    const branches: [number, number, number, number][] = [];
+    const spokes = 4 + Math.floor(Math.random() * 3);
+    for (let i = 0; i < spokes; i++) {
+      const ang = (i / spokes) * Math.PI * 2 + (Math.random() - 0.5) * 0.4;
+      const len = 10 + Math.random() * 18;
+      branches.push([0, 0, Math.cos(ang) * len, Math.sin(ang) * len * 0.48]);
+    }
+    this.iceCracks.push({ x, y, branches, alpha: 0.9 });
+  }
+
+  private hasAccumulatedContent(): boolean {
+    const mode = this.effectiveMode();
+    if (mode === 'snow') {
+      let sum = 0;
+      for (let i = 0; i < this.binsCount; i++) sum += this.snowBins[i] ?? 0;
+      return sum / this.binsCount > 0.8;
+    }
+    if (mode === 'water') {
+      let sum = 0;
+      for (let i = 0; i < this.binsCount; i++) sum += this.waterH[i] ?? 0;
+      return sum / this.binsCount > 1.2;
+    }
+    if (mode === 'ice') {
+      let sum = 0;
+      for (let i = 0; i < this.binsCount; i++) sum += this.iceBins[i] ?? 0;
+      return sum / this.binsCount > 0.8 || this.iceStones.length > 0;
+    }
+    if (mode === 'leaves') return this.leaves.length > 2;
+    if (mode === 'mist') {
+      let sum = 0;
+      for (let i = 0; i < this.binsCount; i++) sum += this.mistDensity[i] ?? 0;
+      return sum / this.binsCount > 0.08;
+    }
+    return false;
+  }
+
+  public getHudState(): BasinHudState {
+    const mode = this.effectiveMode();
+    const hasContent = this.hasAccumulatedContent();
+    let fillPct = 0;
+    let depthLabel = this.brand.dryLabel;
+
+    if (mode === 'snow') {
+      let maxB = 0;
+      let sum = 0;
+      for (let i = 0; i < this.binsCount; i++) {
+        const v = this.snowBins[i] ?? 0;
+        sum += v;
+        if (v > maxB) maxB = v;
+      }
+      const avg = sum / Math.max(1, this.binsCount);
+      fillPct = Math.min(100, Math.round((avg / 38) * 100));
+      const inches = (avg * 0.14).toFixed(1);
+      depthLabel = avg > 0.8 ? `Snowpack ${inches}" (Peak ${(maxB * 0.14).toFixed(1)}")` : 'Snow Lane Clear';
+    } else if (mode === 'water') {
+      let sum = 0;
+      for (let i = 0; i < this.binsCount; i++) sum += this.waterH[i] ?? 0;
+      const avg = sum / Math.max(1, this.binsCount);
+      fillPct = Math.min(100, Math.round((avg / 34) * 100));
+      depthLabel = avg > 1.2 ? `Standing Water ${(avg * 0.11).toFixed(1)}"` : 'Storm Basin Drained';
+    } else if (mode === 'ice') {
+      let sum = 0;
+      for (let i = 0; i < this.binsCount; i++) sum += this.iceBins[i] ?? 0;
+      const avg = sum / Math.max(1, this.binsCount);
+      fillPct = Math.min(100, Math.round((avg / 24) * 100));
+      depthLabel = avg > 0.8 ? `Glaze Ice ${(avg * 0.06).toFixed(1)}"` : 'Basin De-Iced';
+    } else if (mode === 'leaves') {
+      fillPct = Math.min(100, Math.round((this.leaves.length / 80) * 100));
+      depthLabel = this.leaves.length > 2 ? `${this.leaves.length} Leaves Drifted` : 'Basin Swept';
+    } else if (mode === 'mist') {
+      let sum = 0;
+      for (let i = 0; i < this.binsCount; i++) sum += this.mistDensity[i] ?? 0;
+      const avg = sum / Math.max(1, this.binsCount);
+      fillPct = Math.min(100, Math.round(avg * 100));
+      depthLabel = avg > 0.08 ? 'Surface Fog Bank' : 'Surface Air Clear';
+    }
+
+    const labels = this.brand.clearButtonLabels;
+    let buttonLabel = labels[mode] ?? 'Dispatch Snowplow';
+    if (!labels[mode]) {
+      if (mode === 'water') buttonLabel = 'Open Storm Drains';
+      else if (mode === 'ice') buttonLabel = 'Run Thermal De-Icer';
+      else if (mode === 'leaves' || mode === 'mist') buttonLabel = 'Run Turbine Sweeper';
+    }
+
+    let stageLabel = '';
+    if (this.clearing) {
+      const p = this.clearElapsed;
+      if (this.clearMode === 'snow') {
+        stageLabel = p < 0.6 ? 'WARMING PLOW RIG' : p < 4.2 ? 'PLOW BLADE ENGAGED' : 'LANE CLEARED & SALTED';
+      } else if (this.clearMode === 'water') {
+        stageLabel = p < 0.7 ? 'UNLOCKING SUMP GRATES' : p < 3.7 ? 'VORTEX DRAINS OPEN' : 'BASIN DRY & LOCKED';
+      } else if (this.clearMode === 'ice') {
+        stageLabel = p < 0.8 ? 'ENGAGING ICE BREAKER' : p < 4.1 ? 'SHATTERING GLAZE & STEAM MELT' : 'SURFACE DRY & CLEAR';
+      } else {
+        stageLabel = p < 0.6 ? 'SPOOLING TURBINE 2400 RPM' : p < 3.8 ? 'AIR CURTAIN SWEEP' : 'SURFACE CLEAR';
+      }
+    }
+
+    return { mode, fillPct, depthLabel, buttonLabel, clearing: this.clearing, stageLabel, hasContent };
+  }
+
+  private emitHud(force = false): void {
+    if (!this.hudCallback) return;
+    const st = this.getHudState();
+    const key = `${st.mode}|${st.fillPct}|${st.clearing}|${st.stageLabel}|${st.hasContent}|${st.buttonLabel}`;
+    if (force || key !== this.lastHudKey) {
+      this.lastHudKey = key;
+      this.hudCallback(st);
+    }
+  }
+
+  public step(dt: number): void {
+    if (!this.enabled) return;
+    if (this.clearedGlowTimer > 0) this.clearedGlowTimer = Math.max(0, this.clearedGlowTimer - dt);
+    if (this.drainLedsGreen > 0) this.drainLedsGreen = Math.max(0, this.drainLedsGreen - dt);
+
+    const mode = this.effectiveMode();
+    const maxSnow = 26 + this.power * 5;
+    const maxWater = 20 + this.power * 4;
+    const maxIce = 14 + this.power * 3;
+
+    if (!this.clearing && !this.manualOverrideMode) {
+      if (mode === 'snow') {
+        const rate = dt * (0.45 + this.power * 0.55);
+        for (let i = 0; i < this.binsCount; i++) {
+          const cur = this.snowBins[i] ?? 0;
+          if (cur < maxSnow) {
+            this.snowBins[i] = Math.min(maxSnow, cur + rate * (0.65 + 0.35 * Math.sin(i * 0.7 + performance.now() * 0.002)));
+          }
+        }
+      } else if (mode === 'water') {
+        const rate = dt * (0.35 + this.power * 0.45);
+        for (let i = 0; i < this.binsCount; i++) {
+          if ((this.waterH[i] ?? 0) < maxWater) {
+            this.waterH[i] = (this.waterH[i] ?? 0) + rate;
+          }
+        }
+        if (Math.random() < dt * (4 + this.power * 4)) {
+          const idx = Math.floor(Math.random() * this.binsCount);
+          this.waterV[idx] = (this.waterV[idx] ?? 0) - (35 + this.power * 16);
+          if (this.splashes.length < 32) {
+            this.splashes.push({
+              x: idx * BIN_W,
+              y: this.height - (this.waterH[idx] ?? 0),
+              age: 0,
+              maxAge: 0.28,
+              maxR: 7 + this.power * 1.5,
+            });
+          }
+        }
+      } else if (mode === 'ice') {
+        for (let i = 0; i < this.binsCount; i++) {
+          if ((this.iceBins[i] ?? 0) < maxIce) {
+            this.iceBins[i] = (this.iceBins[i] ?? 0) + dt * (0.28 + this.power * 0.25);
+          }
+        }
+      } else if (mode === 'leaves') {
+        if (this.leaves.length < 36 + this.power * 16 && Math.random() < dt * (3 + this.power * 3)) {
+          this.leaves.push({
+            x: -10,
+            y: Math.random() * (this.height * 0.4),
+            vx: 90 + this.power * 40,
+            vy: 35 + Math.random() * 40,
+            r: 3.4 + Math.random() * 2.4,
+            rot: Math.random() * Math.PI * 2,
+            rotSpeed: (Math.random() - 0.5) * 6,
+            colorIdx: Math.floor(Math.random() * 3),
+            isPetal: this.season === 'spring',
+            settled: false,
+          });
+        }
+      }
+    }
+
+    for (let i = 0; i < this.binsCount - 1; i++) {
+      const diff = (this.snowBins[i] ?? 0) - (this.snowBins[i + 1] ?? 0);
+      if (Math.abs(diff) > 1.4) {
+        const move = diff * Math.min(0.32, dt * 6);
+        this.snowBins[i] = (this.snowBins[i] ?? 0) - move;
+        this.snowBins[i + 1] = (this.snowBins[i + 1] ?? 0) + move;
+      }
+    }
+
+    const n = this.binsCount;
+    const tension = 0.22;
+    const dampening = 0.965;
+    for (let i = 0; i < n; i++) {
+      const left = i > 0 ? (this.waterH[i - 1] ?? 0) : (this.waterH[i] ?? 0);
+      const right = i < n - 1 ? (this.waterH[i + 1] ?? 0) : (this.waterH[i] ?? 0);
+      const cur = this.waterH[i] ?? 0;
+      const force = (left + right - 2 * cur) * tension * 320;
+      this.waterV[i] = ((this.waterV[i] ?? 0) + force * dt) * dampening;
+    }
+    for (let i = 0; i < n; i++) {
+      this.waterH[i] = Math.max(0, (this.waterH[i] ?? 0) + (this.waterV[i] ?? 0) * dt);
+    }
+
+    for (let i = this.leaves.length - 1; i >= 0; i--) {
+      const lf = this.leaves[i]!;
+      if (!lf.settled) {
+        lf.vy += 150 * dt;
+        lf.vx += Math.sin(performance.now() * 0.004 + i) * 28 * dt;
+        lf.x += lf.vx * dt;
+        lf.y += lf.vy * dt;
+        lf.rot += lf.rotSpeed * dt;
+        if (lf.y >= this.height - 5 - Math.random() * 6 && lf.vy > 0) {
+          if (lf.x > this.width + 20 || lf.x < -30) {
+            this.leaves.splice(i, 1);
+            continue;
+          }
+          lf.y = this.height - 4 - Math.random() * 10;
+          lf.vx = 0;
+          lf.vy = 0;
+          lf.rotSpeed = 0;
+          lf.settled = true;
+        } else if (lf.x > this.width + 60) {
+          this.leaves.splice(i, 1);
+        }
+      }
+    }
+
+    if (this.clearing) {
+      this.clearElapsed += dt;
+      this.stepClearingAnimation(dt);
+      if (this.clearElapsed >= this.clearDuration) {
+        this.clearing = false;
+        this.manualOverrideMode = null;
+        this.clearedGlowTimer = 2.0;
+        if (this.clearMode === 'water') this.drainLedsGreen = 3.0;
+        this.emitHud(true);
+      }
+    }
+
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const p = this.particles[i]!;
+      p.age += dt;
+      if (p.age >= p.maxAge) {
+        this.particles.splice(i, 1);
+        continue;
+      }
+      if (p.kind === 'steam') {
+        p.vy -= 18 * dt;
+        p.vx *= 0.98;
+        p.r += dt * 7;
+      } else if (p.kind === 'bubble') {
+        p.vy = -26;
+      } else {
+        p.vy += (p.kind === 'salt' ? 420 : 310) * dt;
+        p.vx += this.windMph * 0.4 * dt;
+      }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.rot += p.rotSpeed * dt;
+      if (p.kind === 'shard' && p.y > this.height - 2) {
+        p.y = this.height - 2;
+        p.vy = -Math.abs(p.vy) * 0.35;
+      }
+    }
+
+    for (let i = this.splashes.length - 1; i >= 0; i--) {
+      const s = this.splashes[i]!;
+      s.age += dt;
+      if (s.age >= s.maxAge) this.splashes.splice(i, 1);
+    }
+
+    this.emitHud(false);
+  }
+
+  private getRigX(startPhase: number, endPhase: number): number {
+    const t = Math.min(1, Math.max(0, (this.clearElapsed - startPhase) / (endPhase - startPhase)));
+    return -180 + t * (this.width + 380);
+  }
+
+  private stepClearingAnimation(dt: number): void {
+    const e = this.clearElapsed;
+    const W = this.width;
+    const H = this.height;
+
+    if (this.clearMode === 'snow') {
+      if (e >= 0.15 && e <= 0.6 && Math.random() < 0.45 && this.particles.length < 260) {
+        this.particles.push({
+          x: 18,
+          y: H - 62,
+          vx: 15 + Math.random() * 20,
+          vy: -38 - Math.random() * 18,
+          r: 3.5 + Math.random() * 2.5,
+          age: 0,
+          maxAge: 0.9,
+          kind: 'steam',
+          rot: 0,
+          rotSpeed: 0,
+          iceBlue: false,
+        });
+      }
+      if (e >= 0.6 && e <= 4.35) {
+        const truckX = this.getRigX(0.6, 4.35);
+        const bladeFrontX = truckX + 124;
+        const binCutEnd = Math.min(this.binsCount - 1, Math.floor(bladeFrontX / BIN_W));
+        const binCutStart = Math.max(0, binCutEnd - 6);
+        let displaced = 0;
+        for (let i = 0; i <= binCutStart; i++) {
+          this.snowBins[i] = 0;
+        }
+        for (let i = binCutStart; i <= binCutEnd; i++) {
+          const depth = this.snowBins[i] ?? 0;
+          if (depth > 0.2) {
+            displaced += depth;
+            this.snowBins[i] = 0;
+          }
+        }
+        for (let k = 1; k <= 4; k++) {
+          const idx = binCutEnd + k;
+          if (idx < this.binsCount && displaced > 0.5) {
+            this.snowBins[idx] = Math.min(48, (this.snowBins[idx] ?? 0) + displaced * (0.045 / k));
+          }
+        }
+        const burstN = displaced > 1 ? 6 : 2;
+        if (bladeFrontX > 0 && bladeFrontX < W + 40) {
+          for (let k = 0; k < burstN; k++) {
+            if (this.particles.length < 320) {
+              this.particles.push({
+                x: bladeFrontX - Math.random() * 10,
+                y: H - 10 - Math.random() * 14,
+                vx: 95 + Math.random() * 115,
+                vy: -(95 + Math.random() * 125 + Math.min(40, displaced * 0.8)),
+                r: 1.6 + Math.random() * 2.4,
+                age: 0,
+                maxAge: 0.85 + Math.random() * 0.45,
+                kind: 'snow',
+                rot: 0,
+                rotSpeed: 0,
+                iceBlue: Math.random() > 0.45,
+              });
+            }
+          }
+        }
+        const spreaderX = truckX - 10;
+        if (spreaderX > 0 && spreaderX < W && Math.random() < 0.85 && this.particles.length < 320) {
+          this.particles.push({
+            x: spreaderX,
+            y: H - 16,
+            vx: -(40 + Math.random() * 75),
+            vy: -(35 + Math.random() * 45),
+            r: 1.1 + Math.random() * 1.1,
+            age: 0,
+            maxAge: 0.55,
+            kind: 'salt',
+            rot: 0,
+            rotSpeed: 0,
+            iceBlue: false,
+          });
+        }
+      }
+    } else if (this.clearMode === 'water') {
+      const drains = [0.22 * this.binsCount, 0.5 * this.binsCount, 0.78 * this.binsCount];
+      if (e >= 0.4 && e < 0.7) {
+        for (const dBin of drains) {
+          if (Math.random() < 0.45 && this.particles.length < 220) {
+            this.particles.push({
+              x: dBin * BIN_W + (Math.random() - 0.5) * 14,
+              y: H - 4,
+              vx: (Math.random() - 0.5) * 16,
+              vy: -30,
+              r: 1.4 + Math.random() * 1.2,
+              age: 0,
+              maxAge: 0.45,
+              kind: 'bubble',
+              rot: 0,
+              rotSpeed: 0,
+              iceBlue: true,
+            });
+          }
+        }
+      }
+      if (e >= 0.7 && e <= 4.0) {
+        const suctionRate = dt * (12 + this.power * 3.5);
+        for (let i = 0; i < this.binsCount; i++) {
+          let nearestDist = 9999;
+          for (const dBin of drains) {
+            const dist = Math.abs(i - dBin);
+            if (dist < nearestDist) nearestDist = dist;
+          }
+          const funnelWeight = 0.55 + Math.exp(-nearestDist / 12) * 1.45;
+          const drop = suctionRate * funnelWeight;
+          this.waterH[i] = Math.max(0, (this.waterH[i] ?? 0) - drop);
+          if (nearestDist < 5 && (this.waterH[i] ?? 0) > 1.5) {
+            this.waterV[i] = (this.waterV[i] ?? 0) + Math.sin(e * 28 + i) * 38 * dt;
+          }
+        }
+      }
+    } else if (this.clearMode === 'ice') {
+      if (e >= 0.8 && e <= 4.25) {
+        const rigX = this.getRigX(0.8, 4.25);
+        const drumX = rigX + 114;
+        const heaterX = rigX + 50;
+        const drumBin = Math.min(this.binsCount - 1, Math.max(0, Math.floor(drumX / BIN_W)));
+        for (let i = 0; i <= drumBin; i++) {
+          if ((this.iceBins[i] ?? 0) > 0) {
+            this.iceBins[i] = Math.max(0, (this.iceBins[i] ?? 0) - dt * 36);
+          }
+        }
+        for (let s = this.iceStones.length - 1; s >= 0; s--) {
+          if (this.iceStones[s]!.x <= drumX) {
+            const st = this.iceStones.splice(s, 1)[0]!;
+            if (this.particles.length < 260) {
+              this.particles.push({
+                x: st.x,
+                y: st.y,
+                vx: 80 + Math.random() * 90,
+                vy: -(80 + Math.random() * 110),
+                r: st.r,
+                age: 0,
+                maxAge: 0.75,
+                kind: 'shard',
+                rot: st.rot,
+                rotSpeed: 8,
+                iceBlue: true,
+              });
+            }
+          }
+        }
+        if (drumX > 0 && drumX < W && Math.random() < 0.3) {
+          this.addCrackAt(drumX + 14, H - 8);
+        }
+        if (heaterX > 0 && heaterX < W && Math.random() < 0.75 && this.particles.length < 280) {
+          this.particles.push({
+            x: heaterX + (Math.random() - 0.5) * 26,
+            y: H - 6,
+            vx: -20 + Math.random() * 40,
+            vy: -(38 + Math.random() * 42),
+            r: 4 + Math.random() * 4,
+            age: 0,
+            maxAge: 1.05,
+            kind: 'steam',
+            rot: 0,
+            rotSpeed: 0,
+            iceBlue: false,
+          });
+        }
+        if (e > 3.6) this.iceCracks = [];
+      }
+    } else if (this.clearMode === 'leaves' || this.clearMode === 'mist') {
+      if (e >= 0.6 && e <= 4.0) {
+        const cartX = this.getRigX(0.6, 4.0);
+        const jetEndX = cartX + 260;
+        for (let i = 0; i < this.leaves.length; i++) {
+          const lf = this.leaves[i]!;
+          if (lf.x >= cartX - 10 && lf.x <= jetEndX) {
+            lf.settled = false;
+            lf.vx = 230 + Math.random() * 140;
+            lf.vy = -(70 + Math.sin(lf.x * 0.08) * 65 + Math.random() * 55);
+            lf.rotSpeed = (Math.random() - 0.5) * 14;
+          }
+        }
+        const clearBin = Math.min(this.binsCount - 1, Math.max(0, Math.floor((cartX + 140) / BIN_W)));
+        for (let i = 0; i <= clearBin; i++) {
+          this.mistDensity[i] = Math.max(0, (this.mistDensity[i] ?? 0) - dt * 2.5);
+        }
+      }
+    }
+  }
+
+  public render(ctx: CanvasRenderingContext2D, isDark: boolean): void {
+    const W = this.width;
+    const H = this.height;
+    ctx.clearRect(0, 0, W, H);
+    if (!this.enabled) return;
+
+    const mode = this.effectiveMode();
+
+    ctx.fillStyle = isDark ? 'rgba(15, 28, 21, 0.7)' : 'rgba(20, 36, 26, 0.25)';
+    ctx.fillRect(0, H - 3, W, 3);
+
+    if (mode === 'water' || this.drainLedsGreen > 0) {
+      const drains = [0.22 * W, 0.5 * W, 0.78 * W];
+      const openAmt =
+        this.clearing && this.clearMode === 'water'
+          ? Math.min(1, Math.max(0, (this.clearElapsed - 0.25) / 0.45)) *
+            (this.clearElapsed > 3.85 ? Math.max(0, 1 - (this.clearElapsed - 3.85) / 0.5) : 1)
+          : 0;
+      for (const dx of drains) {
+        ctx.fillStyle = openAmt > 0.1 ? 'rgba(245, 158, 11, 0.35)' : 'rgba(15, 23, 42, 0.65)';
+        ctx.fillRect(dx - 24, H - 6, 48, 6);
+        for (let s = -20; s <= 18; s += 8) {
+          ctx.fillStyle = '#475569';
+          ctx.fillRect(dx + s, H - 5 + openAmt * 2, 5, 3 - openAmt * 1.4);
+        }
+        ctx.beginPath();
+        ctx.arc(dx + 28, H - 4, 2, 0, Math.PI * 2);
+        ctx.fillStyle = this.drainLedsGreen > 0 ? '#10b981' : openAmt > 0.1 ? '#f59e0b' : '#64748b';
+        ctx.fill();
+      }
+    }
+
+    if (mode === 'snow' || this.clearing) {
+      let anySnow = false;
+      for (let i = 0; i < this.binsCount; i++) {
+        if ((this.snowBins[i] ?? 0) > 0.35) {
+          anySnow = true;
+          break;
+        }
+      }
+      if (anySnow) {
+        this.renderSnowpack(ctx, isDark);
+      }
+    }
+
+    if (mode === 'water') {
+      this.renderWaterPool(ctx, isDark);
+    }
+
+    if (mode === 'ice') {
+      this.renderIceSheet(ctx, isDark);
+    }
+
+    if (mode === 'leaves' || this.leaves.length > 0) {
+      this.renderLeaves(ctx);
+    }
+    if (mode === 'mist') {
+      this.renderMistBank(ctx, isDark);
+    }
+
+    if (this.clearing) {
+      this.renderClearingRig(ctx);
+    }
+
+    for (let i = 0; i < this.particles.length; i++) {
+      const p = this.particles[i]!;
+      const t = p.age / p.maxAge;
+      const alpha = Math.max(0, 1 - t);
+      if (p.kind === 'snow') {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fillStyle = p.iceBlue ? `rgba(224,242,254,${(alpha * 0.92).toFixed(3)})` : `rgba(255,255,255,${(alpha * 0.95).toFixed(3)})`;
+        ctx.fill();
+      } else if (p.kind === 'salt') {
+        ctx.fillStyle = `rgba(253,224,71,${(alpha * 0.9).toFixed(3)})`;
+        ctx.fillRect(p.x, p.y, p.r * 1.4, p.r * 1.4);
+      } else if (p.kind === 'shard') {
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.fillStyle = `rgba(186,230,253,${(alpha * 0.9).toFixed(3)})`;
+        ctx.fillRect(-p.r * 0.6, -p.r * 0.4, p.r * 1.2, p.r * 0.8);
+        ctx.restore();
+      } else if (p.kind === 'steam') {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(241,245,249,${(alpha * 0.34).toFixed(3)})`;
+        ctx.fill();
+      } else if (p.kind === 'bubble') {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(224,242,254,${(alpha * 0.8).toFixed(3)})`;
+        ctx.lineWidth = 0.9;
+        ctx.stroke();
+      }
+    }
+
+    for (let i = 0; i < this.splashes.length; i++) {
+      const sp = this.splashes[i]!;
+      const p = sp.age / sp.maxAge;
+      const rx = 2 + p * sp.maxR;
+      ctx.beginPath();
+      ctx.ellipse(sp.x, sp.y, rx, rx * 0.28, 0, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(224,242,254,${((1 - p) * 0.65).toFixed(3)})`;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    if (this.clearedGlowTimer > 0) {
+      const a = Math.min(0.28, this.clearedGlowTimer * 0.16);
+      const g = ctx.createLinearGradient(0, H - 18, 0, H);
+      g.addColorStop(0, 'rgba(212,167,70,0)');
+      g.addColorStop(1, `rgba(212,167,70,${a.toFixed(3)})`);
+      ctx.fillStyle = g;
+      ctx.fillRect(0, H - 18, W, 18);
+    }
+  }
+
+  private renderSnowpack(ctx: CanvasRenderingContext2D, isDark: boolean): void {
+    const H = this.height;
+    const pts: { x: number; y: number }[] = [];
+    for (let i = 0; i < this.binsCount; i++) {
+      const d = this.snowBins[i] ?? 0;
+      pts.push({ x: Math.min(this.width, i * BIN_W), y: H - d });
+    }
+    pts.push({ x: this.width, y: H - (this.snowBins[this.binsCount - 1] ?? 0) });
+
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    ctx.lineTo(pts[0]!.x, pts[0]!.y);
+    for (let i = 0; i < pts.length - 1; i++) {
+      const cur = pts[i]!;
+      const nxt = pts[i + 1]!;
+      ctx.quadraticCurveTo(cur.x, cur.y, (cur.x + nxt.x) * 0.5, (cur.y + nxt.y) * 0.5);
+    }
+    ctx.lineTo(this.width, pts[pts.length - 1]!.y);
+    ctx.lineTo(this.width, H);
+    ctx.closePath();
+
+    const g = ctx.createLinearGradient(0, H - 48, 0, H);
+    g.addColorStop(0, '#ffffff');
+    g.addColorStop(0.55, '#e8f3ff');
+    g.addColorStop(1, isDark ? '#b8cee6' : '#cfe2f7');
+    ctx.fillStyle = g;
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(pts[0]!.x, pts[0]!.y);
+    for (let i = 0; i < pts.length - 1; i++) {
+      const cur = pts[i]!;
+      const nxt = pts[i + 1]!;
+      ctx.quadraticCurveTo(cur.x, cur.y, (cur.x + nxt.x) * 0.5, (cur.y + nxt.y) * 0.5);
+    }
+    ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+  }
+
+  private renderWaterPool(ctx: CanvasRenderingContext2D, isDark: boolean): void {
+    const W = this.width;
+    const H = this.height;
+    let maxH = 0;
+    for (let i = 0; i < this.binsCount; i++) {
+      if ((this.waterH[i] ?? 0) > maxH) maxH = this.waterH[i] ?? 0;
+    }
+    if (maxH < 0.8) return;
+
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    for (let i = 0; i < this.binsCount; i++) {
+      const x = i * BIN_W;
+      const y = H - (this.waterH[i] ?? 0);
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(W, H - (this.waterH[this.binsCount - 1] ?? 0));
+    ctx.lineTo(W, H);
+    ctx.closePath();
+
+    const g = ctx.createLinearGradient(0, H - maxH, 0, H);
+    g.addColorStop(0, isDark ? 'rgba(56, 189, 248, 0.42)' : 'rgba(14, 165, 233, 0.36)');
+    g.addColorStop(0.65, isDark ? 'rgba(14, 116, 144, 0.58)' : 'rgba(2, 132, 199, 0.50)');
+    g.addColorStop(1, isDark ? 'rgba(8, 47, 73, 0.72)' : 'rgba(12, 74, 110, 0.62)');
+    ctx.fillStyle = g;
+    ctx.fill();
+
+    ctx.beginPath();
+    for (let i = 0; i < this.binsCount; i++) {
+      const x = i * BIN_W;
+      const y = H - (this.waterH[i] ?? 0);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = 'rgba(224, 242, 254, 0.82)';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+
+    if (this.clearing && this.clearMode === 'water' && this.clearElapsed >= 0.7 && this.clearElapsed <= 3.9) {
+      const drains = [0.22 * W, 0.5 * W, 0.78 * W];
+      for (const dx of drains) {
+        const idx = Math.min(this.binsCount - 1, Math.floor(dx / BIN_W));
+        const d = this.waterH[idx] ?? 0;
+        if (d < 2) continue;
+        const surfY = H - d;
+        ctx.strokeStyle = 'rgba(255,255,255,0.72)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.ellipse(dx, surfY + 2, 18, 4, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(dx - 11, surfY + 3);
+        ctx.quadraticCurveTo(dx - 3, surfY + d * 0.5, dx - 2, H - 3);
+        ctx.moveTo(dx + 11, surfY + 3);
+        ctx.quadraticCurveTo(dx + 3, surfY + d * 0.5, dx + 2, H - 3);
+        ctx.strokeStyle = 'rgba(224, 242, 254, 0.55)';
+        ctx.stroke();
+      }
+    }
+  }
+
+  private renderIceSheet(ctx: CanvasRenderingContext2D, isDark: boolean): void {
+    const H = this.height;
+    let maxIce = 0;
+    for (let i = 0; i < this.binsCount; i++) {
+      if ((this.iceBins[i] ?? 0) > maxIce) maxIce = this.iceBins[i] ?? 0;
+    }
+    if (maxIce < 0.5 && this.iceStones.length === 0) return;
+
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    for (let i = 0; i < this.binsCount; i++) {
+      ctx.lineTo(i * BIN_W, H - (this.iceBins[i] ?? 0));
+    }
+    ctx.lineTo(this.width, H - (this.iceBins[this.binsCount - 1] ?? 0));
+    ctx.lineTo(this.width, H);
+    ctx.closePath();
+
+    const g = ctx.createLinearGradient(0, H - maxIce, 0, H);
+    g.addColorStop(0, isDark ? 'rgba(224,242,254,0.72)' : 'rgba(240,249,255,0.82)');
+    g.addColorStop(1, isDark ? 'rgba(125,211,252,0.48)' : 'rgba(147,197,253,0.58)');
+    ctx.fillStyle = g;
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.88)';
+    ctx.lineWidth = 0.9;
+    for (const cr of this.iceCracks) {
+      for (const [x1, y1, x2, y2] of cr.branches) {
+        ctx.beginPath();
+        ctx.moveTo(cr.x + x1, cr.y + y1);
+        ctx.lineTo(cr.x + x2, cr.y + y2);
+        ctx.stroke();
+      }
+    }
+
+    for (const st of this.iceStones) {
+      ctx.beginPath();
+      ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(224,242,254,0.86)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+      ctx.lineWidth = 0.7;
+      ctx.stroke();
+    }
+  }
+
+  private renderLeaves(ctx: CanvasRenderingContext2D): void {
+    for (const lf of this.leaves) {
+      ctx.save();
+      ctx.translate(lf.x, lf.y);
+      ctx.rotate(lf.rot);
+      ctx.fillStyle = lf.isPetal
+        ? lf.colorIdx === 0
+          ? 'rgba(249,168,212,0.88)'
+          : lf.colorIdx === 1
+            ? 'rgba(253,224,230,0.9)'
+            : 'rgba(244,114,182,0.82)'
+        : lf.colorIdx === 0
+          ? 'rgba(245,158,11,0.88)'
+          : lf.colorIdx === 1
+            ? 'rgba(234,88,12,0.86)'
+            : 'rgba(180,83,9,0.88)';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, lf.r * 1.65, lf.r * 0.78, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  private renderMistBank(ctx: CanvasRenderingContext2D, isDark: boolean): void {
+    const H = this.height;
+    for (let i = 0; i < this.binsCount; i += 5) {
+      const den = this.mistDensity[i] ?? 0;
+      if (den < 0.05) continue;
+      const x = i * BIN_W;
+      const r = 34 * den;
+      const g = ctx.createRadialGradient(x, H - 14, 2, x, H - 14, r);
+      g.addColorStop(0, isDark ? `rgba(203,213,225,${(den * 0.34).toFixed(3)})` : `rgba(241,245,249,${(den * 0.44).toFixed(3)})`);
+      g.addColorStop(1, 'rgba(226,232,240,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(x, H - 14, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  private renderClearingRig(ctx: CanvasRenderingContext2D): void {
+    const e = this.clearElapsed;
+    const H = this.height;
+    const { primaryColor, accentColor, fleetLabel } = this.brand;
+
+    if (this.clearMode === 'snow') {
+      const x = e < 0.6 ? -180 + (e / 0.6) * 20 : this.getRigX(0.6, 4.35);
+      const y = H - 3;
+
+      const coneG = ctx.createLinearGradient(x + 98, y - 22, x + 260, y - 4);
+      coneG.addColorStop(0, 'rgba(254, 240, 138, 0.42)');
+      coneG.addColorStop(1, 'rgba(254, 240, 138, 0)');
+      ctx.fillStyle = coneG;
+      ctx.beginPath();
+      ctx.moveTo(x + 98, y - 26);
+      ctx.lineTo(x + 265, y - 54);
+      ctx.lineTo(x + 265, y);
+      ctx.lineTo(x + 98, y - 16);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(x - 14, y - 34, 48, 22);
+      ctx.fillStyle = primaryColor;
+      ctx.fillRect(x + 34, y - 44, 58, 32);
+      ctx.fillRect(x + 90, y - 28, 16, 16);
+
+      ctx.fillStyle = 'rgba(186,230,253,0.88)';
+      ctx.fillRect(x + 68, y - 40, 20, 14);
+
+      ctx.fillStyle = accentColor;
+      ctx.fillRect(x - 12, y - 20, 102, 4);
+      if (fleetLabel) {
+        ctx.fillStyle = '#fde68a';
+        ctx.font = 'bold 8px sans-serif';
+        ctx.fillText(fleetLabel, x - 8, y - 24);
+      }
+
+      const strobe = 0.5 + 0.5 * Math.sin(e * 22);
+      ctx.fillStyle = `rgba(251, 191, 36, ${(0.55 + strobe * 0.45).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(x + 62, y - 47, 4, 0, Math.PI * 2);
+      ctx.fill();
+      if (strobe > 0.4) {
+        const sg = ctx.createRadialGradient(x + 62, y - 47, 2, x + 62, y - 47, 26);
+        sg.addColorStop(0, `rgba(251,191,36,${(strobe * 0.45).toFixed(2)})`);
+        sg.addColorStop(1, 'rgba(251,191,36,0)');
+        ctx.fillStyle = sg;
+        ctx.beginPath();
+        ctx.arc(x + 62, y - 47, 26, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = accentColor;
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(x + 104, y - 26);
+      ctx.quadraticCurveTo(x + 128, y - 14, x + 122, y);
+      ctx.lineTo(x + 104, y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      for (const wx of [x + 6, x + 76]) {
+        ctx.fillStyle = '#0f172a';
+        ctx.beginPath();
+        ctx.arc(wx, y - 8, 9.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#cbd5e1';
+        ctx.beginPath();
+        ctx.arc(wx, y - 8, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (this.clearMode === 'ice') {
+      const x = this.getRigX(0.8, 4.25);
+      const y = H - 3;
+
+      const glow = ctx.createRadialGradient(x + 50, y - 4, 4, x + 50, y - 4, 42);
+      glow.addColorStop(0, 'rgba(249, 115, 22, 0.72)');
+      glow.addColorStop(1, 'rgba(249, 115, 22, 0)');
+      ctx.fillStyle = glow;
+      ctx.fillRect(x + 6, y - 36, 88, 36);
+
+      ctx.fillStyle = primaryColor;
+      ctx.fillRect(x, y - 34, 92, 22);
+      ctx.fillStyle = '#f97316';
+      ctx.fillRect(x + 8, y - 12, 76, 4);
+      ctx.fillStyle = 'rgba(186,230,253,0.88)';
+      ctx.fillRect(x + 66, y - 31, 20, 12);
+
+      ctx.save();
+      ctx.translate(x + 108, y - 10);
+      ctx.rotate(e * 18);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.beginPath();
+      ctx.arc(0, 0, 10, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-9, 0);
+      ctx.lineTo(9, 0);
+      ctx.moveTo(0, -9);
+      ctx.lineTo(0, 9);
+      ctx.stroke();
+      ctx.restore();
+
+      for (const wx of [x + 18, x + 72]) {
+        ctx.fillStyle = '#0f172a';
+        ctx.beginPath();
+        ctx.arc(wx, y - 7, 8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (this.clearMode === 'leaves' || this.clearMode === 'mist') {
+      const x = this.getRigX(0.6, 4.0);
+      const y = H - 3;
+
+      ctx.strokeStyle = 'rgba(167, 243, 208, 0.55)';
+      ctx.lineWidth = 1.6;
+      for (let s = 0; s < 4; s++) {
+        const sy = y - 8 - s * 7;
+        ctx.beginPath();
+        ctx.moveTo(x + 76, sy);
+        ctx.quadraticCurveTo(x + 145, sy - 6 + Math.sin(e * 16 + s) * 5, x + 225, sy - 14);
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = accentColor;
+      ctx.fillRect(x, y - 30, 74, 20);
+      ctx.fillStyle = primaryColor;
+      ctx.fillRect(x + 36, y - 42, 34, 14);
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(x + 76, y - 9, 9, 0, Math.PI * 2);
+      ctx.fill();
+      for (const wx of [x + 14, x + 56]) {
+        ctx.fillStyle = '#0f172a';
+        ctx.beginPath();
+        ctx.arc(wx, y - 7, 7.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+}

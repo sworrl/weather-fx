@@ -1,0 +1,1347 @@
+import { useEffect, useRef, useState } from 'react';
+import { useAtmosphere } from './AtmosphereContext';
+import { useIsDark } from './useIsDark';
+import type { PowerLevel } from '../core/frostGenerator';
+import { EVENT_CATALOG, type SpecialEventId, type SpecialEventInfo } from '../core/specialEvents';
+import {
+  SurfacePhysicsEngine,
+  type EjectedLeaf,
+  type SurfaceColliderOptions,
+} from '../core/surfacePhysics';
+import { WEATHER_CATALOG, type WeatherCondition } from '../core/weatherCatalog';
+
+export interface AtmosphereLayerProps {
+  /** Override surface collider discovery selectors or classifier. */
+  colliderOptions?: SurfaceColliderOptions | undefined;
+  /** Override city/region label rendered inside the Atmosphere Studio popover. */
+  locationLabel?: string | undefined;
+  /** Render the bottom-left Atmosphere Studio badge & controls when active/previewing. Default: true. */
+  showStudioBadge?: boolean | undefined;
+}
+
+type FlakeVariant = 0 | 1 | 2;
+
+type SnowFlake = {
+  x: number;
+  y: number;
+  r: number;
+  depth: number;
+  phase: number;
+  swayFreq: number;
+  swayAmp: number;
+  rot: number;
+  rotSpeed: number;
+  variant: FlakeVariant;
+  iceBlue: boolean;
+};
+
+type PrecipDrop = {
+  x: number;
+  y: number;
+  vy: number;
+  vx: number;
+  len: number;
+  r: number;
+  depth: number;
+  alpha: number;
+  spin: number;
+  bounces: number;
+};
+
+type SplashRing = {
+  x: number;
+  y: number;
+  age: number;
+  maxAge: number;
+  maxR: number;
+};
+
+type LightningSegment = [number, number, number, number, number];
+
+type LightningBolt = {
+  segments: LightningSegment[];
+  age: number;
+  maxAge: number;
+  flashStrength: number;
+};
+
+type WindRibbon = {
+  x: number;
+  y: number;
+  len: number;
+  speed: number;
+  amp: number;
+  freq: number;
+  phase: number;
+  alpha: number;
+};
+
+type AmbientMote = {
+  x: number;
+  y: number;
+  vy: number;
+  vx: number;
+  r: number;
+  phase: number;
+  freq: number;
+  colorIdx: number;
+  rot: number;
+  rotSpeed: number;
+  leaf?: boolean;
+  petal?: boolean;
+};
+
+type StarTwinkle = {
+  x: number;
+  y: number;
+  r: number;
+  phase: number;
+  freq: number;
+};
+
+type FireworkBurst = {
+  x: number;
+  y: number;
+  age: number;
+  maxAge: number;
+  color: string;
+};
+
+const EVENT_COLORS: Record<SpecialEventId, [string, string, string]> = {
+  hanukkah: ['56,189,248', '224,242,254', '251,191,36'],
+  christmas: ['251,191,36', '52,211,153', '244,63,94'],
+  newyear: ['253,230,138', '248,250,252', '212,167,70'],
+  lunar: ['239,68,68', '251,191,36', '253,230,138'],
+  valentine: ['251,113,133', '244,114,182', '253,230,138'],
+  stpatricks: ['52,211,153', '16,185,129', '212,167,70'],
+  july4: ['96,165,250', '248,250,252', '248,113,113'],
+  halloween: ['249,115,22', '167,139,250', '251,191,36'],
+  thanksgiving: ['245,158,11', '217,119,6', '253,230,138'],
+};
+
+function buildSnowSpriteAtlas(): HTMLCanvasElement[] {
+  const sprites: HTMLCanvasElement[] = [];
+  for (let variant = 0; variant < 3; variant++) {
+    const c = document.createElement('canvas');
+    c.width = 28;
+    c.height = 28;
+    const ctx = c.getContext('2d');
+    if (!ctx) {
+      sprites.push(c);
+      continue;
+    }
+    ctx.translate(14, 14);
+    const col = variant === 1 ? 'rgba(219,239,255,0.95)' : 'rgba(255,255,255,0.96)';
+    ctx.strokeStyle = col;
+    ctx.fillStyle = col;
+    ctx.lineCap = 'round';
+
+    if (variant === 0) {
+      for (let a = 0; a < 6; a++) {
+        ctx.save();
+        ctx.rotate((a * Math.PI) / 3);
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(0, -11);
+        ctx.stroke();
+        ctx.lineWidth = 0.85;
+        ctx.beginPath();
+        ctx.moveTo(0, -4.5);
+        ctx.lineTo(-2.6, -7);
+        ctx.moveTo(0, -4.5);
+        ctx.lineTo(2.6, -7);
+        ctx.moveTo(0, -7.8);
+        ctx.lineTo(-2, -9.8);
+        ctx.moveTo(0, -7.8);
+        ctx.lineTo(2, -9.8);
+        ctx.stroke();
+        ctx.restore();
+      }
+    } else if (variant === 1) {
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      for (let a = 0; a < 6; a++) {
+        const ang = (a * Math.PI) / 3;
+        const px = Math.cos(ang) * 5.2;
+        const py = Math.sin(ang) * 5.2;
+        if (a === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.stroke();
+      for (let a = 0; a < 6; a++) {
+        ctx.save();
+        ctx.rotate((a * Math.PI) / 3);
+        ctx.beginPath();
+        ctx.moveTo(0, -3);
+        ctx.lineTo(0, -10.5);
+        ctx.moveTo(0, -7);
+        ctx.lineTo(-2.2, -9);
+        ctx.moveTo(0, -7);
+        ctx.lineTo(2.2, -9);
+        ctx.stroke();
+        ctx.restore();
+      }
+    } else {
+      const g = ctx.createRadialGradient(0, 0, 0.5, 0, 0, 11);
+      g.addColorStop(0, 'rgba(255,255,255,0.95)');
+      g.addColorStop(0.42, 'rgba(224,242,254,0.52)');
+      g.addColorStop(1, 'rgba(186,230,253,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, 0, 11, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    sprites.push(c);
+  }
+  return sprites;
+}
+
+function generateLightningBolt(W: number, H: number, power: PowerLevel): LightningBolt {
+  const startX = W * (0.14 + Math.random() * 0.72);
+  const endY = H * (0.48 + Math.random() * 0.34);
+  const segments: LightningSegment[] = [];
+
+  const subdivide = (
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    disp: number,
+    depth: number,
+    width: number,
+  ) => {
+    if (depth <= 0) {
+      segments.push([x1, y1, x2, y2, width]);
+      return;
+    }
+    const mx = (x1 + x2) * 0.5 + (Math.random() - 0.5) * disp;
+    const my = (y1 + y2) * 0.5 + (Math.random() - 0.5) * (disp * 0.25);
+    subdivide(x1, y1, mx, my, disp * 0.55, depth - 1, width);
+    subdivide(mx, my, x2, y2, disp * 0.55, depth - 1, width);
+
+    if (depth >= 2 && Math.random() < 0.28 + power * 0.08) {
+      const bAng = Math.atan2(y2 - y1, x2 - x1) + (Math.random() > 0.5 ? 1 : -1) * (0.35 + Math.random() * 0.5);
+      const bLen = Math.hypot(x2 - x1, y2 - y1) * (0.55 + Math.random() * 0.45);
+      subdivide(
+        mx,
+        my,
+        mx + Math.cos(bAng) * bLen,
+        my + Math.sin(bAng) * bLen,
+        disp * 0.45,
+        depth - 2,
+        Math.max(0.7, width * 0.55),
+      );
+    }
+  };
+
+  subdivide(startX, -8, startX + (Math.random() - 0.5) * 180, endY, 95, 5, 1.8 + power * 0.35);
+  return {
+    segments,
+    age: 0,
+    maxAge: 0.42 + power * 0.06,
+    flashStrength: 0.12 + power * 0.055,
+  };
+}
+
+function MenorahSvg({ night = 4 }: { night?: number | undefined }) {
+  const litCount = Math.max(1, Math.min(8, night));
+  const branchXs = [38, 34, 30, 26, 18, 14, 10, 6];
+  return (
+    <svg width="28" height="22" viewBox="0 0 44 32" fill="none" aria-hidden style={{ flexShrink: 0 }}>
+      <path d="M15 29h14M22 29V8M18 26h8" stroke="#bae6fd" strokeWidth="1.8" strokeLinecap="round" />
+      <path d="M6 14c0 9 32 9 32 0" stroke="#7dd3fc" strokeWidth="1.3" strokeLinecap="round" />
+      <path d="M10 14c0 6.8 24 6.8 24 0" stroke="#7dd3fc" strokeWidth="1.3" strokeLinecap="round" />
+      <path d="M14 14c0 4.6 16 4.6 16 0" stroke="#7dd3fc" strokeWidth="1.3" strokeLinecap="round" />
+      <path d="M18 14c0 2.4 8 2.4 8 0" stroke="#7dd3fc" strokeWidth="1.3" strokeLinecap="round" />
+      <rect x="20.6" y="7" width="2.8" height="3" rx="0.8" fill="#e0f2fe" />
+      <path
+        d="M22 1.8c1.1 1.7 1.7 2.9 1.7 3.8a1.7 1.7 0 0 1-3.4 0c0-.9.6-2.1 1.7-3.8Z"
+        fill="#fde68a"
+        className="wfx-candle-flame"
+      />
+      <circle cx="22" cy="5.2" r="3.4" fill="rgba(251,191,36,0.28)" />
+      {branchXs.map((bx, idx) => {
+        const isLit = idx < litCount;
+        return (
+          <g key={bx}>
+            <rect x={bx - 1.2} y="12.5" width="2.4" height="2.4" rx="0.6" fill="#e0f2fe" />
+            {isLit && (
+              <>
+                <circle cx={bx} cy="10.2" r="2.7" fill="rgba(251,191,36,0.28)" />
+                <path
+                  d={`M${bx} 7.2c.9 1.4 1.3 2.3 1.3 3a1.3 1.3 0 0 1-2.6 0c0-.7.4-1.6 1.3-3Z`}
+                  fill="#fbbf24"
+                  className="wfx-candle-flame"
+                  style={{ animationDelay: `${(idx * 0.23).toFixed(2)}s` }}
+                />
+              </>
+            )}
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+function WeatherGlyphSvg({ condition }: { condition: WeatherCondition }) {
+  if (condition === 'storm' || condition === 'hail') {
+    return (
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden style={{ flexShrink: 0 }}>
+        <path d="M13 2 4 14h6l-1 8 9-12h-6l1-8Z" fill="#facc15" />
+      </svg>
+    );
+  }
+  if (condition === 'rain' || condition === 'freezing_rain') {
+    return (
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden style={{ flexShrink: 0 }}>
+        <path d="M12 2.5C8.8 7.4 6.5 11.1 6.5 14a5.5 5.5 0 0 0 11 0c0-2.9-2.3-6.6-5.5-11.5Z" fill="#7dd3fc" />
+      </svg>
+    );
+  }
+  if (condition === 'wind') {
+    return (
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#6ee7b7" strokeWidth="2" strokeLinecap="round" aria-hidden style={{ flexShrink: 0 }}>
+        <path d="M3 8h13a2.5 2.5 0 1 0-2.5-2.5M3 12h16a2.5 2.5 0 1 1-2.5 2.5M3 16h9a2 2 0 1 1-2 2" />
+      </svg>
+    );
+  }
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#bae6fd" strokeWidth="1.8" strokeLinecap="round" aria-hidden style={{ flexShrink: 0 }}>
+      <path d="M12 2v20M4.9 6.5l14.2 11M19.1 6.5 4.9 17.5" />
+    </svg>
+  );
+}
+
+function EventEmblemSvg({ event }: { event: SpecialEventInfo }) {
+  if (event.id === 'hanukkah') return <MenorahSvg night={event.night} />;
+  if (event.id === 'christmas') {
+    return (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden style={{ flexShrink: 0 }}>
+        <path
+          d="M12 2l2.1 4.9 5.2.4-3.9 3.4 1.2 5.1L12 13.1l-4.6 2.7 1.2-5.1L4.7 7.3l5.2-.4L12 2Z"
+          fill="#fde68a"
+          stroke="#f59e0b"
+          strokeWidth="1.2"
+          strokeLinejoin="round"
+        />
+        <path d="M12 14v8M8.5 21h7" stroke="#34d399" strokeWidth="1.7" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (event.id === 'newyear' || event.id === 'july4') {
+    return (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden style={{ flexShrink: 0 }}>
+        <path
+          d="M12 2v4M12 18v4M2 12h4M18 12h4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M19.1 4.9l-2.8 2.8M7.7 16.3l-2.8 2.8"
+          stroke={event.accent}
+          strokeWidth="1.8"
+          strokeLinecap="round"
+        />
+        <circle cx="12" cy="12" r="2.2" fill="#fde68a" />
+      </svg>
+    );
+  }
+  if (event.id === 'halloween') {
+    return (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden style={{ flexShrink: 0 }}>
+        <path
+          d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5Z"
+          fill="#fbbf24"
+          stroke="#f97316"
+          strokeWidth="1.5"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+  if (event.id === 'valentine') {
+    return (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden style={{ flexShrink: 0 }}>
+        <path
+          d="M12 20.5s-7-4.5-8.8-9.2C1.9 7.8 4.4 4.5 7.8 4.5c2 0 3.4 1.1 4.2 2.4.8-1.3 2.2-2.4 4.2-2.4 3.4 0 5.9 3.3 4.6 6.8-1.8 4.7-8.8 9.2-8.8 9.2Z"
+          fill="#fb7185"
+        />
+      </svg>
+    );
+  }
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden style={{ flexShrink: 0 }}>
+      <circle cx="12" cy="12" r="4.5" fill={event.accent} />
+      <circle cx="12" cy="12" r="8" stroke={event.accent} strokeOpacity="0.45" strokeWidth="1.4" />
+    </svg>
+  );
+}
+
+const POWER_LEVELS: (PowerLevel | 'auto')[] = ['auto', 1, 2, 3, 4];
+
+export function AtmosphereLayer({
+  colliderOptions,
+  locationLabel,
+  showStudioBadge = true,
+}: AtmosphereLayerProps = {}) {
+  const {
+    season,
+    slot,
+    locationName,
+    weather,
+    condition,
+    power,
+    tierLabel,
+    frost,
+    activeEvents,
+    enabled,
+    wxOverride,
+    powerOverride,
+    eventOverrides,
+    setWxOverride,
+    setPowerOverride,
+    setEventOverrides,
+    toggleEventOverride,
+    resetOverrides,
+    badgeDismissed,
+    dismissBadge,
+  } = useAtmosphere();
+
+  const isDarkTheme = useIsDark();
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const surfaceCanvasRef = useRef<HTMLCanvasElement>(null);
+  const atlasRef = useRef<HTMLCanvasElement[] | null>(null);
+  const physicsRef = useRef<SurfacePhysicsEngine | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  const isDay = weather.available
+    ? weather.isDay !== false
+    : slot !== 'night' && slot !== 'pre-dawn' && slot !== 'dusk';
+
+  useEffect(() => {
+    if (physicsRef.current && colliderOptions) {
+      physicsRef.current.configure(colliderOptions);
+    }
+  }, [colliderOptions]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const surfaceCanvas = surfaceCanvasRef.current;
+    if (!canvas || !surfaceCanvas) return;
+    const ctx = canvas.getContext('2d');
+    const sCtx = surfaceCanvas.getContext('2d');
+    if (!ctx || !sCtx) return;
+
+    const prefersReduced = () => {
+      try {
+        return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+      } catch {
+        return false;
+      }
+    };
+
+    if (!enabled || prefersReduced()) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      sCtx.clearRect(0, 0, surfaceCanvas.width, surfaceCanvas.height);
+      return;
+    }
+
+    if (!atlasRef.current) atlasRef.current = buildSnowSpriteAtlas();
+    const atlas = atlasRef.current;
+
+    if (!physicsRef.current) physicsRef.current = new SurfacePhysicsEngine(colliderOptions);
+    else if (colliderOptions) physicsRef.current.configure(colliderOptions);
+    const physics = physicsRef.current;
+
+    let W = 0;
+    let H = 0;
+    let bandTop = 0;
+    let bandHeight = 0;
+
+    const syncAirSize = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      const cw = canvas.clientWidth || window.innerWidth || 1280;
+      const ch = canvas.clientHeight || window.innerHeight || 720;
+      const targetW = Math.round(cw * dpr);
+      const targetH = Math.round(ch * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      W = cw;
+      H = ch;
+    };
+
+    const syncSurfaceBand = (forceResize = false) => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      const vw = canvas.clientWidth || window.innerWidth || 1280;
+      const vh = canvas.clientHeight || window.innerHeight || 720;
+      const docH = Math.max(vh, document.documentElement.scrollHeight);
+      const scrollY = window.scrollY;
+      const maxTop = Math.max(0, docH - vh);
+      const pad = 240;
+
+      const outOfBand =
+        scrollY < bandTop + 40 || scrollY + vh > bandTop + bandHeight - 40;
+
+      if (forceResize || outOfBand || bandHeight === 0 || bandTop > maxTop) {
+        bandTop = Math.max(0, Math.min(maxTop, scrollY - pad));
+        bandHeight = Math.min(docH - bandTop, vh + pad * 2);
+        surfaceCanvas.style.top = `${bandTop}px`;
+        surfaceCanvas.style.height = `${bandHeight}px`;
+      }
+
+      const targetSW = Math.round(vw * dpr);
+      const targetSH = Math.round(bandHeight * dpr);
+      if (surfaceCanvas.width !== targetSW || surfaceCanvas.height !== targetSH) {
+        surfaceCanvas.width = targetSW;
+        surfaceCanvas.height = targetSH;
+      }
+      sCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    };
+
+    const drawSurfaceFrame = () => {
+      physics.syncBounds();
+      const sRect = surfaceCanvas.getBoundingClientRect();
+      sCtx.clearRect(0, 0, sRect.width || W, sRect.height || bandHeight);
+      physics.render(sCtx, isDarkTheme, sRect.left, sRect.top, 'document');
+    };
+
+    const resize = () => {
+      syncAirSize();
+      syncSurfaceBand(true);
+      physics.refreshColliders(W, H, true);
+      drawSurfaceFrame();
+    };
+    resize();
+    window.addEventListener('resize', resize);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => resize());
+      ro.observe(document.documentElement);
+    }
+
+    const onPointerMove = (e: PointerEvent) => physics.onPointerMove(e.clientX, e.clientY);
+    const onPointerLeave = () => physics.onPointerLeave();
+    const onPointerDown = (e: PointerEvent) => {
+      physics.onPointerMove(e.clientX, e.clientY);
+      physics.triggerBurst(e.clientX, e.clientY, 1.0);
+    };
+    const onScroll = () => {
+      syncSurfaceBand(false);
+      physics.refreshColliders(W, H, true);
+      drawSurfaceFrame();
+    };
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('pointerleave', onPointerLeave, { passive: true });
+    window.addEventListener('pointerdown', onPointerDown, { passive: true });
+    window.addEventListener('scroll', onScroll, { passive: true });
+
+    const isMobile = W < 640;
+    const dScale = isMobile ? 0.65 : 1.0;
+
+    let targetFlakes = 0;
+    const isSnowing = condition === 'snow' || condition === 'sleet';
+    const isDiamondDust = condition === 'frost' || condition === 'freezing_fog';
+    if (condition === 'snow') {
+      targetFlakes = Math.round(([28, 64, 125, 210][power - 1] ?? 64) * dScale);
+    } else if (condition === 'sleet') {
+      targetFlakes = Math.round(([12, 24, 38, 54][power - 1] ?? 24) * dScale);
+    } else if (isDiamondDust) {
+      targetFlakes = Math.round(([22, 42, 66, 94][power - 1] ?? 42) * dScale);
+    }
+
+    const flakes: SnowFlake[] = Array.from({ length: targetFlakes }, () => {
+      const depth = 0.22 + Math.random() * 0.78;
+      return {
+        x: Math.random() * W,
+        y: Math.random() * H,
+        r: isDiamondDust ? 0.7 + depth * 1.45 : 1.0 + depth * 2.2,
+        depth,
+        phase: Math.random() * Math.PI * 2,
+        swayFreq: 0.7 + Math.random() * 1.1,
+        swayAmp: (isSnowing ? 10 : 5) + depth * (condition === 'snow' && power >= 3 ? 28 : 14),
+        rot: Math.random() * Math.PI * 2,
+        rotSpeed: (Math.random() - 0.5) * 1.4,
+        variant: Math.floor(Math.random() * 3) as FlakeVariant,
+        iceBlue: Math.random() > 0.62,
+      };
+    });
+
+    let targetDrops = 0;
+    if (condition === 'rain' || condition === 'freezing_rain') {
+      targetDrops = Math.round(([35, 82, 150, 235][power - 1] ?? 82) * dScale);
+    } else if (condition === 'storm') {
+      targetDrops = Math.round(([65, 125, 195, 265][power - 1] ?? 125) * dScale);
+    } else if (condition === 'sleet') {
+      targetDrops = Math.round(([36, 68, 105, 145][power - 1] ?? 68) * dScale);
+    } else if (condition === 'hail') {
+      targetDrops = Math.round(([20, 38, 58, 82][power - 1] ?? 38) * dScale);
+    }
+
+    const baseWindMph = frost.windMph || weather.windMph || 5;
+    const isSolidPellet = condition === 'hail' || condition === 'sleet';
+    const rainSkew =
+      condition === 'storm' || condition === 'hail'
+        ? 0.2 + Math.min(0.28, baseWindMph * 0.011)
+        : 0.1 + Math.min(0.22, baseWindMph * 0.01);
+
+    const drops: PrecipDrop[] = Array.from({ length: targetDrops }, () => {
+      const depth = 0.32 + Math.random() * 0.68;
+      const vy =
+        condition === 'hail'
+          ? 640 + power * 110 + depth * 280
+          : condition === 'sleet'
+            ? 540 + power * 70 + depth * 240
+            : (condition === 'storm' ? 660 : 480) + power * 65 + depth * 280;
+      const r =
+        condition === 'hail'
+          ? (2.1 + power * 0.9) * (0.65 + depth * 0.55)
+          : condition === 'sleet'
+            ? 1.4 + depth * 1.1
+            : 1.0;
+      return {
+        x: Math.random() * (W + 160) - 80,
+        y: Math.random() * H,
+        vy,
+        vx: vy * rainSkew,
+        len: 10 + depth * (14 + power * 4.5),
+        r,
+        depth,
+        alpha: 0.16 + depth * (0.18 + power * 0.045),
+        spin: Math.random() * Math.PI * 2,
+        bounces: 0,
+      };
+    });
+
+    const splashes: SplashRing[] = [];
+
+    const targetRibbons =
+      condition === 'wind' ? Math.round(([4, 7, 11, 16][power - 1] ?? 7) * (isMobile ? 0.7 : 1)) : 0;
+    const ribbons: WindRibbon[] = Array.from({ length: targetRibbons }, () => ({
+      x: Math.random() * W,
+      y: 40 + Math.random() * (H - 80),
+      len: 120 + Math.random() * (140 + power * 45),
+      speed: 260 + power * 120 + Math.random() * 140,
+      amp: 6 + Math.random() * (8 + power * 4),
+      freq: 0.018 + Math.random() * 0.015,
+      phase: Math.random() * Math.PI * 2,
+      alpha: 0.08 + power * 0.035 + Math.random() * 0.06,
+    }));
+
+    const eventPalette: string[] = [];
+    for (const ev of activeEvents) {
+      const pair = EVENT_COLORS[ev.id];
+      for (const c of pair) {
+        if (!eventPalette.includes(c)) eventPalette.push(c);
+      }
+    }
+    const hasFireworksEvent = activeEvents.some((ev) => ev.id === 'july4' || ev.id === 'newyear');
+    let targetMotes = 0;
+    if (condition === 'wind') targetMotes = Math.round(([10, 20, 34, 52][power - 1] ?? 20) * dScale);
+    else if (condition === 'heat') targetMotes = Math.round(([14, 24, 38, 54][power - 1] ?? 24) * dScale);
+    else if (condition === 'haze') targetMotes = Math.round(([18, 30, 44, 62][power - 1] ?? 30) * dScale);
+    else if (condition === 'fog') targetMotes = Math.round(([12, 22, 32, 46][power - 1] ?? 22) * dScale);
+
+    const envMotes: AmbientMote[] = Array.from({ length: targetMotes }, (_, i) => ({
+      x: Math.random() * W,
+      y: Math.random() * H,
+      vy: condition === 'heat' ? -(10 + Math.random() * 18) : (Math.random() - 0.5) * 14,
+      vx: condition === 'wind' ? 190 + power * 85 + Math.random() * 110 : (Math.random() - 0.5) * 12,
+      r: condition === 'wind' ? 2.6 + Math.random() * 2.4 : 1.0 + Math.random() * 1.6,
+      phase: Math.random() * Math.PI * 2,
+      freq: 0.9 + Math.random() * 1.6,
+      colorIdx: i % 3,
+      rot: Math.random() * Math.PI * 2,
+      rotSpeed: (Math.random() - 0.5) * 3.5,
+      leaf: condition === 'wind' && season === 'fall',
+      petal: condition === 'wind' && season === 'spring',
+    }));
+
+    const eventMoteCount =
+      eventPalette.length > 0
+        ? Math.round((hasFireworksEvent ? 24 : 18) * (activeEvents.length > 1 ? 1.25 : 1) * dScale)
+        : 0;
+    const eventMotes: AmbientMote[] = Array.from({ length: eventMoteCount }, (_, i) => ({
+      x: Math.random() * W,
+      y: Math.random() * H,
+      vy: -(6 + Math.random() * 14),
+      vx: (Math.random() - 0.5) * 8,
+      r: 1.0 + Math.random() * 1.8,
+      phase: Math.random() * Math.PI * 2,
+      freq: 0.8 + Math.random() * 1.4,
+      colorIdx: i % Math.max(1, eventPalette.length),
+      rot: 0,
+      rotSpeed: 0,
+    }));
+
+    const starCount =
+      condition === 'clear' && !isDay ? Math.round(([18, 30, 46, 68][power - 1] ?? 30) * dScale) : 0;
+    const stars: StarTwinkle[] = Array.from({ length: starCount }, () => ({
+      x: Math.random() * W,
+      y: Math.random() * (H * 0.48),
+      r: 0.7 + Math.random() * 1.3,
+      phase: Math.random() * Math.PI * 2,
+      freq: 0.8 + Math.random() * 1.8,
+    }));
+
+    const bolts: LightningBolt[] = [];
+    const bursts: FireworkBurst[] = [];
+    const boltIntervalMs = condition === 'storm' ? Math.max(2600, 11500 - power * 2200) : 999_999;
+    let nextBoltAt = condition === 'storm' ? performance.now() + 1200 : Number.POSITIVE_INFINITY;
+    let flashAlpha = 0;
+    let nextBurstAt = hasFireworksEvent ? performance.now() + 1800 : Number.POSITIVE_INFINITY;
+
+    let rafId = 0;
+    let lastT = 0;
+    const windDrift = Math.min(48, Math.max(0, baseWindMph)) * 1.05;
+
+    const step = (now: number) => {
+      if (document.hidden) {
+        rafId = 0;
+        return;
+      }
+      const dt = Math.min(0.1, Math.max(0.004, (now - (lastT || now)) / 1000));
+      lastT = now;
+
+      const isDark = isDarkTheme;
+      syncAirSize();
+      ctx.clearRect(0, 0, W, H);
+      physics.refreshColliders(W, H, false);
+      physics.syncBounds();
+
+      const releasedLeaves: EjectedLeaf[] = [];
+      physics.step(dt, condition, power, season, baseWindMph, releasedLeaves);
+      for (let e = 0; e < releasedLeaves.length; e++) {
+        const lf = releasedLeaves[e]!;
+        if (envMotes.length < 90) {
+          envMotes.push({
+            x: lf.x,
+            y: lf.y,
+            vx: lf.vx,
+            vy: lf.vy,
+            r: lf.r,
+            phase: Math.random() * Math.PI * 2,
+            freq: 1.5,
+            colorIdx: lf.colorIdx,
+            rot: lf.rot,
+            rotSpeed: lf.rotSpeed,
+            leaf: !lf.isPetal,
+            petal: lf.isPetal,
+          });
+        }
+      }
+
+      if (condition === 'snow' && power === 4) {
+        const g = ctx.createLinearGradient(0, 0, 0, H);
+        g.addColorStop(0, isDark ? 'rgba(203, 213, 225, 0.10)' : 'rgba(241, 245, 249, 0.18)');
+        g.addColorStop(1, isDark ? 'rgba(148, 163, 184, 0.04)' : 'rgba(226, 232, 240, 0.08)');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, W, H);
+      }
+
+      if (stars.length > 0) {
+        for (let i = 0; i < stars.length; i++) {
+          const s = stars[i]!;
+          s.phase += dt * s.freq;
+          const tw = 0.22 + 0.78 * (0.5 + 0.5 * Math.sin(s.phase));
+          ctx.fillStyle = isDark
+            ? `rgba(248, 250, 252, ${(tw * 0.68).toFixed(3)})`
+            : `rgba(255, 255, 255, ${(tw * 0.55).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      if (flakes.length > 0) {
+        const gustWave =
+          condition === 'snow' && power >= 3 ? Math.sin(now * 0.0008) * (power * 16) : 0;
+        const speedScale =
+          condition === 'snow'
+            ? 0.78 + power * 0.34
+            : isDiamondDust
+              ? 0.36 + power * 0.12
+              : 0.75;
+
+        for (let i = 0; i < flakes.length; i++) {
+          const f = flakes[i]!;
+          f.phase += dt * f.swayFreq;
+          f.rot += f.rotSpeed * dt;
+          const force = physics.applyAirForce(f, dt, 1.0);
+          f.y += ((14 + f.depth * 26) * speedScale + force.dvy * 12) * dt;
+          f.x += (Math.sin(f.phase) * f.swayAmp + (windDrift + gustWave) * f.depth) * dt + force.dvx * dt * 16;
+
+          if (isSnowing && physics.tryDepositSnowflake(f.x, f.y, f.r, power, f.iceBlue)) {
+            f.y = -10 - Math.random() * 24;
+            f.x = Math.random() * W;
+          }
+
+          if (f.y > H + 12) {
+            f.y = -10;
+            f.x = Math.random() * W;
+          }
+          if (f.x > W + 12) f.x = -10;
+          else if (f.x < -12) f.x = W + 10;
+
+          const baseA = (0.24 + f.depth * 0.62) * Math.min(1, 0.5 + power * 0.14);
+          if (isDiamondDust) {
+            const twinkle = 0.45 + 0.55 * Math.sin(f.phase * 2.1);
+            const a = baseA * twinkle;
+            ctx.fillStyle = f.iceBlue
+              ? `rgba(${isDark ? '186,230,253' : '125,211,252'},${a.toFixed(3)})`
+              : `rgba(255,255,255,${a.toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+            ctx.fill();
+            if (f.depth > 0.72 && twinkle > 0.78) {
+              ctx.strokeStyle = `rgba(240,249,255,${(a * 0.75).toFixed(3)})`;
+              ctx.lineWidth = 0.7;
+              ctx.beginPath();
+              ctx.moveTo(f.x - f.r * 2.2, f.y);
+              ctx.lineTo(f.x + f.r * 2.2, f.y);
+              ctx.moveTo(f.x, f.y - f.r * 2.2);
+              ctx.lineTo(f.x, f.y + f.r * 2.2);
+              ctx.stroke();
+            }
+          } else if (f.depth > 0.52 && atlas[f.variant]) {
+            const sz = 6 + f.depth * (6.5 + power * 1.4);
+            ctx.save();
+            ctx.globalAlpha = Math.min(0.92, baseA);
+            ctx.translate(f.x, f.y);
+            ctx.rotate(f.rot);
+            ctx.drawImage(atlas[f.variant]!, -sz * 0.5, -sz * 0.5, sz, sz);
+            ctx.restore();
+          } else {
+            ctx.beginPath();
+            ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+            ctx.fillStyle = f.iceBlue
+              ? `rgba(${isDark ? '186,230,253' : '125,211,252'},${baseA.toFixed(3)})`
+              : `rgba(248,250,252,${baseA.toFixed(3)})`;
+            ctx.fill();
+          }
+        }
+      }
+
+      if (drops.length > 0) {
+        ctx.lineCap = 'round';
+        const isFreezing = condition === 'freezing_rain' || condition === 'sleet';
+        for (let i = 0; i < drops.length; i++) {
+          const d = drops[i]!;
+          const prevY = d.y;
+          if (isSolidPellet) d.vy += 980 * dt;
+          const force = physics.applyAirForce(d, dt, 0.32);
+          d.vx += force.dvx * 2.5;
+          d.y += d.vy * dt;
+          d.x += d.vx * dt;
+          d.spin += dt * 4.5;
+
+          const surfaceHit = d.vy > 0 ? physics.tryCollideDrop(d.x, d.y, prevY, isFreezing) : null;
+          if (surfaceHit) {
+            if (isSolidPellet && d.bounces < 1) {
+              d.y = surfaceHit.hitY - 1;
+              d.vy = -Math.abs(d.vy) * (condition === 'hail' ? 0.38 : 0.24);
+              d.vx += (Math.random() - 0.5) * 150;
+              d.bounces++;
+              if (splashes.length < 56) {
+                splashes.push({ x: d.x, y: surfaceHit.hitY, age: 0, maxAge: 0.24, maxR: condition === 'hail' ? 10 + power * 1.5 : 5.5 });
+              }
+              continue;
+            }
+            if (splashes.length < 56 && Math.random() < 0.45) {
+              splashes.push({ x: d.x, y: surfaceHit.hitY, age: 0, maxAge: 0.22, maxR: 4.5 + power * 1.2 });
+            }
+            d.y = -25 - Math.random() * 50;
+            d.x = Math.random() * (W + 160) - 80;
+            d.vy =
+              condition === 'hail'
+                ? 640 + power * 110 + d.depth * 280
+                : condition === 'sleet'
+                  ? 540 + power * 70 + d.depth * 240
+                  : (condition === 'storm' ? 660 : 480) + power * 65 + d.depth * 280;
+            d.vx = d.vy * rainSkew;
+            d.bounces = 0;
+            continue;
+          }
+
+          if (d.y >= H - 3) {
+            if (isSolidPellet && d.bounces < 1) {
+              d.y = H - 3;
+              d.vy = -Math.abs(d.vy) * (condition === 'hail' ? 0.36 : 0.25);
+              d.vx += (Math.random() - 0.5) * 140;
+              d.bounces++;
+              if (splashes.length < 48) {
+                splashes.push({ x: d.x, y: H - 2, age: 0, maxAge: 0.28, maxR: condition === 'hail' ? 12 + power * 2 : 7 });
+              }
+              continue;
+            }
+            if (!isSolidPellet && Math.random() < 0.25 && splashes.length < 42) {
+              splashes.push({ x: d.x, y: H - 2, age: 0, maxAge: 0.24, maxR: 5 + power * 1.4 });
+            }
+            d.y = -25 - Math.random() * 50;
+            d.x = Math.random() * (W + 160) - 80;
+            d.vy =
+              condition === 'hail'
+                ? 640 + power * 110 + d.depth * 280
+                : condition === 'sleet'
+                  ? 540 + power * 70 + d.depth * 240
+                  : (condition === 'storm' ? 660 : 480) + power * 65 + d.depth * 280;
+            d.vx = d.vy * rainSkew;
+            d.bounces = 0;
+          }
+          if (d.x > W + 90) d.x = -60;
+          else if (d.x < -90) d.x = W + 60;
+
+          if (condition === 'hail') {
+            ctx.save();
+            ctx.translate(d.x, d.y);
+            ctx.rotate(d.spin);
+            ctx.beginPath();
+            for (let k = 0; k < 5; k++) {
+              const a = (k / 5) * Math.PI * 2;
+              const rx = Math.cos(a) * d.r;
+              const ry = Math.sin(a) * d.r * 0.9;
+              if (k === 0) ctx.moveTo(rx, ry);
+              else ctx.lineTo(rx, ry);
+            }
+            ctx.closePath();
+            ctx.fillStyle = isDark
+              ? `rgba(224,242,254,${Math.min(0.92, d.alpha + 0.42).toFixed(3)})`
+              : `rgba(186,230,253,${Math.min(0.92, d.alpha + 0.48).toFixed(3)})`;
+            ctx.fill();
+            ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+            ctx.lineWidth = 0.8;
+            ctx.stroke();
+            ctx.restore();
+          } else if (condition === 'sleet') {
+            ctx.beginPath();
+            ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+            ctx.fillStyle = `rgba(224,242,254,${Math.min(0.88, d.alpha + 0.35).toFixed(3)})`;
+            ctx.fill();
+          } else {
+            ctx.beginPath();
+            ctx.moveTo(d.x, d.y);
+            ctx.lineTo(d.x - d.len * rainSkew, d.y - d.len);
+            ctx.lineWidth = 0.7 + d.depth * (0.65 + power * 0.12);
+            ctx.strokeStyle =
+              condition === 'freezing_rain'
+                ? `rgba(224,242,254,${Math.min(0.7, d.alpha + 0.14).toFixed(3)})`
+                : isDark
+                  ? `rgba(186,230,253,${d.alpha.toFixed(3)})`
+                  : `rgba(14,116,144,${(d.alpha * 0.88).toFixed(3)})`;
+            ctx.stroke();
+          }
+        }
+
+        for (let s = splashes.length - 1; s >= 0; s--) {
+          const sp = splashes[s]!;
+          sp.age += dt;
+          if (sp.age >= sp.maxAge) {
+            splashes.splice(s, 1);
+            continue;
+          }
+          const p = sp.age / sp.maxAge;
+          const rx = 2 + p * sp.maxR;
+          const a = (1 - p) * 0.48;
+          ctx.beginPath();
+          ctx.ellipse(sp.x, sp.y, rx, rx * 0.3, 0, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(224,242,254,${a.toFixed(3)})`;
+          ctx.lineWidth = 0.85;
+          ctx.stroke();
+        }
+      }
+
+      if (condition === 'storm') {
+        if (now >= nextBoltAt) {
+          const bolt = generateLightningBolt(W, H, power);
+          bolts.push(bolt);
+          flashAlpha = bolt.flashStrength;
+          nextBoltAt = now + boltIntervalMs * (0.55 + Math.random() * 0.9);
+        }
+
+        if (flashAlpha > 0.002) {
+          const g = ctx.createLinearGradient(0, 0, 0, H * 0.65);
+          g.addColorStop(0, `rgba(224,231,255,${flashAlpha.toFixed(3)})`);
+          g.addColorStop(1, 'rgba(224,231,255,0)');
+          ctx.fillStyle = g;
+          ctx.fillRect(0, 0, W, H * 0.65);
+          flashAlpha *= 0.83;
+        }
+
+        for (let b = bolts.length - 1; b >= 0; b--) {
+          const bolt = bolts[b]!;
+          bolt.age += dt;
+          if (bolt.age >= bolt.maxAge) {
+            bolts.splice(b, 1);
+            continue;
+          }
+          const p = bolt.age / bolt.maxAge;
+          const flicker = p < 0.22 ? 1 : p < 0.36 ? 0.25 : p < 0.5 ? 0.85 : Math.max(0, 1 - (p - 0.5) * 2);
+          if (flicker <= 0.02) continue;
+
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.strokeStyle = `rgba(165,180,252,${(flicker * 0.42).toFixed(3)})`;
+          ctx.beginPath();
+          for (let s = 0; s < bolt.segments.length; s++) {
+            const seg = bolt.segments[s]!;
+            ctx.moveTo(seg[0], seg[1]);
+            ctx.lineTo(seg[2], seg[3]);
+          }
+          ctx.lineWidth = 6 + power;
+          ctx.stroke();
+
+          ctx.strokeStyle = `rgba(255,255,255,${(flicker * 0.95).toFixed(3)})`;
+          for (let s = 0; s < bolt.segments.length; s++) {
+            const seg = bolt.segments[s]!;
+            ctx.beginPath();
+            ctx.moveTo(seg[0], seg[1]);
+            ctx.lineTo(seg[2], seg[3]);
+            ctx.lineWidth = seg[4];
+            ctx.stroke();
+          }
+        }
+      }
+
+      if (ribbons.length > 0) {
+        ctx.lineCap = 'round';
+        for (let i = 0; i < ribbons.length; i++) {
+          const rb = ribbons[i]!;
+          rb.x += rb.speed * dt;
+          rb.phase += dt * 3.5;
+          if (rb.x - rb.len > W + 40) {
+            rb.x = -40;
+            rb.y = 40 + Math.random() * (H - 80);
+          }
+
+          const g = ctx.createLinearGradient(rb.x - rb.len, rb.y, rb.x, rb.y);
+          const colBase = isDark ? '224,242,254' : '21,128,61';
+          g.addColorStop(0, `rgba(${colBase},0)`);
+          g.addColorStop(0.55, `rgba(${colBase},${rb.alpha.toFixed(3)})`);
+          g.addColorStop(1, `rgba(${colBase},0)`);
+          ctx.strokeStyle = g;
+          ctx.lineWidth = 1.2 + power * 0.25;
+          ctx.beginPath();
+          const steps = 10;
+          for (let s = 0; s <= steps; s++) {
+            const lx = rb.x - rb.len + (rb.len * s) / steps;
+            const ly = rb.y + Math.sin(lx * rb.freq + rb.phase) * rb.amp;
+            if (s === 0) ctx.moveTo(lx, ly);
+            else ctx.lineTo(lx, ly);
+          }
+          ctx.stroke();
+        }
+      }
+
+      if (envMotes.length > 0) {
+        for (let i = 0; i < envMotes.length; i++) {
+          const m = envMotes[i]!;
+          m.phase += dt * m.freq;
+          m.rot += m.rotSpeed * dt;
+          const force = physics.applyAirForce(m, dt, 1.35);
+          m.x += (m.vx + Math.sin(m.phase) * 14) * dt + force.dvx * dt * 18;
+          m.y += (m.vy + Math.cos(m.phase * 0.8) * 12) * dt + force.dvy * dt * 14;
+          if ((m.leaf || m.petal) && physics.trySettleLeaf(m.x, m.y, m.r, m.colorIdx, Boolean(m.petal))) {
+            m.x = -12;
+            m.y = 40 + Math.random() * (H * 0.75);
+          }
+          if (m.x > W + 16) m.x = -12;
+          else if (m.x < -16) m.x = W + 12;
+          if (m.y < -16) m.y = H + 12;
+          else if (m.y > H + 16) m.y = -12;
+
+          if (m.leaf || m.petal) {
+            ctx.save();
+            ctx.translate(m.x, m.y);
+            ctx.rotate(m.rot);
+            ctx.fillStyle = m.petal
+              ? m.colorIdx === 0
+                ? 'rgba(249,168,212,0.72)'
+                : m.colorIdx === 1
+                  ? 'rgba(253,224,230,0.75)'
+                  : 'rgba(244,114,182,0.65)'
+              : m.colorIdx === 0
+                ? 'rgba(245,158,11,0.55)'
+                : m.colorIdx === 1
+                  ? 'rgba(234,88,12,0.52)'
+                  : 'rgba(180,83,9,0.52)';
+            ctx.beginPath();
+            ctx.ellipse(0, 0, m.r * 1.6, m.r * 0.75, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          } else {
+            const col =
+              condition === 'heat'
+                ? '253,224,71'
+                : condition === 'haze'
+                  ? '217,119,6'
+                  : '226,232,240';
+            const a = (0.18 + 0.35 * (0.5 + 0.5 * Math.sin(m.phase))) * (0.55 + power * 0.12);
+            ctx.beginPath();
+            ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
+            ctx.fillStyle = `rgba(${col},${a.toFixed(3)})`;
+            ctx.fill();
+          }
+        }
+      }
+
+      if (eventPalette.length > 0 && eventMotes.length > 0) {
+        for (let i = 0; i < eventMotes.length; i++) {
+          const s = eventMotes[i]!;
+          s.phase += dt * s.freq;
+          const force = physics.applyAirForce(s, dt, 0.9);
+          s.y += s.vy * dt + force.dvy * dt * 10;
+          s.x += (s.vx + Math.sin(s.phase) * 7) * dt + force.dvx * dt * 12;
+          if (s.y < -12) {
+            s.y = H + 10;
+            s.x = Math.random() * W;
+          }
+          if (s.x > W + 12) s.x = -8;
+          else if (s.x < -12) s.x = W + 8;
+
+          const pulse = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(s.phase * 1.4));
+          const a = pulse * (isDark ? 0.54 : 0.42);
+          const col = eventPalette[s.colorIdx % eventPalette.length] ?? eventPalette[0]!;
+
+          ctx.beginPath();
+          ctx.arc(s.x, s.y, s.r * 2.2, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(${col},${(a * 0.26).toFixed(3)})`;
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(${col},${a.toFixed(3)})`;
+          ctx.fill();
+        }
+
+        if (hasFireworksEvent && now >= nextBurstAt) {
+          bursts.push({
+            x: W * (0.18 + Math.random() * 0.64),
+            y: H * (0.12 + Math.random() * 0.24),
+            age: 0,
+            maxAge: 1.5,
+            color: eventPalette[Math.floor(Math.random() * eventPalette.length)] ?? eventPalette[0]!,
+          });
+          nextBurstAt = now + 4200 + Math.random() * 4500;
+        }
+        for (let b = bursts.length - 1; b >= 0; b--) {
+          const burst = bursts[b]!;
+          burst.age += dt;
+          if (burst.age >= burst.maxAge) {
+            bursts.splice(b, 1);
+            continue;
+          }
+          const t = burst.age / burst.maxAge;
+          const radius = 8 + t * 52;
+          const alpha = (1 - t) * 0.45;
+          for (let ray = 0; ray < 12; ray++) {
+            const ang = (ray / 12) * Math.PI * 2;
+            const px = burst.x + Math.cos(ang) * radius;
+            const py = burst.y + Math.sin(ang) * radius + t * t * 14;
+            ctx.beginPath();
+            ctx.arc(px, py, 1.4 * (1 - t * 0.5), 0, Math.PI * 2);
+            ctx.fillStyle = `rgba(${burst.color},${alpha.toFixed(3)})`;
+            ctx.fill();
+          }
+        }
+      }
+
+      syncSurfaceBand(false);
+      physics.syncBounds();
+      const sRect = surfaceCanvas.getBoundingClientRect();
+      sCtx.clearRect(0, 0, sRect.width || W, sRect.height || bandHeight);
+      physics.render(sCtx, isDark, sRect.left, sRect.top, 'document');
+
+      const aRect = canvas.getBoundingClientRect();
+      physics.render(ctx, isDark, aRect.left, aRect.top, 'fixed');
+
+      rafId = requestAnimationFrame(step);
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else if (!rafId) {
+        lastT = 0;
+        rafId = requestAnimationFrame(step);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    rafId = requestAnimationFrame(step);
+
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      if (ro) ro.disconnect();
+      window.removeEventListener('resize', resize);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerleave', onPointerLeave);
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('scroll', onScroll);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [enabled, condition, power, isDay, season, frost.windMph, weather.windMph, activeEvents, isDarkTheme, colliderOptions]);
+
+  const hasPreview = wxOverride !== 'auto' || powerOverride !== 'auto' || eventOverrides !== 'auto';
+  const showBadge = showStudioBadge && Boolean(enabled && !badgeDismissed && (activeEvents.length > 0 || hasPreview));
+  const badgeGlow = activeEvents[0]?.glow;
+  const displayLocation = locationLabel ?? locationName;
+
+  return (
+    <>
+      <canvas ref={surfaceCanvasRef} aria-hidden="true" className="wfx-surface-canvas" />
+      <canvas ref={canvasRef} aria-hidden="true" className="wfx-air-canvas" />
+
+      {showBadge && (
+        <div className="wfx-badge-wrap">
+          {menuOpen && (
+            <div
+              role="dialog"
+              aria-label="Atmosphere, weather power level, and special event controls"
+              className="wfx-studio wfx-pill"
+            >
+              <div className="wfx-studio-head">
+                <span className="wfx-studio-title">Atmosphere Studio</span>
+                <button
+                  type="button"
+                  onClick={() => resetOverrides()}
+                  className="wfx-studio-reset"
+                >
+                  Reset Auto
+                </button>
+              </div>
+              <p className="wfx-studio-meta">
+                {displayLocation}:{' '}
+                {weather.available && weather.tempF !== undefined ? `${weather.tempF}°F` : 'Live'} · P{power}{' '}
+                {tierLabel}
+              </p>
+
+              <p className="wfx-studio-section">Power Level</p>
+              <div className="wfx-studio-grid">
+                {POWER_LEVELS.map((lv) => {
+                  const active = powerOverride === lv;
+                  return (
+                    <button
+                      key={String(lv)}
+                      type="button"
+                      data-wfx-ignore
+                      onClick={() => setPowerOverride(lv)}
+                      className={`wfx-studio-chip wfx-studio-chip--power ${active ? 'wfx-studio-chip--active' : ''}`}
+                    >
+                      {lv === 'auto' ? 'Auto' : `P${lv}`}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <p className="wfx-studio-section">Weather Condition</p>
+              <div className="wfx-studio-grid">
+                {[
+                  { id: 'auto' as const, label: 'Auto' },
+                  ...WEATHER_CATALOG.map((c) => ({ id: c.id, label: c.shortLabel })),
+                  { id: 'off' as const, label: 'Off' },
+                ].map((w) => {
+                  const active = (enabled ? wxOverride : 'off') === w.id;
+                  return (
+                    <button
+                      key={w.id}
+                      type="button"
+                      data-wfx-ignore
+                      onClick={() => setWxOverride(w.id)}
+                      className={`wfx-studio-chip ${active ? 'wfx-studio-chip--active' : ''}`}
+                    >
+                      {w.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <p className="wfx-studio-section">Special Events (Stackable)</p>
+              <div className="wfx-studio-grid">
+                <button
+                  type="button"
+                  data-wfx-ignore
+                  onClick={() => setEventOverrides('auto')}
+                  className={`wfx-studio-chip ${eventOverrides === 'auto' ? 'wfx-studio-chip--event' : ''}`}
+                >
+                  Auto
+                </button>
+                {EVENT_CATALOG.map((ev) => {
+                  const active =
+                    eventOverrides !== 'none' &&
+                    (Array.isArray(eventOverrides)
+                      ? eventOverrides.includes(ev.id)
+                      : activeEvents.some((a) => a.id === ev.id));
+                  return (
+                    <button
+                      key={ev.id}
+                      type="button"
+                      data-wfx-ignore
+                      onClick={() => toggleEventOverride(ev.id)}
+                      className={`wfx-studio-chip ${active ? 'wfx-studio-chip--event' : ''}`}
+                    >
+                      {ev.label}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  data-wfx-ignore
+                  onClick={() => setEventOverrides('none')}
+                  className={`wfx-studio-chip ${eventOverrides === 'none' ? 'wfx-studio-chip--event' : ''}`}
+                >
+                  None
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div
+            className="wfx-badge wfx-pill"
+            style={{
+              boxShadow: badgeGlow
+                ? `0 8px 28px rgba(0,0,0,0.45), 0 0 18px ${badgeGlow}`
+                : '0 8px 28px rgba(0,0,0,0.45)',
+            }}
+          >
+            <button
+              type="button"
+              data-wfx-ignore
+              onClick={() => setMenuOpen((v) => !v)}
+              aria-expanded={menuOpen}
+              className="wfx-badge-btn"
+              title="Open Atmosphere Studio"
+            >
+              {activeEvents.length > 0 ? (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  {activeEvents.map((ev) => (
+                    <EventEmblemSvg key={ev.id} event={ev} />
+                  ))}
+                </span>
+              ) : (
+                <WeatherGlyphSvg condition={condition} />
+              )}
+              <span>{activeEvents.length > 0 ? activeEvents.map((e) => e.shortLabel).join(' + ') : tierLabel}</span>
+              <span className="wfx-badge-tier">
+                P{power} · {activeEvents.length > 0 ? tierLabel : condition.replace('_', ' ')}
+              </span>
+            </button>
+            <button
+              type="button"
+              data-wfx-ignore
+              onClick={() => {
+                setMenuOpen(false);
+                dismissBadge();
+              }}
+              aria-label="Hide atmosphere badge for this session"
+              className="wfx-badge-close"
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

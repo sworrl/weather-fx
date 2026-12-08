@@ -1,0 +1,1073 @@
+import type { PowerLevel } from './frostGenerator';
+import type { Season } from './seasonalTheme';
+import type { WeatherCondition } from './weatherCatalog';
+
+/**
+ * DOM-aware physical accumulation, collision, pendant drips, freezing-rain icicles,
+ * windblown leaf/petal settling, and pointer aerodynamic wake / snowplow physics.
+ *
+ * State is stored in a WeakMap keyed by live DOM Elements so scrolling keeps
+ * accumulated snowbanks, droplets, icicles, and leaves attached cleanly to each
+ * card, button, badge, pill, sensor tile, header, or circular emblem.
+ */
+
+export type ColliderKind = 'circle' | 'pill' | 'rect' | 'header';
+
+export interface SurfaceColliderOptions {
+  /** Override comma-separated CSS selector list discovered during scans. */
+  selector?: string;
+  /** Custom classifier overriding attribute/class inspection per matched element. */
+  classify?: (el: Element) => ColliderKind;
+  /** Outset in px around circular emblems with an outer border ring. Default: 4. */
+  circleRingOutset?: number;
+  /** Exclude ancestors matching this selector (e.g. dialogs). Default: '[role="dialog"]'. */
+  excludeAncestor?: string;
+}
+
+export interface ActiveCollider {
+  el: Element;
+  kind: ColliderKind;
+  fixed: boolean;
+  borderRadius: number;
+  borderBottomRadius: number;
+  ringOutset: number;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  right: number;
+  bottom: number;
+  radius: number;
+  cx: number;
+  cy: number;
+  state: ColliderState;
+}
+
+export interface PendantDrop {
+  relX: number;
+  radius: number;
+  maxRadius: number;
+  shimmerPhase: number;
+}
+
+export interface IcicleCone {
+  relX: number;
+  length: number;
+  targetLength: number;
+  baseWidth: number;
+  glintPhase: number;
+}
+
+export interface SettledLeaf {
+  relX: number;
+  rot: number;
+  colorIdx: number;
+  size: number;
+  flutterPhase: number;
+  isPetal: boolean;
+}
+
+export interface ColliderState {
+  binWidth: number;
+  snowBins: Float32Array;
+  drips: PendantDrop[];
+  icicles: IcicleCone[];
+  leaves: SettledLeaf[];
+  lastWidth: number;
+}
+
+export interface FallingDropFragment {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  r: number;
+  alpha: number;
+}
+
+export interface DislodgedPuff {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  r: number;
+  age: number;
+  maxAge: number;
+  iceBlue: boolean;
+}
+
+export interface EjectedLeaf {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  r: number;
+  rot: number;
+  rotSpeed: number;
+  colorIdx: number;
+  isPetal: boolean;
+}
+
+export interface PointerWakeState {
+  active: boolean;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  speed: number;
+  lastMoveAt: number;
+  bursts: { x: number; y: number; age: number; maxAge: number; strength: number }[];
+}
+
+export const BIN_WIDTH = 4;
+
+export const DEFAULT_COLLIDER_SELECTOR = [
+  '[data-wfx-circle]',
+  '.wfx-circle',
+  '[data-wfx-pill]',
+  '.wfx-pill',
+  '[data-wfx-surface]',
+  '.wfx-surface',
+  '[data-wfx-header]',
+  'header.wfx-header',
+  '[data-wfx-temp-frost]',
+  'button:not([data-wfx-ignore])',
+].join(',');
+
+export function defaultClassifyElement(el: Element): ColliderKind {
+  if (el.hasAttribute('data-wfx-circle') || el.classList.contains('wfx-circle')) return 'circle';
+  if (el.hasAttribute('data-wfx-header') || el.classList.contains('wfx-header')) return 'header';
+  if (el.hasAttribute('data-wfx-pill') || el.classList.contains('wfx-pill') || el.tagName === 'BUTTON') {
+    return 'pill';
+  }
+  return 'rect';
+}
+
+function createColliderState(width: number): ColliderState {
+  const bins = Math.max(4, Math.ceil(width / BIN_WIDTH));
+  return {
+    binWidth: BIN_WIDTH,
+    snowBins: new Float32Array(bins),
+    drips: [],
+    icicles: [],
+    leaves: [],
+    lastWidth: width,
+  };
+}
+
+function isFixedOrSticky(el: Element): boolean {
+  let cur: Element | null = el;
+  while (cur && cur !== document.documentElement) {
+    const pos = getComputedStyle(cur).position;
+    if (pos === 'fixed' || pos === 'sticky') return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+/**
+ * Compute exact Y coordinate of the top catching surface of a collider at horizontal
+ * offset `dxFromLeft` inside `[0, col.width]`. Returns `null` if steep circle rim
+ * beyond catching arc.
+ */
+export function colliderTopYAt(col: ActiveCollider, dxFromLeft: number): number | null {
+  if (dxFromLeft < 0 || dxFromLeft > col.width) return null;
+  if (col.kind === 'header') {
+    return null;
+  }
+  if (col.kind === 'circle') {
+    const r = col.radius;
+    const dx = dxFromLeft - r;
+    if (Math.abs(dx) > r * 0.92) return null;
+    const dy = Math.sqrt(Math.max(0, r * r - dx * dx));
+    return col.cy - dy;
+  }
+  const r = col.borderRadius;
+  if (r > 1.5) {
+    if (dxFromLeft < r) {
+      const dx = r - dxFromLeft;
+      const dy = Math.sqrt(Math.max(0, r * r - dx * dx));
+      return col.top + (r - dy);
+    }
+    if (dxFromLeft > col.width - r) {
+      const dx = dxFromLeft - (col.width - r);
+      const dy = Math.sqrt(Math.max(0, r * r - dx * dx));
+      return col.top + (r - dy);
+    }
+  }
+  return col.top;
+}
+
+/**
+ * Compute exact Y coordinate along the bottom hanging rim of a collider at horizontal
+ * offset `dxFromLeft` inside `[0, col.width]`. Returns `null` past steep curved belly
+ * points where water/ice would shed off the side rather than cling underneath.
+ */
+export function colliderBottomYAt(col: ActiveCollider, dxFromLeft: number): number | null {
+  if (dxFromLeft < 0 || dxFromLeft > col.width) return null;
+  if (col.kind === 'header') {
+    if (dxFromLeft < 4 || dxFromLeft > col.width - 4) return null;
+    return col.bottom - 0.5;
+  }
+  if (col.kind === 'circle') {
+    const r = col.radius;
+    const dx = dxFromLeft - r;
+    if (Math.abs(dx) > r * 0.58) return null;
+    const dy = Math.sqrt(Math.max(0, r * r - dx * dx));
+    return col.cy + dy - 0.8;
+  }
+  const br = col.borderBottomRadius;
+  if (br > 1.5) {
+    const edgePad = br * 0.38;
+    if (dxFromLeft < edgePad || dxFromLeft > col.width - edgePad) return null;
+    if (dxFromLeft < br) {
+      const dx = br - dxFromLeft;
+      const dy = Math.sqrt(Math.max(0, br * br - dx * dx));
+      return col.bottom - (br - dy) - 0.5;
+    }
+    if (dxFromLeft > col.width - br) {
+      const dx = dxFromLeft - (col.width - br);
+      const dy = Math.sqrt(Math.max(0, br * br - dx * dx));
+      return col.bottom - (br - dy) - 0.5;
+    }
+  }
+  return col.bottom - 0.5;
+}
+
+/** Pick a valid horizontal offset inside `[0, col.width]` where underside ice/water can cling. */
+export function sampleBottomAttachX(col: ActiveCollider, biasAbsX?: number): number {
+  let minX = 8;
+  let maxX = Math.max(8, col.width - 8);
+  if (col.kind === 'circle') {
+    const belly = col.radius * 0.48;
+    minX = belly;
+    maxX = Math.max(belly + 4, col.width - belly);
+  } else if (col.kind !== 'header') {
+    const pad = Math.max(8, col.borderBottomRadius * 0.58);
+    minX = Math.min(col.width * 0.45, pad);
+    maxX = Math.max(minX + 4, col.width - pad);
+  }
+  const randomX = minX + Math.random() * (maxX - minX);
+  if (biasAbsX == null) return randomX;
+  const localBias = Math.max(minX, Math.min(maxX, biasAbsX - col.left));
+  return localBias * 0.65 + randomX * 0.35;
+}
+
+/** Max snow depth envelope tapers cleanly off rounded pill/circle ends so drifts look sculpted. */
+export function maxSnowDepthAtBin(col: ActiveCollider, binIdx: number, globalMax: number): number {
+  const count = col.state.snowBins.length;
+  if (count <= 2) return globalMax;
+  const x = (binIdx + 0.5) * col.state.binWidth;
+  if (col.kind === 'circle') {
+    const r = col.radius;
+    const dx = Math.abs(x - r);
+    const norm = dx / Math.max(1, r * 0.88);
+    if (norm >= 1) return 0;
+    const dome = Math.sqrt(Math.max(0, 1 - norm * norm));
+    return globalMax * dome * dome;
+  }
+  if (col.kind === 'pill' || col.borderRadius >= 12) {
+    const corner = Math.max(12, col.borderRadius, Math.min(20, col.width * 0.14));
+    const edgeDist = Math.min(x, col.width - x);
+    const taper = Math.min(1, edgeDist / Math.max(1, corner));
+    return globalMax * Math.pow(taper, 0.7);
+  }
+  const margin = Math.min(10, col.width * 0.06);
+  const edgeDist = Math.min(x, col.width - x);
+  const taper = Math.min(1, edgeDist / Math.max(1, margin));
+  return globalMax * (0.45 + 0.55 * taper);
+}
+
+export class SurfacePhysicsEngine {
+  private states = new WeakMap<Element, ColliderState>();
+  private selector: string;
+  private classify: (el: Element) => ColliderKind;
+  private circleRingOutset: number;
+  private excludeAncestor: string;
+
+  public colliders: ActiveCollider[] = [];
+  public fallingDrops: FallingDropFragment[] = [];
+  public puffs: DislodgedPuff[] = [];
+  public pointer: PointerWakeState = {
+    active: false,
+    x: -9999,
+    y: -9999,
+    vx: 0,
+    vy: 0,
+    speed: 0,
+    lastMoveAt: 0,
+    bursts: [],
+  };
+
+  private lastScanAt = 0;
+
+  constructor(options: SurfaceColliderOptions = {}) {
+    this.selector = options.selector ?? DEFAULT_COLLIDER_SELECTOR;
+    this.classify = options.classify ?? defaultClassifyElement;
+    this.circleRingOutset = options.circleRingOutset ?? 4;
+    this.excludeAncestor = options.excludeAncestor ?? '[role="dialog"]';
+  }
+
+  public configure(options: SurfaceColliderOptions): void {
+    if (options.selector !== undefined) this.selector = options.selector;
+    if (options.classify !== undefined) this.classify = options.classify;
+    if (options.circleRingOutset !== undefined) this.circleRingOutset = options.circleRingOutset;
+    if (options.excludeAncestor !== undefined) this.excludeAncestor = options.excludeAncestor;
+    this.lastScanAt = 0;
+  }
+
+  /** Update bounds of every currently tracked collider in <0.1ms so animations stay scroll-locked. */
+  public syncBounds(): void {
+    for (let i = 0; i < this.colliders.length; i++) {
+      const col = this.colliders[i]!;
+      const rect = col.el.getBoundingClientRect();
+      const o = col.ringOutset;
+      col.left = rect.left - o;
+      col.top = rect.top - o;
+      col.width = rect.width + o * 2;
+      col.height = rect.height + o * 2;
+      col.right = rect.right + o;
+      col.bottom = rect.bottom + o;
+      col.radius = Math.min(col.width, col.height) * 0.5;
+      col.cx = col.left + col.width * 0.5;
+      col.cy = col.top + col.height * 0.5;
+    }
+  }
+
+  /** Discover visible DOM elements that participate in precipitation collisions. */
+  public refreshColliders(W: number, H: number, force = false): void {
+    const now = performance.now();
+    if (!force && now - this.lastScanAt < 300) {
+      return;
+    }
+    this.lastScanAt = now;
+
+    const nodes = document.querySelectorAll(this.selector);
+    const next: ActiveCollider[] = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i]!;
+      if (this.excludeAncestor && el.closest(this.excludeAncestor)) continue;
+      if (el.hasAttribute('data-wfx-ignore')) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 32 || rect.height < 12) continue;
+      if (rect.bottom < -360 || rect.top > H + 360) continue;
+      if (rect.right < 0 || rect.left > W) continue;
+
+      const kind = this.classify(el);
+      const customOutset = el.getAttribute('data-wfx-ring-outset');
+      const ringOutset =
+        customOutset !== null ? Number.parseFloat(customOutset) || 0 : kind === 'circle' ? this.circleRingOutset : 0;
+      const effW = rect.width + ringOutset * 2;
+      const effH = rect.height + ringOutset * 2;
+
+      let state = this.states.get(el);
+      if (!state) {
+        state = createColliderState(effW);
+        this.states.set(el, state);
+      } else if (Math.abs(state.lastWidth - effW) > 6) {
+        const needed = Math.max(4, Math.ceil(effW / BIN_WIDTH));
+        const resized = new Float32Array(needed);
+        const limit = Math.min(needed, state.snowBins.length);
+        for (let k = 0; k < limit; k++) resized[k] = state.snowBins[k]!;
+        state.snowBins = resized;
+        state.lastWidth = effW;
+      }
+
+      const cs = getComputedStyle(el);
+      const rawRadius = Number.parseFloat(cs.borderTopLeftRadius) || 0;
+      const borderRadius = Math.min(effH * 0.5, effW * 0.5, rawRadius);
+      const rawBottomRadius = Number.parseFloat(cs.borderBottomLeftRadius) || rawRadius;
+      const borderBottomRadius = Math.min(effH * 0.5, effW * 0.5, rawBottomRadius);
+
+      next.push({
+        el,
+        kind,
+        fixed: isFixedOrSticky(el),
+        borderRadius,
+        borderBottomRadius,
+        ringOutset,
+        left: rect.left - ringOutset,
+        top: rect.top - ringOutset,
+        width: effW,
+        height: effH,
+        right: rect.right + ringOutset,
+        bottom: rect.bottom + ringOutset,
+        radius: Math.min(effW, effH) * 0.5,
+        cx: rect.left - ringOutset + effW * 0.5,
+        cy: rect.top - ringOutset + effH * 0.5,
+        state,
+      });
+    }
+    this.colliders = next;
+  }
+
+  public onPointerMove(x: number, y: number): void {
+    const now = performance.now();
+    const dt = Math.max(0.008, Math.min(0.08, (now - (this.pointer.lastMoveAt || now)) / 1000));
+    const rawVx = this.pointer.active ? (x - this.pointer.x) / dt : 0;
+    const rawVy = this.pointer.active ? (y - this.pointer.y) / dt : 0;
+    this.pointer.vx = this.pointer.vx * 0.45 + Math.max(-2400, Math.min(2400, rawVx)) * 0.55;
+    this.pointer.vy = this.pointer.vy * 0.45 + Math.max(-2400, Math.min(2400, rawVy)) * 0.55;
+    this.pointer.speed = Math.hypot(this.pointer.vx, this.pointer.vy);
+    this.pointer.x = x;
+    this.pointer.y = y;
+    this.pointer.active = true;
+    this.pointer.lastMoveAt = now;
+  }
+
+  public onPointerLeave(): void {
+    this.pointer.active = false;
+    this.pointer.vx = 0;
+    this.pointer.vy = 0;
+    this.pointer.speed = 0;
+  }
+
+  public triggerBurst(x: number, y: number, strength = 1): void {
+    if (this.pointer.bursts.length < 6) {
+      this.pointer.bursts.push({ x, y, age: 0, maxAge: 0.42, strength });
+    }
+  }
+
+  /**
+   * Apply aerodynamic swirl + click radial shockwave to any free airborne particle.
+   */
+  public applyAirForce(p: { x: number; y: number }, dt: number, massScale = 1): { dvx: number; dvy: number } {
+    let dvx = 0;
+    let dvy = 0;
+    const ptr = this.pointer;
+    if (ptr.active && ptr.speed > 18) {
+      const dx = p.x - ptr.x;
+      const dy = p.y - ptr.y;
+      const distSq = dx * dx + dy * dy;
+      const radius = 125;
+      if (distSq < radius * radius && distSq > 1) {
+        const dist = Math.sqrt(distSq);
+        const falloff = (1 - dist / radius) * (1 - dist / radius);
+        const pushStrength = Math.min(1.6, ptr.speed / 520) * falloff * massScale;
+        dvx += (ptr.vx * 0.52 + (dx / dist) * 140) * pushStrength * dt * 5.2;
+        dvy += (ptr.vy * 0.42 + (dy / dist) * 110) * pushStrength * dt * 5.2;
+      }
+    }
+    for (let i = 0; i < ptr.bursts.length; i++) {
+      const b = ptr.bursts[i]!;
+      const dx = p.x - b.x;
+      const dy = p.y - b.y;
+      const dist = Math.hypot(dx, dy);
+      const waveR = 30 + (b.age / b.maxAge) * 190;
+      if (dist < waveR && dist > 1) {
+        const force = (1 - b.age / b.maxAge) * (1 - dist / waveR) * 580 * b.strength * massScale;
+        dvx += (dx / dist) * force * dt;
+        dvy += (dy / dist) * force * dt - 80 * dt;
+      }
+    }
+    return { dvx, dvy };
+  }
+
+  /**
+   * Deposit a falling snowflake onto the collider under (x, y) if intersecting top cap.
+   * Returns true if the snowflake was captured by a surface and should respawn above.
+   */
+  public tryDepositSnowflake(
+    x: number,
+    y: number,
+    r: number,
+    power: PowerLevel,
+    iceBlue: boolean,
+  ): boolean {
+    const globalMax = 9 + power * 4.2;
+    for (let i = 0; i < this.colliders.length; i++) {
+      const col = this.colliders[i]!;
+      if (col.kind === 'header') continue;
+      if (x < col.left + 2 || x > col.right - 2) continue;
+      const relX = x - col.left;
+      const surfY = colliderTopYAt(col, relX);
+      if (surfY === null) continue;
+      const bin = Math.min(col.state.snowBins.length - 1, Math.max(0, Math.floor(relX / col.state.binWidth)));
+      const curDepth = col.state.snowBins[bin] ?? 0;
+      const ridgeTop = surfY - curDepth;
+      if (y >= ridgeTop - 2.5 && y <= surfY + 11) {
+        const cap = maxSnowDepthAtBin(col, bin, globalMax);
+        const add = (1.1 + r * 0.55) * (0.65 + power * 0.22);
+        const nextVal = Math.min(cap, curDepth + add);
+        col.state.snowBins[bin] = nextVal;
+        if (bin > 0) {
+          col.state.snowBins[bin - 1] = Math.min(
+            maxSnowDepthAtBin(col, bin - 1, globalMax),
+            (col.state.snowBins[bin - 1] ?? 0) + add * 0.45,
+          );
+        }
+        if (bin + 1 < col.state.snowBins.length) {
+          col.state.snowBins[bin + 1] = Math.min(
+            maxSnowDepthAtBin(col, bin + 1, globalMax),
+            (col.state.snowBins[bin + 1] ?? 0) + add * 0.45,
+          );
+        }
+        if (Math.random() < 0.14 && this.puffs.length < 48) {
+          this.puffs.push({
+            x,
+            y: ridgeTop,
+            vx: (Math.random() - 0.5) * 18,
+            vy: -12 - Math.random() * 14,
+            r: 0.9 + Math.random() * 0.9,
+            age: 0,
+            maxAge: 0.3,
+            iceBlue,
+          });
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Check whether a falling raindrop/hailstone strikes a DOM surface top ledge.
+   * Returns `{ hitY, col }` if hit, or `null`.
+   */
+  public tryCollideDrop(x: number, y: number, prevY: number, isFreezing: boolean): { hitY: number; col: ActiveCollider } | null {
+    for (let i = 0; i < this.colliders.length; i++) {
+      const col = this.colliders[i]!;
+      if (col.kind === 'header') continue;
+      if (x < col.left + 4 || x > col.right - 4) continue;
+      const topY = colliderTopYAt(col, x - col.left);
+      if (topY === null) continue;
+      if (prevY <= topY + 2 && y >= topY - 1 && y <= topY + 18) {
+        if (col.state.drips.length < 6 && Math.random() < 0.22) {
+          const ax = sampleBottomAttachX(col, x);
+          col.state.drips.push({
+            relX: ax / Math.max(1, col.width),
+            radius: 1.0,
+            maxRadius: 2.3 + Math.random() * 1.4,
+            shimmerPhase: Math.random() * Math.PI * 2,
+          });
+        }
+        if (isFreezing && col.state.icicles.length < Math.min(12, Math.floor(col.width / 26)) && Math.random() < 0.08) {
+          col.state.icicles.push({
+            relX: sampleBottomAttachX(col, x),
+            length: 2.5,
+            targetLength: 10 + Math.random() * 16,
+            baseWidth: 2.8 + Math.random() * 2.4,
+            glintPhase: Math.random() * Math.PI * 2,
+          });
+        }
+        return { hitY: topY, col };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Try settling a windblown leaf/petal gently on top of a horizontal DOM surface.
+   */
+  public trySettleLeaf(x: number, y: number, r: number, colorIdx: number, isPetal: boolean): boolean {
+    if (Math.random() > 0.35) return false;
+    for (let i = 0; i < this.colliders.length; i++) {
+      const col = this.colliders[i]!;
+      if (col.kind === 'header' || col.kind === 'circle') continue;
+      if (x < col.left + 8 || x > col.right - 8) continue;
+      const topY = colliderTopYAt(col, x - col.left);
+      if (topY === null) continue;
+      if (Math.abs(y - topY) < 7 && col.state.leaves.length < 5) {
+        col.state.leaves.push({
+          relX: Math.max(6, Math.min(col.width - 8, x - col.left)),
+          rot: (Math.random() - 0.5) * 0.65,
+          colorIdx,
+          size: r,
+          flutterPhase: Math.random() * Math.PI * 2,
+          isPetal,
+        });
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Advance surface accumulation relaxation, melting, underside drips, icicle growth,
+   * and mouse carving / leaf-scattering interactions. Populates `releasedLeavesOut`.
+   */
+  public step(
+    dt: number,
+    condition: WeatherCondition,
+    power: PowerLevel,
+    season: Season,
+    windMph: number,
+    releasedLeavesOut: EjectedLeaf[],
+  ): void {
+    const now = performance.now();
+    if (this.pointer.active && now - this.pointer.lastMoveAt > 65) {
+      this.pointer.vx *= 0.82;
+      this.pointer.vy *= 0.82;
+      this.pointer.speed = Math.hypot(this.pointer.vx, this.pointer.vy);
+    }
+
+    for (let b = this.pointer.bursts.length - 1; b >= 0; b--) {
+      const burst = this.pointer.bursts[b]!;
+      burst.age += dt;
+      if (burst.age >= burst.maxAge) this.pointer.bursts.splice(b, 1);
+    }
+
+    const isSnowing = condition === 'snow' || condition === 'sleet';
+    const isIcy = condition === 'freezing_rain' || condition === 'sleet' || (condition === 'frost' && power >= 3);
+    const isWet = condition === 'rain' || condition === 'freezing_rain' || condition === 'storm';
+    const globalMax = 9 + power * 4.2;
+
+    for (let c = 0; c < this.colliders.length; c++) {
+      const col = this.colliders[c]!;
+      const st = col.state;
+      const bins = st.snowBins;
+
+      if (isSnowing && col.kind !== 'header') {
+        const rate = dt * (condition === 'snow' ? 0.55 * power : 0.22 * power);
+        for (let i = 0; i < bins.length; i++) {
+          const cap = maxSnowDepthAtBin(col, i, globalMax);
+          if ((bins[i] ?? 0) < cap * 0.72) {
+            bins[i] = Math.min(cap, (bins[i] ?? 0) + rate * (0.7 + Math.sin(i * 0.9 + now * 0.002) * 0.3));
+          }
+        }
+      } else {
+        const meltRate = condition === 'heat' ? dt * 6.0 : dt * 3.5;
+        for (let i = 0; i < bins.length; i++) {
+          if ((bins[i] ?? 0) > 0) bins[i] = Math.max(0, (bins[i] ?? 0) - meltRate);
+        }
+      }
+
+      for (let i = 0; i < bins.length - 1; i++) {
+        const diff = (bins[i] ?? 0) - (bins[i + 1] ?? 0);
+        if (Math.abs(diff) > 1.25) {
+          const move = diff * Math.min(0.32, dt * 6.5);
+          bins[i] = (bins[i] ?? 0) - move;
+          bins[i + 1] = (bins[i + 1] ?? 0) + move;
+        }
+      }
+
+      if (this.pointer.active && this.pointer.speed > 24 && col.kind !== 'header') {
+        const px = this.pointer.x;
+        const py = this.pointer.y;
+        if (px >= col.left - 24 && px <= col.right + 24 && py >= col.top - 26 && py <= col.bottom + 14) {
+          const centerRel = px - col.left;
+          const brushR = 26 + Math.min(22, this.pointer.speed * 0.025);
+          const startBin = Math.max(0, Math.floor((centerRel - brushR) / st.binWidth));
+          const endBin = Math.min(bins.length - 1, Math.ceil((centerRel + brushR) / st.binWidth));
+          for (let i = startBin; i <= endBin; i++) {
+            const bx = col.left + (i + 0.5) * st.binWidth;
+            const topY = colliderTopYAt(col, bx - col.left);
+            if (topY === null) continue;
+            const cur = bins[i] ?? 0;
+            if (cur <= 0.2) continue;
+            const dist = Math.hypot(bx - px, topY - cur * 0.5 - py);
+            if (dist < brushR) {
+              const carv = (1 - dist / brushR) * cur * 0.72;
+              bins[i] = Math.max(0, cur - carv);
+              if (carv > 0.7 && this.puffs.length < 72 && Math.random() < 0.45) {
+                this.puffs.push({
+                  x: bx,
+                  y: topY - cur * 0.6,
+                  vx: this.pointer.vx * 0.35 + (Math.random() - 0.5) * 90,
+                  vy: Math.min(-25, this.pointer.vy * 0.25 - 40 - Math.random() * 55),
+                  r: 1.1 + Math.random() * 1.4,
+                  age: 0,
+                  maxAge: 0.48 + Math.random() * 0.25,
+                  iceBlue: Math.random() > 0.5,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      for (let b = 0; b < this.pointer.bursts.length; b++) {
+        const burst = this.pointer.bursts[b]!;
+        if (burst.age < 0.08 && col.kind !== 'header') {
+          if (burst.x >= col.left - 90 && burst.x <= col.right + 90 && Math.abs(burst.y - col.top) < 90) {
+            for (let i = 0; i < bins.length; i++) {
+              const bx = col.left + (i + 0.5) * st.binWidth;
+              const d = Math.hypot(bx - burst.x, col.top - burst.y);
+              if (d < 85 && (bins[i] ?? 0) > 0.4) {
+                bins[i] = Math.max(0, (bins[i] ?? 0) * (0.35 + (d / 85) * 0.65));
+              }
+            }
+          }
+        }
+      }
+
+      if (isWet && st.drips.length < 4 && Math.random() < dt * (0.55 + power * 0.5)) {
+        const ax = sampleBottomAttachX(col);
+        st.drips.push({
+          relX: ax / Math.max(1, col.width),
+          radius: 0.9,
+          maxRadius: 2.2 + Math.random() * 1.4,
+          shimmerPhase: Math.random() * Math.PI * 2,
+        });
+      }
+      for (let d = st.drips.length - 1; d >= 0; d--) {
+        const drip = st.drips[d]!;
+        drip.shimmerPhase += dt * 4;
+        const relX = col.width * drip.relX;
+        const dropX = col.left + relX;
+        const attachY = colliderBottomYAt(col, relX);
+        if (attachY === null) {
+          st.drips.splice(d, 1);
+          continue;
+        }
+        const dropY = attachY + drip.radius;
+        const wipedByMouse =
+          this.pointer.active &&
+          this.pointer.speed > 45 &&
+          Math.hypot(dropX - this.pointer.x, dropY - this.pointer.y) < 34;
+
+        drip.radius += dt * (isWet ? 0.55 + power * 0.28 : -0.8);
+        if (drip.radius >= drip.maxRadius || wipedByMouse) {
+          if (this.fallingDrops.length < 48) {
+            this.fallingDrops.push({
+              x: dropX,
+              y: dropY,
+              vx: wipedByMouse ? this.pointer.vx * 0.18 : 0,
+              vy: wipedByMouse ? Math.max(40, this.pointer.vy * 0.15) : 35,
+              r: Math.max(1.2, drip.radius * 0.72),
+              alpha: 0.75,
+            });
+          }
+          st.drips.splice(d, 1);
+        } else if (drip.radius < 0.35) {
+          st.drips.splice(d, 1);
+        }
+      }
+
+      if (isIcy) {
+        const maxIcicles = col.kind === 'header' ? Math.min(20, Math.floor(col.width / 52)) : Math.min(10, Math.floor(col.width / 24));
+        if (st.icicles.length < maxIcicles && Math.random() < dt * (0.45 + power * 0.55)) {
+          st.icicles.push({
+            relX: sampleBottomAttachX(col),
+            length: 3,
+            targetLength: (col.kind === 'header' ? 12 : 9) + Math.random() * (6 + power * 3.5),
+            baseWidth: 2.6 + Math.random() * 2.2,
+            glintPhase: Math.random() * Math.PI * 2,
+          });
+        }
+        for (let k = st.icicles.length - 1; k >= 0; k--) {
+          const ic = st.icicles[k]!;
+          const attachY = colliderBottomYAt(col, ic.relX);
+          if (attachY === null) {
+            st.icicles.splice(k, 1);
+            continue;
+          }
+          ic.glintPhase += dt * 1.8;
+          if (ic.length < ic.targetLength) {
+            ic.length = Math.min(ic.targetLength, ic.length + dt * (1.8 + power * 0.8));
+          } else if (ic.length >= 10 && Math.random() < dt * 0.14 && this.fallingDrops.length < 48) {
+            this.fallingDrops.push({
+              x: col.left + ic.relX,
+              y: attachY + ic.length,
+              vx: 0,
+              vy: 28,
+              r: 1.25,
+              alpha: 0.8,
+            });
+          }
+        }
+      } else {
+        for (let k = st.icicles.length - 1; k >= 0; k--) {
+          const ic = st.icicles[k]!;
+          ic.length -= dt * 3.8;
+          if (ic.length <= 0.6) st.icicles.splice(k, 1);
+        }
+      }
+
+      for (let l = st.leaves.length - 1; l >= 0; l--) {
+        const lf = st.leaves[l]!;
+        lf.flutterPhase += dt * (2.5 + windMph * 0.12);
+        const lx = col.left + lf.relX;
+        const ly = (colliderTopYAt(col, lf.relX) ?? col.top) - 2;
+        const nearMouse =
+          this.pointer.active && this.pointer.speed > 32 && Math.hypot(lx - this.pointer.x, ly - this.pointer.y) < 42;
+        const gustLift = (windMph > 26 || (condition === 'wind' && power >= 3)) && Math.random() < dt * 0.32;
+        const burstNear = this.pointer.bursts.some(
+          (b) => b.age < 0.1 && Math.hypot(lx - b.x, ly - b.y) < 120,
+        );
+        if (nearMouse || gustLift || burstNear || (condition !== 'wind' && season !== 'fall' && season !== 'spring')) {
+          st.leaves.splice(l, 1);
+          if ((nearMouse || gustLift || burstNear) && releasedLeavesOut.length < 24) {
+            releasedLeavesOut.push({
+              x: lx,
+              y: ly - 3,
+              vx: nearMouse ? this.pointer.vx * 0.35 + (Math.random() - 0.3) * 80 : 120 + windMph * 4,
+              vy: nearMouse ? Math.min(-45, this.pointer.vy * 0.25 - 45) : -35 - Math.random() * 40,
+              r: lf.size,
+              rot: lf.rot,
+              rotSpeed: (Math.random() - 0.5) * 6.5,
+              colorIdx: lf.colorIdx,
+              isPetal: lf.isPetal,
+            });
+          }
+        }
+      }
+    }
+
+    for (let i = this.fallingDrops.length - 1; i >= 0; i--) {
+      const f = this.fallingDrops[i]!;
+      const prevY = f.y;
+      f.vy += 880 * dt;
+      f.x += f.vx * dt;
+      f.y += f.vy * dt;
+      f.alpha -= dt * 0.45;
+      if (f.vy > 60 && this.tryCollideDrop(f.x, f.y, prevY, false)) {
+        if (this.puffs.length < 64) {
+          this.puffs.push({
+            x: f.x,
+            y: f.y - 1,
+            vx: (Math.random() - 0.5) * 45,
+            vy: -28 - Math.random() * 20,
+            r: 1.0,
+            age: 0,
+            maxAge: 0.25,
+            iceBlue: true,
+          });
+        }
+        this.fallingDrops.splice(i, 1);
+        continue;
+      }
+      if (f.alpha <= 0.05 || f.y > window.innerHeight + 20) {
+        this.fallingDrops.splice(i, 1);
+      }
+    }
+
+    for (let i = this.puffs.length - 1; i >= 0; i--) {
+      const p = this.puffs[i]!;
+      p.age += dt;
+      if (p.age >= p.maxAge) {
+        this.puffs.splice(i, 1);
+        continue;
+      }
+      p.vy += 190 * dt;
+      p.vx *= 0.96;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+  }
+
+  /**
+   * Render snow ridges, hanging icicles, underside drips, settled leaves,
+   * and dislodged snow puffs onto either the document-locked surface canvas or fixed canvas.
+   */
+  public render(
+    ctx: CanvasRenderingContext2D,
+    isDark: boolean,
+    originX = 0,
+    originY = 0,
+    targetLayer: 'document' | 'fixed' | 'all' = 'all',
+  ): void {
+    ctx.save();
+    ctx.translate(-originX, -originY);
+
+    for (let c = 0; c < this.colliders.length; c++) {
+      const col = this.colliders[c]!;
+      if (targetLayer === 'document' && col.fixed) continue;
+      if (targetLayer === 'fixed' && !col.fixed) continue;
+      const st = col.state;
+
+      if (col.kind !== 'header') {
+        const bins = st.snowBins;
+        let segStart = -1;
+        for (let i = 0; i <= bins.length; i++) {
+          const val = i < bins.length ? (bins[i] ?? 0) : 0;
+          const active = i < bins.length && val > 0.35;
+          if (active && segStart === -1) {
+            segStart = i;
+          } else if (!active && segStart !== -1) {
+            this.drawSnowSegment(ctx, col, segStart, i - 1, isDark);
+            segStart = -1;
+          }
+        }
+      }
+
+      if (st.icicles.length > 0) {
+        for (let k = 0; k < st.icicles.length; k++) {
+          const ic = st.icicles[k]!;
+          const iy = colliderBottomYAt(col, ic.relX);
+          if (iy === null) continue;
+          const ix = col.left + ic.relX;
+          const hw = ic.baseWidth * 0.5;
+
+          ctx.beginPath();
+          ctx.ellipse(ix, iy + 0.5, hw * 1.15, 1.4, 0, 0, Math.PI * 2);
+          ctx.fillStyle = isDark ? 'rgba(224,242,254,0.62)' : 'rgba(255,255,255,0.72)';
+          ctx.fill();
+
+          const grad = ctx.createLinearGradient(ix, iy, ix, iy + ic.length);
+          grad.addColorStop(0, isDark ? 'rgba(224,242,254,0.92)' : 'rgba(240,249,255,0.95)');
+          grad.addColorStop(0.55, 'rgba(186,230,253,0.74)');
+          grad.addColorStop(1, 'rgba(125,211,252,0.22)');
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.moveTo(ix - hw, iy);
+          ctx.quadraticCurveTo(ix - hw * 0.35, iy + ic.length * 0.55, ix, iy + ic.length);
+          ctx.quadraticCurveTo(ix + hw * 0.35, iy + ic.length * 0.55, ix + hw, iy);
+          ctx.closePath();
+          ctx.fill();
+
+          const glint = 0.42 + 0.48 * Math.sin(ic.glintPhase);
+          ctx.strokeStyle = `rgba(255,255,255,${glint.toFixed(3)})`;
+          ctx.lineWidth = 0.7;
+          ctx.beginPath();
+          ctx.moveTo(ix - hw * 0.35, iy + 1);
+          ctx.lineTo(ix, iy + ic.length * 0.85);
+          ctx.stroke();
+
+          if (ic.length >= 10) {
+            ctx.beginPath();
+            ctx.arc(ix, iy + ic.length, 0.85, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(224,242,254,0.88)';
+            ctx.fill();
+          }
+        }
+      }
+
+      if (st.drips.length > 0) {
+        for (let d = 0; d < st.drips.length; d++) {
+          const drip = st.drips[d]!;
+          const relX = col.width * drip.relX;
+          const dy = colliderBottomYAt(col, relX);
+          if (dy === null) continue;
+          const dx = col.left + relX;
+          ctx.beginPath();
+          ctx.arc(dx, dy + drip.radius * 0.55, drip.radius, 0, Math.PI * 2);
+          ctx.fillStyle = isDark ? 'rgba(186,230,253,0.72)' : 'rgba(14,165,233,0.56)';
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(dx - drip.radius * 0.28, dy + drip.radius * 0.3, Math.max(0.5, drip.radius * 0.3), 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(255,255,255,0.88)';
+          ctx.fill();
+        }
+      }
+
+      if (st.leaves.length > 0) {
+        for (let l = 0; l < st.leaves.length; l++) {
+          const lf = st.leaves[l]!;
+          const lx = col.left + lf.relX;
+          const topY = colliderTopYAt(col, lf.relX);
+          if (topY === null) continue;
+          const flutter = Math.sin(lf.flutterPhase) * 0.08;
+          ctx.save();
+          ctx.translate(lx, topY - 1.5);
+          ctx.rotate(lf.rot + flutter);
+          ctx.fillStyle = lf.isPetal
+            ? lf.colorIdx === 0
+              ? 'rgba(249,168,212,0.82)'
+              : lf.colorIdx === 1
+                ? 'rgba(253,224,230,0.85)'
+                : 'rgba(244,114,182,0.75)'
+            : lf.colorIdx === 0
+              ? 'rgba(245,158,11,0.82)'
+              : lf.colorIdx === 1
+                ? 'rgba(234,88,12,0.80)'
+                : 'rgba(180,83,9,0.82)';
+          ctx.beginPath();
+          ctx.ellipse(0, 0, lf.size * 1.55, lf.size * 0.72, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+    }
+
+    if (targetLayer === 'fixed' || targetLayer === 'all') {
+      if (this.fallingDrops.length > 0) {
+        for (let i = 0; i < this.fallingDrops.length; i++) {
+          const f = this.fallingDrops[i]!;
+          ctx.beginPath();
+          ctx.ellipse(f.x, f.y, f.r * 0.8, f.r * 1.6, 0, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(186,230,253,${f.alpha.toFixed(3)})`;
+          ctx.fill();
+        }
+      }
+
+      if (this.puffs.length > 0) {
+        for (let i = 0; i < this.puffs.length; i++) {
+          const p = this.puffs[i]!;
+          const a = (1 - p.age / p.maxAge) * 0.85;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+          ctx.fillStyle = p.iceBlue
+            ? `rgba(224,242,254,${a.toFixed(3)})`
+            : `rgba(255,255,255,${a.toFixed(3)})`;
+          ctx.fill();
+        }
+      }
+    }
+
+    ctx.restore();
+  }
+
+  private drawSnowSegment(
+    ctx: CanvasRenderingContext2D,
+    col: ActiveCollider,
+    startBin: number,
+    endBin: number,
+    isDark: boolean,
+  ): void {
+    const bins = col.state.snowBins;
+    const bw = col.state.binWidth;
+    const pts: { x: number; baseY: number; topY: number }[] = [];
+
+    for (let i = startBin; i <= endBin; i++) {
+      const relX = Math.min(col.width, (i + 0.5) * bw);
+      const baseY = colliderTopYAt(col, relX);
+      if (baseY === null) continue;
+      const depth = bins[i] ?? 0;
+      pts.push({ x: col.left + relX, baseY: baseY + 0.8, topY: baseY - depth });
+    }
+    if (pts.length < 2) return;
+
+    const first = pts[0]!;
+    const last = pts[pts.length - 1]!;
+    let maxTop = first.topY;
+    let maxBase = first.baseY;
+    for (let i = 1; i < pts.length; i++) {
+      if (pts[i]!.topY < maxTop) maxTop = pts[i]!.topY;
+      if (pts[i]!.baseY > maxBase) maxBase = pts[i]!.baseY;
+    }
+
+    const buildRidgePath = (yOffset: number) => {
+      ctx.beginPath();
+      ctx.moveTo(first.x, first.baseY + yOffset);
+      ctx.lineTo(first.x, first.topY + yOffset);
+      for (let i = 0; i < pts.length - 1; i++) {
+        const cur = pts[i]!;
+        const nxt = pts[i + 1]!;
+        const mx = (cur.x + nxt.x) * 0.5;
+        const my = (cur.topY + nxt.topY) * 0.5 + yOffset;
+        ctx.quadraticCurveTo(cur.x, cur.topY + yOffset, mx, my);
+      }
+      ctx.lineTo(last.x, last.topY + yOffset);
+      ctx.lineTo(last.x, last.baseY + yOffset);
+      for (let i = pts.length - 1; i >= 0; i--) {
+        ctx.lineTo(pts[i]!.x, pts[i]!.baseY + yOffset);
+      }
+      ctx.closePath();
+    };
+
+    buildRidgePath(1.4);
+    ctx.fillStyle = isDark ? 'rgba(2,6,23,0.34)' : 'rgba(15,23,42,0.18)';
+    ctx.fill();
+
+    buildRidgePath(0);
+    const fillG = ctx.createLinearGradient(0, maxTop, 0, maxBase);
+    fillG.addColorStop(0, '#ffffff');
+    fillG.addColorStop(0.58, '#eef7ff');
+    fillG.addColorStop(1, isDark ? '#cbdcf0' : '#dbeafe');
+    ctx.fillStyle = fillG;
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(first.x, first.topY);
+    for (let i = 0; i < pts.length - 1; i++) {
+      const cur = pts[i]!;
+      const nxt = pts[i + 1]!;
+      ctx.quadraticCurveTo(cur.x, cur.topY, (cur.x + nxt.x) * 0.5, (cur.topY + nxt.topY) * 0.5);
+    }
+    ctx.lineTo(last.x, last.topY);
+    ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+  }
+}

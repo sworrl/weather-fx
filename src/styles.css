@@ -1,0 +1,600 @@
+/* ==========================================================================
+   @falcontechnix/weather-fx standalone stylesheet
+   Zero external CSS framework required.
+   ========================================================================== */
+
+.wfx-webgl-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 34;
+  pointer-events: none;
+}
+
+.wfx-surface-canvas {
+  position: absolute;
+  left: 0;
+  right: 0;
+  width: 100%;
+  z-index: 35;
+  pointer-events: none;
+}
+
+.wfx-air-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 35;
+  pointer-events: none;
+}
+
+/* Frost & surface adhesion targets */
+.wfx-header,
+[data-wfx-header],
+.wfx-pill,
+[data-wfx-pill],
+.wfx-surface,
+[data-wfx-surface] {
+  position: relative;
+}
+
+html[data-wfx-frost='on'] .wfx-header,
+html[data-wfx-frost='on'] [data-wfx-header] {
+  border-bottom-color: rgba(186, 230, 253, var(--wfx-frost-border-op, 0.44));
+  box-shadow: inset 0 -1px 0 rgba(224, 242, 254, var(--wfx-frost-border-op, 0.36));
+}
+
+html[data-wfx-frost='on'] .wfx-pill,
+html[data-wfx-frost='on'] [data-wfx-pill] {
+  border-color: rgba(186, 230, 253, var(--wfx-frost-border-op, 0.42));
+}
+
+/* Non-tiled tapered snow-drift cornice seated across pill tops */
+html[data-wfx-frost='on'] .wfx-pill::before,
+html[data-wfx-frost='on'] [data-wfx-pill]::before {
+  content: '';
+  position: absolute;
+  top: var(--wfx-frost-cap-top, -7px);
+  left: 10px;
+  right: 10px;
+  height: var(--wfx-frost-cap-h, 9px);
+  pointer-events: none;
+  z-index: 6;
+  opacity: var(--wfx-frost-rim-op, 0);
+  background-image: var(--wfx-snow-cap-url, none);
+  background-repeat: no-repeat;
+  background-position: center bottom;
+  background-size: 100% 100%;
+  filter: drop-shadow(0 1px 2px rgba(15, 58, 92, 0.42));
+  transition: opacity 0.45s ease;
+}
+
+/* Live snow/sleet uses interactive canvas heightfields on surface physics targets */
+html[data-wfx-wx='snow'] .wfx-pill::before,
+html[data-wfx-wx='sleet'] .wfx-pill::before,
+html[data-wfx-wx='snow'] [data-wfx-pill]::before,
+html[data-wfx-wx='sleet'] [data-wfx-pill]::before {
+  display: none;
+}
+
+/* Dendritic 60-degree crystals + hoarfrost corners on frosted pills */
+html[data-wfx-frost='on'] .wfx-pill::after,
+html[data-wfx-frost='on'] [data-wfx-pill]::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 2;
+  opacity: var(--wfx-frost-corner-op, 0);
+  background-image:
+    var(--wfx-frost-top-url, none),
+    var(--wfx-frost-tl-url, none),
+    var(--wfx-frost-tr-url, none),
+    var(--wfx-frost-bl-url, none),
+    var(--wfx-frost-br-url, none);
+  background-position: top left, top left, top right, bottom left, bottom right;
+  background-repeat: repeat-x, no-repeat, no-repeat, no-repeat, no-repeat;
+  background-size: 256px 32px, 140px 95px, 140px 95px, 140px 95px, 140px 95px;
+  transition: opacity 0.45s ease;
+}
+
+html[data-wfx-frost='on'] .wfx-surface,
+html[data-wfx-frost='on'] [data-wfx-surface] {
+  border-top-color: rgba(186, 230, 253, var(--wfx-frost-border-op, 0.38));
+}
+
+html[data-wfx-frost='on'] .wfx-surface::after,
+html[data-wfx-frost='on'] [data-wfx-surface]::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 2;
+  opacity: var(--wfx-frost-corner-op, 0);
+  box-shadow:
+    inset 0 0 0 1px rgba(186, 230, 253, 0.22),
+    inset 0 1px 0 rgba(224, 242, 254, 0.5);
+  background-image:
+    var(--wfx-snow-tile-url, none),
+    var(--wfx-frost-top-url, none),
+    var(--wfx-frost-tl-url, none),
+    var(--wfx-frost-tr-url, none),
+    var(--wfx-frost-bl-url, none),
+    var(--wfx-frost-br-url, none);
+  background-position: top left, top left, top left, top right, bottom left, bottom right;
+  background-repeat: repeat-x, repeat-x, no-repeat, no-repeat, no-repeat, no-repeat;
+  background-size:
+    256px var(--wfx-frost-cap-h, 10px),
+    256px 34px,
+    150px 102px,
+    150px 102px,
+    150px 102px,
+    150px 102px;
+  transition: opacity 0.45s ease;
+}
+
+/* Freezing rain glaze: hanging procedural glass icicles along flat header shelf */
+html[data-wfx-glaze='on'] .wfx-header::before,
+html[data-wfx-glaze='on'] [data-wfx-header]::before {
+  content: '';
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: var(--wfx-icicle-h, 11px);
+  pointer-events: none;
+  z-index: 6;
+  opacity: var(--wfx-glaze-op, 0.85);
+  background-image: var(--wfx-icicle-url, none);
+  background-repeat: repeat-x;
+  background-position: top left;
+  background-size: 256px 100%;
+  filter: drop-shadow(0 2px 3px rgba(14, 116, 144, 0.35));
+}
+
+/* Wet-glass edge highlight on rain, freezing rain, storm, and hail */
+html[data-wfx-wx='rain'] .wfx-surface,
+html[data-wfx-wx='freezing_rain'] .wfx-surface,
+html[data-wfx-wx='storm'] .wfx-surface,
+html[data-wfx-wx='hail'] .wfx-surface,
+html[data-wfx-wx='rain'] [data-wfx-surface],
+html[data-wfx-wx='freezing_rain'] [data-wfx-surface],
+html[data-wfx-wx='storm'] [data-wfx-surface],
+html[data-wfx-wx='hail'] [data-wfx-surface],
+html[data-wfx-wx='rain'] .wfx-pill,
+html[data-wfx-wx='freezing_rain'] .wfx-pill,
+html[data-wfx-wx='storm'] .wfx-pill,
+html[data-wfx-wx='hail'] .wfx-pill,
+html[data-wfx-wx='rain'] [data-wfx-pill],
+html[data-wfx-wx='freezing_rain'] [data-wfx-pill],
+html[data-wfx-wx='storm'] [data-wfx-pill],
+html[data-wfx-wx='hail'] [data-wfx-pill] {
+  border-top-color: rgba(125, 211, 252, 0.55);
+  box-shadow:
+    0 1px 0 rgba(224, 242, 254, 0.48) inset,
+    0 8px 24px -8px rgba(14, 116, 144, 0.32);
+}
+
+html[data-wfx-wx='rain'] .wfx-header,
+html[data-wfx-wx='freezing_rain'] .wfx-header,
+html[data-wfx-wx='storm'] .wfx-header,
+html[data-wfx-wx='hail'] .wfx-header,
+html[data-wfx-wx='rain'] [data-wfx-header],
+html[data-wfx-wx='freezing_rain'] [data-wfx-header],
+html[data-wfx-wx='storm'] [data-wfx-header],
+html[data-wfx-wx='hail'] [data-wfx-header] {
+  border-bottom-color: rgba(56, 189, 248, 0.48);
+}
+
+/* Heat and Haze warm surface rims */
+html[data-wfx-wx='heat'] .wfx-pill,
+html[data-wfx-wx='heat'] [data-wfx-pill],
+html[data-wfx-wx='heat'] .wfx-surface,
+html[data-wfx-wx='heat'] [data-wfx-surface] {
+  border-top-color: rgba(251, 146, 60, 0.48);
+  box-shadow: 0 1px 0 rgba(253, 224, 71, 0.35) inset;
+}
+
+html[data-wfx-wx='haze'] .wfx-header,
+html[data-wfx-wx='haze'] [data-wfx-header] {
+  border-bottom-color: rgba(245, 158, 11, 0.35);
+}
+
+/* Per-sensor and cold-room temperature-reactive frost overlays */
+.wfx-temp-frost {
+  position: relative;
+}
+
+.wfx-temp-frost[data-wfx-temp-frost]::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 4;
+  opacity: var(--wfx-s-frost-op, 0.52);
+  background-image:
+    var(--wfx-s-frost-tr, none),
+    var(--wfx-s-frost-bl, none),
+    var(--wfx-s-frost-top, none);
+  background-repeat: no-repeat, no-repeat, repeat-x;
+  background-position: top right, bottom left, top left;
+  background-size: 132px 92px, 132px 92px, 300px 38px;
+}
+
+.wfx-temp-frost[data-wfx-temp-frost='3'],
+.wfx-temp-frost[data-wfx-temp-frost='4'] {
+  box-shadow:
+    inset 0 1px 0 rgba(224, 242, 254, 0.55),
+    inset 0 0 18px rgba(125, 211, 252, 0.16);
+}
+
+/* Special event underline along flat header (single or stacked gradients) */
+html[data-wfx-event] .wfx-header::after,
+html[data-wfx-event] [data-wfx-header]::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1.5px;
+  pointer-events: none;
+  background: var(
+    --wfx-event-gradient,
+    linear-gradient(90deg, transparent 0%, var(--wfx-event-accent, #38bdf8) 50%, transparent 100%)
+  );
+  opacity: 0.72;
+}
+
+@keyframes wfx-candle-flicker {
+  0%,
+  100% {
+    transform: scaleY(1) translateY(0);
+    opacity: 0.95;
+  }
+  45% {
+    transform: scaleY(1.09) scaleX(0.94) translateY(-0.2px);
+    opacity: 1;
+  }
+  75% {
+    transform: scaleY(0.95) scaleX(1.04) translateY(0.1px);
+    opacity: 0.88;
+  }
+}
+
+.wfx-candle-flame {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: wfx-candle-flicker 2.1s ease-in-out infinite;
+}
+
+/* ==========================================================================
+   Atmosphere Studio Badge & Popover UI
+   ========================================================================== */
+
+.wfx-badge-wrap {
+  position: fixed;
+  bottom: 16px;
+  left: 16px;
+  z-index: 36;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}
+
+.wfx-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(17, 25, 22, 0.9);
+  padding: 6px 8px 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #ffffff;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.wfx-badge-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.wfx-badge-tier {
+  border-radius: 9999px;
+  background: rgba(56, 189, 248, 0.16);
+  padding: 2px 7px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #bae6fd;
+}
+
+.wfx-badge-close {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.62);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.wfx-badge-close:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.wfx-studio {
+  margin-bottom: 10px;
+  width: 320px;
+  max-width: calc(100vw - 32px);
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(15, 23, 20, 0.95);
+  padding: 12px;
+  font-size: 12px;
+  color: #ffffff;
+  box-shadow: 0 22px 48px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.wfx-studio-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  padding-bottom: 8px;
+}
+
+.wfx-studio-title {
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  color: #facc15;
+}
+
+.wfx-studio-reset {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  padding: 2px 6px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #7dd3fc;
+  cursor: pointer;
+}
+
+.wfx-studio-reset:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.wfx-studio-meta {
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.wfx-studio-section {
+  margin: 10px 0 0;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.wfx-studio-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 5px;
+}
+
+.wfx-studio-chip {
+  border: 1px solid transparent;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.06);
+  padding: 3px 8px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: rgba(255, 255, 255, 0.78);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.wfx-studio-chip:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.wfx-studio-chip--power {
+  flex: 1 1 0;
+  border-radius: 6px;
+  text-align: center;
+}
+
+.wfx-studio-chip--active {
+  background: rgba(56, 189, 248, 0.25);
+  border-color: rgba(125, 211, 252, 0.65);
+  color: #e0f2fe;
+}
+
+.wfx-studio-chip--event {
+  background: rgba(251, 191, 36, 0.24);
+  border-color: rgba(252, 211, 77, 0.62);
+  color: #fef3c7;
+}
+
+/* ==========================================================================
+   Footer Precipitation Basin UI
+   ========================================================================== */
+
+.wfx-basin {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  user-select: none;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}
+
+.wfx-basin-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+}
+
+.wfx-basin-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 12px;
+  z-index: 20;
+  display: flex;
+  justify-content: center;
+  padding: 0 12px;
+  pointer-events: none;
+}
+
+.wfx-basin-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(17, 25, 22, 0.92);
+  padding: 6px 12px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #ffffff;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.48);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.wfx-basin-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.wfx-basin-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  background: #34d399;
+}
+
+.wfx-basin-dot--active {
+  background: #7dd3fc;
+}
+
+.wfx-basin-dot--clearing {
+  background: #fbbf24;
+  animation: wfx-pulse 1s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+@keyframes wfx-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.wfx-basin-stage {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  color: #fcd34d;
+}
+
+.wfx-basin-btn {
+  border: 0;
+  border-radius: 9999px;
+  background: #d4a746;
+  padding: 4px 12px;
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  color: #111916;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  transition: transform 0.15s ease, opacity 0.15s ease;
+}
+
+.wfx-basin-btn:hover:not(:disabled) {
+  transform: scale(1.03);
+}
+
+.wfx-basin-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.wfx-basin-fills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-left: 1px solid rgba(255, 255, 255, 0.15);
+  padding-left: 8px;
+}
+
+.wfx-basin-fill-btn {
+  border: 1px solid transparent;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.06);
+  padding: 2px 8px;
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: rgba(255, 255, 255, 0.72);
+  cursor: pointer;
+}
+
+.wfx-basin-fill-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.wfx-basin-fill-btn--active {
+  background: rgba(56, 189, 248, 0.25);
+  border-color: rgba(125, 211, 252, 0.6);
+  color: #e0f2fe;
+}
