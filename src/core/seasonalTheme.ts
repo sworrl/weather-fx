@@ -80,9 +80,10 @@ export function conditionToKind(c: WeatherCondition): WeatherKind {
 export function computeOverrideSurface(
   condition: WeatherCondition,
   power: PowerLevel,
+  intensity?: number,
 ): { frostPower: 0 | PowerLevel; glazePower: 0 | PowerLevel; frostLevel: number } {
   const tempHint = condition === 'frost' ? 28 : condition === 'freezing_rain' ? 29 : undefined;
-  return surfacePowerForCondition(condition, power, tempHint);
+  return surfacePowerForCondition(condition, power, tempHint, intensity);
 }
 
 export function brandGradient(

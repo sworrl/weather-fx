@@ -134,11 +134,24 @@ const styleVars = getSensorFrostStyle(tempF, true, 'probe-04a', spectralSeed);
 
 Thresholds: `<= 12°F` -> `P4`, `<= 28°F` -> `P3`, `<= 38°F` -> `P2`, `<= 44°F` -> `P1`, above `44°F` -> off.
 
-## Core (Framework-Free) Imports
+## Published Physics & Core Imports
+
+Core equations in [atmosphericPhysics.ts](src/core/atmosphericPhysics.ts) and [surfacePhysics.ts](src/core/surfacePhysics.ts) follow peer-reviewed models:
+
+| Domain | Reference | Mechanism Modeled |
+| :--- | :--- | :--- |
+| Psychrometrics | Alduchov & Eskridge (1996) | Frost point, saturation over water/ice, ice supersaturation |
+| Snow Density | Hedstrom & Pomeroy (1998) | Temperature-dependent snowfall bulk density (`65-280 kg/m3`) |
+| Snow Sloughing | Mellor (1975); Reiweger et al. (2015); Bobillier et al. (2020) | Mohr-Coulomb shear stability, LWC weakening, wet slush & slab fracture |
+| Spindrift Scour | Li & Pomeroy (1997) | Density/LWC wind saltation threshold |
+| Crystal Habit & Speed | Nakaya (1954); Libbrecht (2005); Heymsfield & Westbrook (2010) | Temperature-regime crystal sampling & Best-number terminal fall speed |
+| Drop Spectrum & Fall | Marshall & Palmer (1948); Atlas et al. (1973); Beard (1976) | Rain-rate `D0` sampling & terminal velocity `v_t(D)` |
+| Glaze & Optics | Makkonen (2000); Koschmieder (1924) | Freezing fraction, basal icicle detachment, optical whiteout extinction |
 
 All math, spectral synthesis, physics, and basin simulation code can be imported from `@falcontechnix/weather-fx/core`:
 
 - `fft1d`, `generateTurbulenceSeries1D`, `generateSpectralField2D`, `CurlWindField`, `hashSeed`
+- `computePsychrometrics`, `evaluateMohrCoulombSlough`, `freshSnowDensityKgM3`, `selectCrystalHabitWeights`, `heymsfieldWestbrookFallSpeedMs`, `marshallPalmerLambda`, `raindropTerminalVelocityMs`, `makkonenFreezingFraction`, `koschmiederOpticalAlpha`
 - `SurfacePhysicsEngine` and `colliderTopYAt` / `colliderBottomYAt`
 - `FooterBasinEngine` and `mapConditionToBasinMode`
 - `applyProceduralSurfaceAssets`, `applyElementFrostVariation`, `clearElementFrostVariation`, `getSensorFrostStyle`, `sensorFrostPower`

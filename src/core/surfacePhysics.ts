@@ -1,4 +1,12 @@
 import {
+  estimateLiquidWaterContent,
+  evaluateMohrCoulombSlough,
+  fahrenheitToCelsius,
+  freshSnowDensityKgM3,
+  makkonenFreezingFraction,
+  type SloughMode,
+} from './atmosphericPhysics';
+import {
   applyElementFrostVariation,
   clearElementFrostVariation,
   type PowerLevel,
@@ -85,6 +93,29 @@ export interface SettledLeaf {
   isPetal: boolean;
 }
 
+export interface SnowSloughChunk {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  width: number;
+  height: number;
+  rot: number;
+  rotSpeed: number;
+  densityKgM3: number;
+  lwc: number;
+  alpha: number;
+  mode: SloughMode;
+  sourceEl: Element;
+}
+
+export interface SurfaceStepEnv {
+  tempF?: number | undefined;
+  humidity?: number | undefined;
+  intensity?: number | undefined;
+  isDay?: boolean | undefined;
+}
+
 export interface ColliderState {
   binWidth: number;
   snowBins: Float32Array;
@@ -97,6 +128,10 @@ export interface ColliderState {
   roughness?: number | undefined;
   driftProfile?: Float32Array | undefined;
   frostKey?: string | undefined;
+  sinterAgeSec?: number | undefined;
+  snowDensityKgM3?: number | undefined;
+  lwc?: number | undefined;
+  sloughCooldown?: number | undefined;
 }
 
 export interface FallingDropFragment {
@@ -182,6 +217,10 @@ function createColliderState(width: number, elKey: number): ColliderState {
     roughness: 0.75 + rng() * 0.5,
     driftProfile: generateTurbulenceSeries1D(64, seed, 5 / 3),
     frostKey: '',
+    sinterAgeSec: 2,
+    snowDensityKgM3: 110,
+    lwc: 0,
+    sloughCooldown: 0,
   };
 }
 
@@ -325,7 +364,11 @@ export class SurfacePhysicsEngine {
   public colliders: ActiveCollider[] = [];
   public fallingDrops: FallingDropFragment[] = [];
   public iceShards: FallingIceShard[] = [];
+  public sloughChunks: SnowSloughChunk[] = [];
   public puffs: DislodgedPuff[] = [];
+  public totalSloughEvents = 0;
+  public currentSnowDensityKgM3 = 110;
+  private thermalThawPulse = 0;
   public pointer: PointerWakeState = {
     active: false,
     x: -9999,
@@ -486,6 +529,19 @@ export class SurfacePhysicsEngine {
   public triggerBurst(x: number, y: number, strength = 1): void {
     if (this.pointer.bursts.length < 6) {
       this.pointer.bursts.push({ x, y, age: 0, maxAge: 0.42, strength });
+    }
+  }
+
+  /**
+   * Spike basal liquid water content briefly across loaded snow colliders to induce
+   * a realistic warm-thaw cornice & Mohr-Coulomb wet-snow slough cascade.
+   */
+  public triggerThermalSlough(): void {
+    this.thermalThawPulse = 3.5;
+    for (let c = 0; c < this.colliders.length; c++) {
+      const st = this.colliders[c]!.state;
+      st.sloughCooldown = 0;
+      st.lwc = Math.max(st.lwc ?? 0, 0.075);
     }
   }
 
@@ -655,6 +711,7 @@ export class SurfacePhysicsEngine {
     season: Season,
     windMph: number,
     releasedLeavesOut: EjectedLeaf[],
+    env: SurfaceStepEnv = {},
   ): void {
     const now = performance.now();
     if (this.pointer.active && now - this.pointer.lastMoveAt > 65) {
@@ -669,26 +726,47 @@ export class SurfacePhysicsEngine {
       if (burst.age >= burst.maxAge) this.pointer.bursts.splice(b, 1);
     }
 
+    const tempF = env.tempF ?? (condition === 'frost' ? 24 : condition === 'snow' ? 27 : condition === 'freezing_rain' ? 29 : 48);
+    const tempC = fahrenheitToCelsius(tempF);
+    const intensity = Math.max(0.05, Math.min(1, env.intensity ?? power * 0.25));
     const isSnowing = condition === 'snow' || condition === 'sleet';
     const isIcy = condition === 'freezing_rain' || condition === 'sleet' || (condition === 'frost' && power >= 3);
     const isWet = condition === 'rain' || condition === 'freezing_rain' || condition === 'storm';
-    const globalMax = 9 + power * 4.2;
+    const rainOnSnow = condition === 'rain' || condition === 'storm' || condition === 'freezing_rain';
+    const globalMax = 4 + intensity * 20;
+
+    if (this.thermalThawPulse > 0) {
+      this.thermalThawPulse = Math.max(0, this.thermalThawPulse - dt);
+    }
+    const baseRho = freshSnowDensityKgM3(tempC);
+    const envLwc = estimateLiquidWaterContent(tempC, rainOnSnow, env.isDay ? 0.45 : 0);
+    const makkonen = makkonenFreezingFraction(tempC, windMph, rainOnSnow ? 2.5 + intensity * 6 : 0.8);
+    this.currentSnowDensityKgM3 = baseRho;
 
     for (let c = 0; c < this.colliders.length; c++) {
       const col = this.colliders[c]!;
       const st = col.state;
       const bins = st.snowBins;
+      if ((st.sloughCooldown ?? 0) > 0) {
+        st.sloughCooldown = Math.max(0, (st.sloughCooldown ?? 0) - dt);
+      }
+
+      const prevRho = st.snowDensityKgM3 ?? baseRho;
+      st.snowDensityKgM3 = isSnowing ? prevRho * 0.96 + baseRho * 0.04 : Math.min(420, prevRho + dt * 1.4);
+      const targetLwc = Math.min(0.14, envLwc + (this.thermalThawPulse > 0 ? 0.065 : 0));
+      st.lwc = (st.lwc ?? 0) * 0.92 + targetLwc * 0.08;
+      st.sinterAgeSec = isSnowing ? Math.min(45, (st.sinterAgeSec ?? 2) + dt * 0.6) : (st.sinterAgeSec ?? 2) + dt;
 
       if (isSnowing && col.kind !== 'header') {
-        const rate = dt * (condition === 'snow' ? 0.55 * power : 0.22 * power);
+        const rate = dt * (condition === 'snow' ? 0.18 + intensity * 2.1 : 0.1 + intensity * 0.95);
         for (let i = 0; i < bins.length; i++) {
           const cap = maxSnowDepthAtBin(col, i, globalMax);
-          if ((bins[i] ?? 0) < cap * 0.72) {
+          if ((bins[i] ?? 0) < cap * 0.78) {
             bins[i] = Math.min(cap, (bins[i] ?? 0) + rate * (0.7 + Math.sin(i * 0.9 + now * 0.002) * 0.3));
           }
         }
       } else {
-        const meltRate = condition === 'heat' ? dt * 6.0 : dt * 3.5;
+        const meltRate = condition === 'heat' ? dt * 6.0 : rainOnSnow ? dt * 4.5 : dt * 2.8;
         for (let i = 0; i < bins.length; i++) {
           if ((bins[i] ?? 0) > 0) bins[i] = Math.max(0, (bins[i] ?? 0) - meltRate);
         }
@@ -700,6 +778,107 @@ export class SurfacePhysicsEngine {
           const move = diff * Math.min(0.32, dt * 6.5);
           bins[i] = (bins[i] ?? 0) - move;
           bins[i + 1] = (bins[i + 1] ?? 0) + move;
+        }
+      }
+
+      // Mohr-Coulomb snow / cornice shear failure & wind saltation sloughing
+      if (col.kind !== 'header' && bins.length >= 6 && (st.sloughCooldown ?? 0) <= 0 && this.sloughChunks.length < 44) {
+        let peakIdx = 0;
+        let peakDepth = 0;
+        let maxLocalSlopeRad = 0;
+        for (let i = 1; i < bins.length - 1; i++) {
+          const d = bins[i] ?? 0;
+          if (d <= 2.4) continue;
+          const prevD = bins[i - 1] ?? 0;
+          const nextD = bins[i + 1] ?? 0;
+          const relX = (i + 0.5) * st.binWidth;
+          // Combine snow-height gradient + collider curved shoulder inclination
+          const shoulderTilt =
+            col.kind === 'circle'
+              ? Math.asin(Math.min(0.95, Math.abs(relX - col.radius) / Math.max(1, col.radius)))
+              : relX < 18 || relX > col.width - 18
+                ? 0.48
+                : 0.14;
+          const gradSlope = Math.atan2(Math.max(Math.abs(d - prevD), Math.abs(d - nextD)), st.binWidth * 0.72);
+          const effectiveSlope = Math.min(Math.PI * 0.47, gradSlope * 0.62 + shoulderTilt);
+          if (d * effectiveSlope > peakDepth * maxLocalSlopeRad) {
+            peakDepth = d;
+            peakIdx = i;
+            maxLocalSlopeRad = effectiveSlope;
+          }
+        }
+
+        if (peakDepth >= 3.2) {
+          const isOverhang = peakDepth > globalMax * 0.72 || maxLocalSlopeRad > 0.58;
+          const res = evaluateMohrCoulombSlough({
+            depthPx: peakDepth,
+            slopeRad: maxLocalSlopeRad,
+            densityKgM3: st.snowDensityKgM3 ?? baseRho,
+            lwc: st.lwc ?? 0,
+            sinterAgeSec: st.sinterAgeSec ?? 4,
+            windMph,
+            isOverhang,
+          });
+
+          if (res.shouldSlough) {
+            const halfSpan = res.mode === 'dry_spindrift' ? 1 : res.mode === 'slab_fracture' ? 2 : 3;
+            const lo = Math.max(0, peakIdx - halfSpan);
+            const hi = Math.min(bins.length - 1, peakIdx + halfSpan);
+            let removedArea = 0;
+            for (let j = lo; j <= hi; j++) {
+              const curD = bins[j] ?? 0;
+              const cut = curD * res.releaseFraction;
+              bins[j] = Math.max(0, curD - cut);
+              removedArea += cut * st.binWidth;
+            }
+            const chunkX = col.left + (peakIdx + 0.5) * st.binWidth;
+            const chunkBaseY = colliderTopYAt(col, (peakIdx + 0.5) * st.binWidth) ?? col.top;
+
+            if (res.mode === 'dry_spindrift') {
+              for (let p = 0; p < 4 && this.puffs.length < 76; p++) {
+                this.puffs.push({
+                  x: chunkX + (Math.random() - 0.5) * 8,
+                  y: chunkBaseY - peakDepth * 0.75,
+                  vx: Math.max(28, windMph * 4.5) + (Math.random() - 0.3) * 35,
+                  vy: -12 - Math.random() * 24,
+                  r: 1.0 + Math.random() * 1.4,
+                  age: 0,
+                  maxAge: 0.45 + Math.random() * 0.3,
+                  iceBlue: Math.random() > 0.4,
+                });
+              }
+            } else if (removedArea > 6) {
+              const sideDir =
+                (peakIdx + 0.5) * st.binWidth >= col.width * 0.5 ? 1 : -1;
+              this.sloughChunks.push({
+                x: chunkX,
+                y: chunkBaseY - peakDepth * 0.4,
+                vx: sideDir * (18 + Math.random() * 24) + windMph * 1.1,
+                vy: -8 + Math.random() * 14,
+                width: Math.max(6, Math.min(18, (hi - lo + 1) * st.binWidth * 0.85)),
+                height: Math.max(3.2, Math.min(9.5, peakDepth * res.releaseFraction * 0.78)),
+                rot: (Math.random() - 0.5) * 0.35,
+                rotSpeed: sideDir * (1.8 + Math.random() * 2.8),
+                densityKgM3: st.snowDensityKgM3 ?? baseRho,
+                lwc: st.lwc ?? 0,
+                alpha: 0.94,
+                mode: res.mode,
+                sourceEl: col.el,
+              });
+              this.totalSloughEvents++;
+              if (res.mode === 'wet_slush' && this.fallingDrops.length < 52) {
+                this.fallingDrops.push({
+                  x: chunkX,
+                  y: chunkBaseY,
+                  vx: sideDir * 12,
+                  vy: 24,
+                  r: 1.4,
+                  alpha: 0.78,
+                });
+              }
+            }
+            st.sloughCooldown = res.mode === 'dry_spindrift' ? 0.35 : 0.95;
+          }
         }
       }
 
@@ -843,8 +1022,28 @@ export class SurfacePhysicsEngine {
           }
           ic.glintPhase += dt * 1.8;
           if (ic.length < ic.targetLength) {
-            ic.length = Math.min(ic.targetLength, ic.length + dt * (1.8 + power * 0.8));
-          } else if (ic.length >= 10 && Math.random() < dt * 0.14 && this.fallingDrops.length < 48) {
+            ic.length = Math.min(ic.targetLength, ic.length + dt * (1.2 + power * 0.75 * makkonen.icicleGrowthRate));
+          } else if (
+            ic.length >= 9 &&
+            (makkonen.basalDetachmentRisk > 0.38 || this.thermalThawPulse > 0) &&
+            Math.random() < dt * (0.16 * makkonen.basalDetachmentRisk + (this.thermalThawPulse > 0 ? 0.35 : 0)) &&
+            this.iceShards.length < 48
+          ) {
+            // Thermal basal detachment drops intact icicle shard under thaw/warmth
+            this.iceShards.push({
+              x: ix + ic.lean * 0.4,
+              y: midY,
+              vx: (Math.random() - 0.5) * 18,
+              vy: 20,
+              rot: ic.lean * 0.05,
+              rotSpeed: (Math.random() - 0.5) * 5.5,
+              len: ic.length * 0.85,
+              width: ic.baseWidth * 0.9,
+              alpha: 0.92,
+            });
+            st.icicles.splice(k, 1);
+            continue;
+          } else if (ic.length >= 10 && Math.random() < dt * 0.14 * makkonen.dripFraction && this.fallingDrops.length < 48) {
             this.fallingDrops.push({
               x: ix + ic.lean,
               y: attachY + ic.length,
@@ -954,6 +1153,54 @@ export class SurfacePhysicsEngine {
       p.vx *= 0.96;
       p.x += p.vx * dt;
       p.y += p.vy * dt;
+    }
+
+    // Advance sloughed snow slabs & check cascading impact onto lower ledges
+    for (let i = this.sloughChunks.length - 1; i >= 0; i--) {
+      const ch = this.sloughChunks[i]!;
+      const prevY = ch.y;
+      ch.vy += 680 * dt;
+      ch.vx *= 0.992;
+      ch.x += ch.vx * dt;
+      ch.y += ch.vy * dt;
+      ch.rot += ch.rotSpeed * dt;
+
+      let landed = false;
+      for (let c = 0; c < this.colliders.length; c++) {
+        const col = this.colliders[c]!;
+        if (col.el === ch.sourceEl || col.kind === 'header') continue;
+        if (ch.x < col.left + 4 || ch.x > col.right - 4) continue;
+        const topY = colliderTopYAt(col, ch.x - col.left);
+        if (topY === null) continue;
+        if (prevY <= topY + 2 && ch.y >= topY - 2 && ch.y <= topY + 20) {
+          const hitBin = Math.min(
+            col.state.snowBins.length - 1,
+            Math.max(0, Math.floor((ch.x - col.left) / col.state.binWidth)),
+          );
+          const transfer = ch.height * 0.45;
+          for (let b = Math.max(0, hitBin - 1); b <= Math.min(col.state.snowBins.length - 1, hitBin + 1); b++) {
+            const cap = maxSnowDepthAtBin(col, b, globalMax);
+            col.state.snowBins[b] = Math.min(cap, (col.state.snowBins[b] ?? 0) + transfer * (b === hitBin ? 1 : 0.6));
+          }
+          for (let p = 0; p < 5 && this.puffs.length < 80; p++) {
+            this.puffs.push({
+              x: ch.x + (Math.random() - 0.5) * 12,
+              y: topY - 1,
+              vx: ch.vx * 0.25 + (Math.random() - 0.5) * 85,
+              vy: -25 - Math.random() * 45,
+              r: 1.2 + Math.random() * 1.5,
+              age: 0,
+              maxAge: 0.35 + Math.random() * 0.22,
+              iceBlue: ch.lwc > 0.02,
+            });
+          }
+          landed = true;
+          break;
+        }
+      }
+      if (landed || ch.y > window.innerHeight + 35) {
+        this.sloughChunks.splice(i, 1);
+      }
     }
   }
 
@@ -1106,6 +1353,28 @@ export class SurfacePhysicsEngine {
           ctx.ellipse(f.x, f.y, f.r * 0.8, f.r * 1.6, 0, 0, Math.PI * 2);
           ctx.fillStyle = `rgba(186,230,253,${f.alpha.toFixed(3)})`;
           ctx.fill();
+        }
+      }
+
+      if (this.sloughChunks.length > 0) {
+        for (let i = 0; i < this.sloughChunks.length; i++) {
+          const ch = this.sloughChunks[i]!;
+          ctx.save();
+          ctx.translate(ch.x, ch.y);
+          ctx.rotate(ch.rot);
+          const hw = ch.width * 0.5;
+          const hh = ch.height * 0.5;
+          const isWetChunk = ch.mode === 'wet_slush';
+          ctx.fillStyle = isWetChunk
+            ? `rgba(203,225,244,${(ch.alpha * 0.9).toFixed(3)})`
+            : `rgba(248,250,252,${ch.alpha.toFixed(3)})`;
+          ctx.strokeStyle = isWetChunk ? 'rgba(148,197,238,0.65)' : 'rgba(186,230,253,0.72)';
+          ctx.lineWidth = 0.85;
+          ctx.beginPath();
+          ctx.roundRect(-hw, -hh, ch.width, ch.height, Math.min(hh, 3));
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
         }
       }
 

@@ -90,8 +90,8 @@ function renderSnowStrip(
   if (!pair) return { url: '', displayH: 8 };
   const [canvas, ctx] = pair;
 
-  const capHeights: Record<PowerLevel, number> = { 1: 6, 2: 9, 3: 13, 4: 17 };
-  const maxDriftPx = 5 + power * 6.5;
+  const capHeights: Record<PowerLevel, number> = { 1: 3, 2: 7, 3: 12, 4: 18 };
+  const maxDriftPx = ([3.2, 8.5, 16, 26] as const)[power - 1] ?? 8.5;
   const seed = hashSeed(`${globalSeed}:${periodic ? 'tile' : 'cap'}:${power}`);
   const rng = createSeededRng(seed + 13);
   const fftDrift = generateTurbulenceSeries1D(64, seed + 71, 5 / 3);
@@ -263,8 +263,14 @@ function renderCornerFrost(
   const dirX = originX === 0 ? 1 : -1;
   const dirY = originY === 0 ? 1 : -1;
 
-  // Vary habit per variant so corners differ in crystal density & streak elongation
-  const reachScale = (0.44 + power * 0.16) * (0.85 + ((variantIdx % 3) * 0.14));
+  // Widen reach, haze opacity, crystal frond count & stipple across P1..P4
+  const reachScales = [0.32, 0.56, 0.84, 1.14] as const;
+  const baseOpacities = [0.08, 0.2, 0.36, 0.56] as const;
+  const frondCounts = [4, 12, 22, 36] as const;
+  const stippleCounts = [120, 480, 1200, 2400] as const;
+  const crystalAlphas = [0.34, 0.56, 0.78, 0.95] as const;
+
+  const reachScale = (reachScales[power - 1] ?? 0.56) * (0.85 + (variantIdx % 3) * 0.14);
   const fieldSize = 64;
   const field = generateSpectralField2D(fieldSize, {
     seed,
@@ -273,13 +279,13 @@ function renderCornerFrost(
     windAngleRad: ((variantIdx * 37 + (corner === 'tl' ? 15 : corner === 'tr' ? 155 : -25)) * Math.PI) / 180,
   });
 
-  // Paint FFT-modulated subsurface condensation glaze (patchy, never uniform radial oval)
+  // Paint FFT-modulated subsurface condensation glaze (whisper thin at P1, dramatic at P4)
   const hazeCanvas = createCanvas(fieldSize, fieldSize);
   if (hazeCanvas) {
     const [hc, hCtx] = hazeCanvas;
     const img = hCtx.createImageData(fieldSize, fieldSize);
     const data = img.data;
-    const baseOpacity = 0.24 + power * 0.08;
+    const baseOpacity = baseOpacities[power - 1] ?? 0.2;
     for (let y = 0; y < fieldSize; y++) {
       for (let x = 0; x < fieldSize; x++) {
         const nx = originX === 0 ? x / fieldSize : 1 - x / fieldSize;
@@ -307,7 +313,8 @@ function renderCornerFrost(
 
   // Nucleate primary + detached satellite dendritic fronds preferentially on FFT peaks
   const habitNeedleBias = variantIdx === 1 || variantIdx === 4 ? 1.25 : 0.95;
-  const frondCount = 9 + power * 8 + (variantIdx % 2 === 0 ? 3 : 0);
+  const frondCount = (frondCounts[power - 1] ?? 12) + (variantIdx % 2 === 0 ? 2 : 0);
+  const crystalScale = crystalAlphas[power - 1] ?? 0.56;
   for (let i = 0; i < frondCount; i++) {
     const mode = i % 3;
     let sx: number;
@@ -356,13 +363,13 @@ function renderCornerFrost(
       prox = 0.58;
     }
 
-    const len = (22 + rng() * 64) * reachScale * habitNeedleBias * (0.45 + 0.55 * prox);
-    const alpha = (0.32 + rng() * 0.44) * (0.64 + power * 0.09);
-    drawDendrite(ctx, sx, sy, angle, len, 0.68 + power * 0.1, 0, Math.min(0.88, alpha), dark, rng);
+    const len = (18 + rng() * 64) * reachScale * habitNeedleBias * (0.45 + 0.55 * prox);
+    const alpha = (0.28 + rng() * 0.42) * crystalScale;
+    drawDendrite(ctx, sx, sy, angle, len, 0.52 + power * 0.14, 0, Math.min(0.92, alpha), dark, rng);
   }
 
   // Hoarfrost micro-stipple sampled against the 2D FFT field
-  const stippleCount = 360 + power * 520;
+  const stippleCount = stippleCounts[power - 1] ?? 480;
   for (let i = 0; i < stippleCount; i++) {
     const u = rng();
     const edgeMode = rng();
@@ -418,13 +425,15 @@ function renderTopEdgeFrost(
   const rng = createSeededRng(seed);
   const patchWave = generateTurbulenceSeries1D(64, seed + 29, 2.0);
 
+  const topReaches = [6, 16, 28, 42] as const;
+  const topAlphas = [0.028, 0.068, 0.12, 0.19] as const;
   for (let i = 0; i < 64; i++) {
     const mod = Math.max(0.15, (patchWave[i]! + 1) * 0.5);
-    const reachY = (10 + power * 7.5) * (0.35 + mod * 0.95);
+    const reachY = (topReaches[power - 1] ?? 16) * (0.35 + mod * 0.95);
     const x0 = (i / 64) * W;
     const x1 = W / 64 + 1;
     const mist = ctx.createLinearGradient(0, 0, 0, reachY);
-    const topAlpha = (0.04 + power * 0.025) * (0.4 + mod * 0.85);
+    const topAlpha = (topAlphas[power - 1] ?? 0.068) * (0.4 + mod * 0.85);
     mist.addColorStop(
       0,
       dark ? `rgba(224, 242, 254, ${topAlpha.toFixed(3)})` : `rgba(255, 255, 255, ${(topAlpha * 1.2).toFixed(3)})`,
@@ -434,19 +443,19 @@ function renderTopEdgeFrost(
     ctx.fillRect(x0, 0, x1, reachY);
   }
 
-  const fronds = 16 + power * 10;
+  const fronds = ([8, 20, 34, 52] as const)[power - 1] ?? 20;
   for (let i = 0; i < fronds; i++) {
     const x = rng() * W;
     const pIdx = Math.min(63, Math.floor((x / W) * 64));
     const mod = Math.max(0.12, (patchWave[pIdx]! + 1) * 0.5);
     if (mod < 0.25 && rng() < 0.7) continue;
-    const len = (7 + rng() * 15) * (0.45 + mod * 0.8) * (0.55 + power * 0.15);
+    const len = (5 + rng() * 16) * (0.45 + mod * 0.8) * (0.38 + power * 0.2);
     const ang = Math.PI / 2 + (rng() - 0.5) * 1.05;
-    const alpha = (0.18 + rng() * 0.34) * (0.5 + mod * 0.7);
-    drawDendrite(ctx, x, 0, ang, len, 0.55 + power * 0.06, 0, Math.min(0.8, alpha), dark, rng);
+    const alpha = (0.12 + rng() * 0.34) * (0.35 + power * 0.16) * (0.5 + mod * 0.7);
+    drawDendrite(ctx, x, 0, ang, len, 0.45 + power * 0.08, 0, Math.min(0.84, alpha), dark, rng);
   }
 
-  const dots = 280 + power * 360;
+  const dots = ([95, 340, 820, 1450] as const)[power - 1] ?? 340;
   for (let i = 0; i < dots; i++) {
     const x = rng() * W;
     const pIdx = Math.min(63, Math.floor((x / W) * 64));
@@ -475,8 +484,8 @@ function renderIcicles(power: PowerLevel, dark: boolean, globalSeed: number): { 
   ctx.fillStyle = glaze;
   ctx.fillRect(0, 0, W, 3.5);
 
-  const count = 18 + power * 12;
-  const maxLen = 7 + power * 5.2;
+  const count = ([12, 26, 44, 68] as const)[power - 1] ?? 26;
+  const maxLen = ([5, 11, 18, 26] as const)[power - 1] ?? 11;
   for (let i = 0; i < count; i++) {
     const cx = 8 + (i / count) * (W - 16) + (rng() - 0.5) * 14;
     const halfW = 1.6 + rng() * (1.2 + power * 0.45);
@@ -509,7 +518,7 @@ function renderIcicles(power: PowerLevel, dark: boolean, globalSeed: number): { 
     ctx.stroke();
   }
 
-  return { url: canvas.toDataURL('image/png'), displayH: 6 + power * 2 };
+  return { url: canvas.toDataURL('image/png'), displayH: ([5, 8, 12, 17] as const)[power - 1] ?? 8 };
 }
 
 function getOrBuildAssets(power: PowerLevel, dark: boolean, globalSeed = 1): SurfaceCacheEntry {
@@ -731,11 +740,14 @@ export function getSensorFrostStyle(
   const tlH = Math.round(54 + rng() * 42);
   const topShift = Math.round(rng() * 240);
 
+  const sensorOps = [0.16, 0.36, 0.62, 0.88] as const;
+  const baseOp = sensorOps[fp - 1] ?? 0.36;
+
   return {
     '--wfx-s-frost-top': vTop.frostTopUrl,
-    '--wfx-s-frost-tl': rng() < 0.72 ? vTl.frostTlUrl : 'none',
+    '--wfx-s-frost-tl': rng() < (fp === 1 ? 0.35 : 0.75) ? vTl.frostTlUrl : 'none',
     '--wfx-s-frost-tr': vTr.frostTrUrl,
-    '--wfx-s-frost-bl': vBl.frostBlUrl,
+    '--wfx-s-frost-bl': fp >= 2 || rng() < 0.5 ? vBl.frostBlUrl : 'none',
     '--wfx-s-snow-tile': assets.snowTileUrl,
     '--wfx-s-tl-w': `${tlW}px`,
     '--wfx-s-tl-h': `${tlH}px`,
@@ -744,6 +756,6 @@ export function getSensorFrostStyle(
     '--wfx-s-bl-w': `${blW}px`,
     '--wfx-s-bl-h': `${blH}px`,
     '--wfx-s-top-x': `-${topShift}px`,
-    '--wfx-s-frost-op': (0.28 + fp * 0.14 + (rng() - 0.5) * 0.1).toFixed(3),
+    '--wfx-s-frost-op': Math.max(0.08, Math.min(0.95, baseOp + (rng() - 0.5) * 0.08)).toFixed(3),
   };
 }

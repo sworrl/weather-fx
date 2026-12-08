@@ -1,3 +1,4 @@
+import { computePsychrometrics } from './atmosphericPhysics';
 import type { PowerLevel } from './frostGenerator';
 import type { SpecialEventInfo } from './specialEvents';
 
@@ -150,14 +151,47 @@ export interface TelemetrySample {
   isDay?: boolean | undefined;
 }
 
+export type WeatherRarity = 'marginal' | 'moderate' | 'strong' | 'extreme';
+
+export function classifyRarity(intensity: number): WeatherRarity {
+  if (intensity < 0.28) return 'marginal';
+  if (intensity < 0.58) return 'moderate';
+  if (intensity < 0.84) return 'strong';
+  return 'extreme';
+}
+
+export function defaultIntensityForPower(power: PowerLevel): number {
+  switch (power) {
+    case 1:
+      return 0.16;
+    case 2:
+      return 0.42;
+    case 3:
+      return 0.72;
+    case 4:
+      return 0.98;
+  }
+}
+
 export interface DerivedWeatherState {
   condition: WeatherCondition;
   power: PowerLevel;
+  intensity: number;
+  rarity: WeatherRarity;
   frostPower: 0 | PowerLevel;
   glazePower: 0 | PowerLevel;
   frostLevel: number;
   windMph: number;
   tierLabel: string;
+}
+
+export interface DeriveWeatherOptions {
+  /** Allow winter holidays to add trace frost when available & tempF <= 48F. Default: false. */
+  holidayWintryBoost?: boolean;
+}
+
+function clamp01(n: number): number {
+  return Math.max(0, Math.min(1, n));
 }
 
 function clampPower(n: number): PowerLevel {
@@ -171,29 +205,38 @@ export function surfacePowerForCondition(
   condition: WeatherCondition,
   power: PowerLevel,
   tempF?: number,
+  intensityOverride?: number,
 ): { frostPower: 0 | PowerLevel; glazePower: 0 | PowerLevel; frostLevel: number } {
+  const intensity = clamp01(intensityOverride ?? defaultIntensityForPower(power));
+  const curved = Math.pow(intensity, 1.18);
+
   if (condition === 'freezing_rain') {
-    return { frostPower: power, glazePower: power, frostLevel: 0.25 + power * 0.18 };
+    return { frostPower: power, glazePower: power, frostLevel: 0.09 + curved * 0.88 };
   }
   if (condition === 'frost') {
-    return { frostPower: power, glazePower: 0, frostLevel: 0.22 + power * 0.195 };
+    return { frostPower: power, glazePower: 0, frostLevel: 0.06 + curved * 0.92 };
   }
   if (condition === 'snow') {
-    return { frostPower: power, glazePower: 0, frostLevel: 0.35 + power * 0.162 };
+    return { frostPower: power, glazePower: 0, frostLevel: 0.1 + curved * 0.88 };
   }
   if (condition === 'sleet') {
-    const fp = clampPower(Math.max(2, power));
-    return { frostPower: fp, glazePower: power >= 3 ? clampPower(power - 1) : 1, frostLevel: 0.25 + power * 0.16 };
+    const fp = clampPower(Math.max(power >= 2 ? 2 : 1, power));
+    return {
+      frostPower: fp,
+      glazePower: power >= 3 ? clampPower(power - 1) : 1,
+      frostLevel: 0.08 + curved * 0.86,
+    };
   }
   if (condition === 'freezing_fog') {
-    return { frostPower: power, glazePower: 0, frostLevel: 0.22 + power * 0.18 };
+    return { frostPower: power, glazePower: 0, frostLevel: 0.07 + curved * 0.88 };
   }
   if (typeof tempF === 'number' && tempF <= 38) {
-    const fp: PowerLevel = tempF <= 18 ? 4 : tempF <= 28 ? 3 : tempF <= 34 ? 2 : 1;
+    const fp: PowerLevel = tempF <= 14 ? 4 : tempF <= 26 ? 3 : tempF <= 33 ? 2 : 1;
+    const coldFrac = clamp01((38 - tempF) / 38);
     if (condition === 'rain' || condition === 'storm' || condition === 'hail') {
       return { frostPower: 0, glazePower: tempF <= 32 ? 1 : 0, frostLevel: 0 };
     }
-    return { frostPower: fp, glazePower: 0, frostLevel: 0.18 + fp * 0.16 };
+    return { frostPower: fp, glazePower: 0, frostLevel: 0.06 + coldFrac * 0.82 };
   }
   return { frostPower: 0, glazePower: 0, frostLevel: 0 };
 }
@@ -201,6 +244,7 @@ export function surfacePowerForCondition(
 export function deriveLiveWeatherAndPower(
   wx: TelemetrySample,
   specialEvents: SpecialEventInfo | SpecialEventInfo[] | null,
+  options: DeriveWeatherOptions = {},
 ): DerivedWeatherState {
   const windMph = typeof wx.windMph === 'number' && Number.isFinite(wx.windMph) ? wx.windMph : 0;
   const gustMph = typeof wx.windGustsMph === 'number' && Number.isFinite(wx.windGustsMph) ? wx.windGustsMph : windMph;
@@ -208,6 +252,7 @@ export function deriveLiveWeatherAndPower(
   const code = typeof wx.code === 'number' && Number.isFinite(wx.code) ? wx.code : 0;
   const tempF = typeof wx.tempF === 'number' && Number.isFinite(wx.tempF) ? wx.tempF : 55;
   const feelsF = typeof wx.feelsF === 'number' && Number.isFinite(wx.feelsF) ? wx.feelsF : tempF;
+  const effectiveCold = Math.min(tempF, feelsF + 2);
   const precip = typeof wx.precipMm === 'number' && Number.isFinite(wx.precipMm) ? wx.precipMm : 0;
   const snowfall = typeof wx.snowfallCm === 'number' && Number.isFinite(wx.snowfallCm) ? wx.snowfallCm : 0;
   const humidity = typeof wx.humidity === 'number' && Number.isFinite(wx.humidity) ? wx.humidity : 55;
@@ -216,55 +261,75 @@ export function deriveLiveWeatherAndPower(
 
   let condition: WeatherCondition = 'clear';
   let power: PowerLevel = 1;
+  let intensity = 0.22;
 
   if (wx.available) {
     if (code === 96 || code === 99) {
       condition = 'hail';
-      power = code === 99 ? 4 : precip > 8 || peakWind > 45 ? 3 : 2;
+      intensity = clamp01(Math.max(code === 99 ? 0.88 : 0.32, precip / 12, peakWind / 55));
+      power = intensity >= 0.84 ? 4 : intensity >= 0.56 ? 3 : intensity >= 0.28 ? 2 : 1;
     } else if (code === 95) {
       condition = 'storm';
-      power = peakWind >= 48 || precip >= 12 ? 4 : peakWind >= 32 || precip >= 5 ? 3 : precip >= 1.5 ? 2 : 1;
+      intensity = clamp01(0.14 + Math.max(precip / 14, peakWind / 54) * 0.86);
+      power = intensity >= 0.82 ? 4 : intensity >= 0.55 ? 3 : intensity >= 0.28 ? 2 : 1;
     } else if (code === 56 || code === 57 || code === 66 || code === 67) {
       condition = 'freezing_rain';
-      power = code === 67 || precip > 4 ? 4 : code === 57 || code === 66 || precip > 1.5 ? 3 : code === 56 && precip > 0.4 ? 2 : 1;
+      intensity = clamp01(0.14 + Math.max(code === 67 ? 0.85 : code === 66 || code === 57 ? 0.55 : 0.16, precip / 6) * 0.86);
+      power = code === 67 || intensity >= 0.82 ? 4 : code === 57 || code === 66 || intensity >= 0.55 ? 3 : intensity >= 0.28 ? 2 : 1;
     } else if (code === 77) {
       condition = 'sleet';
-      power = precip > 3 ? 4 : precip > 1 ? 3 : precip > 0.3 ? 2 : 1;
+      intensity = clamp01(0.14 + (precip / 4) * 0.86);
+      power = intensity >= 0.82 ? 4 : intensity >= 0.54 ? 3 : intensity >= 0.28 ? 2 : 1;
     } else if ((code >= 71 && code <= 75) || code === 85 || code === 86 || snowfall > 0.05) {
       condition = 'snow';
-      if (peakWind >= 30 && (code === 75 || code === 86 || snowfall > 1.5)) power = 4;
-      else if (code === 75 || code === 86 || snowfall > 0.8 || precip > 2.5) power = 3;
-      else if (code === 73 || snowfall > 0.25 || precip > 0.6) power = 2;
-      else power = 1;
+      const snowDrive = Math.max(
+        snowfall / 2.4,
+        precip / 4.0,
+        code === 75 || code === 86 ? 0.72 : code === 73 ? 0.42 : 0.14,
+      );
+      intensity = clamp01(0.08 + snowDrive * 0.78 + (peakWind >= 30 ? 0.14 : 0));
+      power = intensity >= 0.84 ? 4 : intensity >= 0.55 ? 3 : intensity >= 0.28 ? 2 : 1;
     } else if ((code >= 51 && code <= 65) || (code >= 80 && code <= 82) || precip > 0.08) {
       condition = tempF <= 32 ? 'freezing_rain' : 'rain';
-      if (code === 65 || code === 82 || precip >= 8) power = 4;
-      else if (code === 63 || code === 81 || precip >= 3) power = 3;
-      else if (code === 53 || code === 55 || code === 61 || code === 80 || precip >= 0.6) power = 2;
-      else power = 1;
+      const rainDrive = Math.max(
+        precip / 11,
+        code === 65 || code === 82 ? 0.88 : code === 63 || code === 81 ? 0.58 : code === 53 || code === 61 ? 0.34 : 0.09,
+      );
+      intensity = clamp01(0.08 + rainDrive * 0.92);
+      power = intensity >= 0.82 ? 4 : intensity >= 0.55 ? 3 : intensity >= 0.28 ? 2 : 1;
     } else if (code === 48) {
       condition = 'freezing_fog';
-      power = tempF <= 25 ? 3 : 2;
+      intensity = clamp01(0.24 + ((34 - Math.min(34, tempF)) / 26) * 0.5 + ((Math.max(82, humidity) - 82) / 18) * 0.26);
+      power = intensity >= 0.8 ? 4 : intensity >= 0.52 ? 3 : intensity >= 0.26 ? 2 : 1;
     } else if (code === 45) {
       condition = tempF <= 32 ? 'freezing_fog' : 'fog';
-      power = humidity >= 96 ? 3 : 2;
+      intensity = clamp01(0.14 + ((Math.max(76, humidity) - 76) / 24) * 0.66 + (clouds / 100) * 0.2);
+      power = intensity >= 0.84 ? 4 : intensity >= 0.56 ? 3 : intensity >= 0.28 ? 2 : 1;
     } else if (tempF <= 45) {
       condition = 'frost';
-      if (tempF <= 18 || feelsF <= 12) power = 4;
-      else if (tempF <= 30 || feelsF <= 24) power = 3;
+      const psychro = computePsychrometrics(Math.min(tempF, feelsF + 2), humidity);
+      const coldCurve = clamp01((45 - Math.max(-5, effectiveCold)) / 50);
+      intensity = clamp01(0.05 + coldCurve * 0.55 + psychro.frostPotential * 0.4);
+      if (tempF <= 14 || feelsF <= 8) power = 4;
+      else if (tempF <= 28 || feelsF <= 22) power = 3;
       else if (tempF <= 36 || feelsF <= 30) power = 2;
       else power = 1;
-    } else if (peakWind >= 20) {
+    } else if (peakWind >= 18) {
       condition = 'wind';
-      power = peakWind >= 48 ? 4 : peakWind >= 36 ? 3 : peakWind >= 26 ? 2 : 1;
+      intensity = clamp01(0.08 + ((Math.min(60, peakWind) - 18) / 40) * 0.92);
+      power = intensity >= 0.82 ? 4 : intensity >= 0.55 ? 3 : intensity >= 0.28 ? 2 : 1;
     } else if (tempF >= 84 || feelsF >= 86) {
       condition = 'heat';
-      power = feelsF >= 102 ? 4 : feelsF >= 95 ? 3 : feelsF >= 89 ? 2 : 1;
+      const heatScore = Math.max(tempF, feelsF);
+      intensity = clamp01(0.1 + ((Math.min(108, heatScore) - 84) / 24) * 0.9);
+      power = intensity >= 0.82 ? 4 : intensity >= 0.55 ? 3 : intensity >= 0.28 ? 2 : 1;
     } else if (code === 3 || clouds >= 70) {
       condition = 'cloudy';
-      power = clouds >= 95 ? 4 : clouds >= 85 ? 3 : clouds >= 70 ? 2 : 1;
+      intensity = clamp01(0.18 + ((Math.max(70, clouds) - 70) / 30) * 0.72);
+      power = intensity >= 0.82 ? 4 : intensity >= 0.56 ? 3 : intensity >= 0.3 ? 2 : 1;
     } else {
       condition = 'clear';
+      intensity = code === 0 ? 0.52 : 0.28;
       power = code === 0 ? 3 : 2;
     }
   }
@@ -275,18 +340,27 @@ export function deriveLiveWeatherAndPower(
       ? [specialEvents]
       : [];
   const wintryEvent = eventsList.find((e) => e.wintryBoost);
-  if (wintryEvent && (condition === 'clear' || condition === 'cloudy') && tempF < 72) {
+  if (
+    options.holidayWintryBoost === true &&
+    wx.available &&
+    wintryEvent &&
+    (condition === 'clear' || condition === 'cloudy') &&
+    tempF <= 48
+  ) {
     condition = 'frost';
-    power = eventsList.some((e) => e.id === 'christmas') ? 2 : 1;
+    power = 1;
+    intensity = clamp01(0.08 + ((48 - Math.min(48, tempF)) / 30) * 0.22);
   }
 
-  const surf = surfacePowerForCondition(condition, power, wx.available ? tempF : undefined);
+  const surf = surfacePowerForCondition(condition, power, wx.available ? tempF : undefined, intensity);
   return {
     condition,
     power,
+    intensity: Number(intensity.toFixed(3)),
+    rarity: classifyRarity(intensity),
     frostPower: surf.frostPower,
     glazePower: surf.glazePower,
-    frostLevel: surf.frostLevel,
+    frostLevel: Number(surf.frostLevel.toFixed(3)),
     windMph,
     tierLabel: getTierLabel(condition, power, isDay),
   };

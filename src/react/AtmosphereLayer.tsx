@@ -1,6 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAtmosphere } from './AtmosphereContext';
 import { useIsDark } from './useIsDark';
+import {
+  computePsychrometrics,
+  fahrenheitToCelsius,
+  freshSnowDensityKgM3,
+  hailTerminalVelocityMs,
+  heymsfieldWestbrookFallSpeedMs,
+  koschmiederOpticalAlpha,
+  marshallPalmerLambda,
+  raindropTerminalVelocityMs,
+  sampleCrystalHabit,
+  sampleRaindropDiameterMm,
+  selectCrystalHabitWeights,
+} from '../core/atmosphericPhysics';
 import type { PowerLevel } from '../core/frostGenerator';
 import { CurlWindField } from '../core/spectralNoise';
 import {
@@ -15,7 +28,7 @@ import {
   type EjectedLeaf,
   type SurfaceColliderOptions,
 } from '../core/surfacePhysics';
-import { WEATHER_CATALOG, type WeatherCondition } from '../core/weatherCatalog';
+import { WEATHER_CATALOG, type WeatherCondition, type WeatherRarity } from '../core/weatherCatalog';
 
 export interface AtmosphereTelemetry {
   fps: number;
@@ -25,6 +38,13 @@ export interface AtmosphereTelemetry {
   colliderCount: number;
   particleCount: number;
   spectralSeed: number;
+  intensity: number;
+  rarity: WeatherRarity;
+  dominantHabit: string;
+  snowDensityKgM3: number;
+  frostPointF: number;
+  sloughEvents: number;
+  medianDropMm: number;
 }
 
 export interface AtmosphereLayerProps {
@@ -45,6 +65,7 @@ type SnowFlake = {
   y: number;
   r: number;
   depth: number;
+  fallSpeedPx: number;
   phase: number;
   swayFreq: number;
   swayAmp: number;
@@ -59,6 +80,8 @@ type PrecipDrop = {
   y: number;
   vy: number;
   vx: number;
+  baseVy: number;
+  diameterMm: number;
   len: number;
   r: number;
   depth: number;
@@ -752,6 +775,8 @@ export function AtmosphereLayer({
     weather,
     condition,
     power,
+    intensity,
+    rarity,
     tierLabel,
     frostPower,
     frost,
@@ -759,13 +784,17 @@ export function AtmosphereLayer({
     enabled,
     wxOverride,
     powerOverride,
+    intensityOverride,
     eventOverrides,
     setWxOverride,
     setPowerOverride,
+    setIntensityOverride,
     setEventOverrides,
     toggleEventOverride,
     resetOverrides,
     spectralSeed,
+    sloughSignal,
+    triggerSlough,
     holidayDisplay,
     setHolidayDisplay,
     badgeDismissed,
@@ -793,6 +822,12 @@ export function AtmosphereLayer({
       physicsRef.current.configure(colliderOptions);
     }
   }, [colliderOptions]);
+
+  useEffect(() => {
+    if (sloughSignal > 0 && physicsRef.current) {
+      physicsRef.current.triggerThermalSlough();
+    }
+  }, [sloughSignal]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -916,75 +951,119 @@ export function AtmosphereLayer({
 
     const isMobile = W < 640;
     const dScale = isMobile ? 0.65 : 1.0;
+    const effInt = Math.max(0.05, Math.min(1, intensity));
+    const expCurve = Math.pow(effInt, 1.45);
+    const useLiveTemps = wxOverride === 'auto' && weather.available && weather.tempF !== undefined;
+    const liveTempF =
+      useLiveTemps && weather.tempF !== undefined
+        ? weather.tempF
+        : condition === 'snow' || condition === 'freezing_rain' || condition === 'sleet'
+          ? 31 - effInt * 26
+          : condition === 'frost' || condition === 'freezing_fog'
+            ? 44 - effInt * 52
+            : condition === 'heat'
+              ? 84 + effInt * 22
+              : 54;
+    const liveRh = useLiveTemps && weather.humidity !== undefined ? weather.humidity : 84;
+    const tempC = fahrenheitToCelsius(liveTempF);
+    const psychro = computePsychrometrics(liveTempF, liveRh);
+    const habitProfile = selectCrystalHabitWeights(tempC, liveRh);
+    const snowRho = freshSnowDensityKgM3(tempC);
+    const rainRateMmH =
+      condition === 'storm'
+        ? 1.5 + expCurve * 38
+        : condition === 'hail'
+          ? 2 + expCurve * 26
+          : condition === 'freezing_rain'
+            ? 0.4 + expCurve * 9
+            : 0.2 + expCurve * 24;
+    const { medianDropMm } = marshallPalmerLambda(rainRateMmH);
+
+    // Physical Heymsfield-Westbrook properties per snow crystal habit
+    const habitAreaRatio = [0.28, 0.56, 0.72, 0.34, 0.82, 0.24] as const;
+    const habitMassMg = [0.14, 0.22, 0.34, 0.12, 0.68, 0.28] as const;
+    const habitDiamMm = [3.6, 2.4, 2.1, 2.8, 2.2, 4.4] as const;
 
     let targetFlakes = 0;
     const isSnowing = condition === 'snow' || condition === 'sleet';
     const isDiamondDust = condition === 'frost' || condition === 'freezing_fog';
     if (condition === 'snow') {
-      targetFlakes = Math.round(([28, 64, 125, 210][power - 1] ?? 64) * dScale);
+      targetFlakes = Math.round((8 + expCurve * 332) * dScale);
     } else if (condition === 'sleet') {
-      targetFlakes = Math.round(([12, 24, 38, 54][power - 1] ?? 24) * dScale);
+      targetFlakes = Math.round((6 + expCurve * 64) * dScale);
     } else if (isDiamondDust) {
-      targetFlakes = Math.round(([22, 42, 66, 94][power - 1] ?? 42) * dScale);
+      targetFlakes = Math.round((5 + expCurve * 115) * dScale);
     }
 
     const flakes: SnowFlake[] = Array.from({ length: targetFlakes }, () => {
       const depth = 0.22 + Math.random() * 0.78;
+      const variant = sampleCrystalHabit(habitProfile.weights, Math.random());
+      const ar = habitAreaRatio[variant]!;
+      const mMg = habitMassMg[variant]! * (0.65 + depth * 0.75);
+      const dMm = habitDiamMm[variant]! * (0.7 + depth * 0.6);
+      const vtMs = heymsfieldWestbrookFallSpeedMs(dMm, ar, mMg);
+      const fallSpeedPx = isDiamondDust ? 10 + vtMs * 16 * (0.45 + effInt * 0.6) : 14 + vtMs * 34 * (0.55 + effInt * 0.65);
       return {
         x: Math.random() * W,
         y: Math.random() * H,
-        r: isDiamondDust ? 0.7 + depth * 1.45 : 1.0 + depth * 2.2,
+        r: isDiamondDust ? 0.6 + depth * 1.4 : 0.9 + depth * (1.5 + effInt * 1.1),
         depth,
+        fallSpeedPx,
         phase: Math.random() * Math.PI * 2,
         swayFreq: 0.7 + Math.random() * 1.1,
-        swayAmp: (isSnowing ? 10 : 5) + depth * (condition === 'snow' && power >= 3 ? 28 : 14),
+        swayAmp: (isSnowing ? 9 : 4) + depth * (condition === 'snow' ? 10 + effInt * 22 : 12),
         rot: Math.random() * Math.PI * 2,
-        rotSpeed: (Math.random() - 0.5) * 1.4,
-        variant: Math.floor(Math.random() * 6) as FlakeVariant,
+        rotSpeed: (Math.random() - 0.5) * (variant === 0 ? 1.1 : 1.7),
+        variant,
         iceBlue: Math.random() > 0.62,
       };
     });
 
     let targetDrops = 0;
     if (condition === 'rain' || condition === 'freezing_rain') {
-      targetDrops = Math.round(([35, 82, 150, 235][power - 1] ?? 82) * dScale);
+      targetDrops = Math.round((14 + expCurve * 346) * dScale);
     } else if (condition === 'storm') {
-      targetDrops = Math.round(([65, 125, 195, 265][power - 1] ?? 125) * dScale);
+      targetDrops = Math.round((24 + expCurve * 356) * dScale);
     } else if (condition === 'sleet') {
-      targetDrops = Math.round(([36, 68, 105, 145][power - 1] ?? 68) * dScale);
+      targetDrops = Math.round((12 + expCurve * 158) * dScale);
     } else if (condition === 'hail') {
-      targetDrops = Math.round(([20, 38, 58, 82][power - 1] ?? 38) * dScale);
+      targetDrops = Math.round((8 + expCurve * 92) * dScale);
     }
 
     const isSolidPellet = condition === 'hail' || condition === 'sleet';
     const rainSkew =
       condition === 'storm' || condition === 'hail'
-        ? 0.2 + Math.min(0.28, baseWindMph * 0.011)
-        : 0.1 + Math.min(0.22, baseWindMph * 0.01);
+        ? 0.14 + Math.min(0.34, baseWindMph * 0.012)
+        : 0.08 + Math.min(0.26, baseWindMph * 0.011);
 
     const drops: PrecipDrop[] = Array.from({ length: targetDrops }, () => {
       const depth = 0.32 + Math.random() * 0.68;
-      const vy =
+      const dMm =
         condition === 'hail'
-          ? 640 + power * 110 + depth * 280
-          : condition === 'sleet'
-            ? 540 + power * 70 + depth * 240
-            : (condition === 'storm' ? 660 : 480) + power * 65 + depth * 280;
+          ? 6 + expCurve * 26 + depth * 14
+          : sampleRaindropDiameterMm(rainRateMmH, Math.random());
+      const vtMs =
+        condition === 'hail'
+          ? hailTerminalVelocityMs(dMm)
+          : raindropTerminalVelocityMs(dMm);
+      const baseVy = vtMs * (condition === 'hail' ? 38 : 74) * (0.55 + depth * 0.55);
       const r =
         condition === 'hail'
-          ? (2.1 + power * 0.9) * (0.65 + depth * 0.55)
+          ? (1.8 + Math.sqrt(dMm) * 0.65) * (0.65 + depth * 0.45)
           : condition === 'sleet'
-            ? 1.4 + depth * 1.1
-            : 1.0;
+            ? 1.2 + depth * 1.1
+            : 0.75 + dMm * 0.25;
       return {
         x: Math.random() * (W + 160) - 80,
         y: Math.random() * H,
-        vy,
-        vx: vy * rainSkew,
-        len: 10 + depth * (14 + power * 4.5),
+        vy: baseVy,
+        vx: baseVy * rainSkew,
+        baseVy,
+        diameterMm: dMm,
+        len: 7 + (vtMs / 9.2) * (10 + depth * (10 + effInt * 14)),
         r,
         depth,
-        alpha: 0.16 + depth * (0.18 + power * 0.045),
+        alpha: 0.1 + depth * (0.12 + effInt * 0.28),
         spin: Math.random() * Math.PI * 2,
         bounces: 0,
       };
@@ -993,16 +1072,16 @@ export function AtmosphereLayer({
     const splashes: SplashRing[] = [];
 
     const targetRibbons =
-      condition === 'wind' ? Math.round(([4, 7, 11, 16][power - 1] ?? 7) * (isMobile ? 0.7 : 1)) : 0;
+      condition === 'wind' ? Math.round((2 + expCurve * 22) * (isMobile ? 0.7 : 1)) : 0;
     const ribbons: WindRibbon[] = Array.from({ length: targetRibbons }, () => ({
       x: Math.random() * W,
       y: 40 + Math.random() * (H - 80),
-      len: 120 + Math.random() * (140 + power * 45),
-      speed: 260 + power * 120 + Math.random() * 140,
-      amp: 6 + Math.random() * (8 + power * 4),
+      len: 95 + Math.random() * (120 + effInt * 200),
+      speed: 190 + effInt * 540 + Math.random() * 140,
+      amp: 4 + Math.random() * (6 + effInt * 16),
       freq: 0.018 + Math.random() * 0.015,
       phase: Math.random() * Math.PI * 2,
-      alpha: 0.08 + power * 0.035 + Math.random() * 0.06,
+      alpha: 0.05 + effInt * 0.18 + Math.random() * 0.05,
     }));
 
     const eventPalette: string[] = [];
@@ -1015,10 +1094,10 @@ export function AtmosphereLayer({
     const hasFireworksEvent =
       holidayDisplay !== 'off' && activeEvents.some((ev) => ev.id === 'july4' || ev.id === 'newyear');
     let targetMotes = 0;
-    if (condition === 'wind') targetMotes = Math.round(([10, 20, 34, 52][power - 1] ?? 20) * dScale);
-    else if (condition === 'heat') targetMotes = Math.round(([14, 24, 38, 54][power - 1] ?? 24) * dScale);
-    else if (condition === 'haze') targetMotes = Math.round(([18, 30, 44, 62][power - 1] ?? 30) * dScale);
-    else if (condition === 'fog') targetMotes = Math.round(([12, 22, 32, 46][power - 1] ?? 22) * dScale);
+    if (condition === 'wind') targetMotes = Math.round((5 + expCurve * 58) * dScale);
+    else if (condition === 'heat') targetMotes = Math.round((6 + expCurve * 56) * dScale);
+    else if (condition === 'haze') targetMotes = Math.round((8 + expCurve * 64) * dScale);
+    else if (condition === 'fog') targetMotes = Math.round((6 + expCurve * 48) * dScale);
 
     const envMotes: AmbientMote[] = Array.from({ length: targetMotes }, (_, i) => ({
       x: Math.random() * W,
@@ -1077,7 +1156,7 @@ export function AtmosphereLayer({
 
     const bolts: LightningBolt[] = [];
     const bursts: FireworkBurst[] = [];
-    const boltIntervalMs = condition === 'storm' ? Math.max(2600, 11500 - power * 2200) : 999_999;
+    const boltIntervalMs = condition === 'storm' ? Math.max(1900, 18000 - effInt * 15500) : 999_999;
     let nextBoltAt = condition === 'storm' ? performance.now() + 1200 : Number.POSITIVE_INFINITY;
     let flashAlpha = 0;
     let nextBurstAt = hasFireworksEvent ? performance.now() + 1800 : Number.POSITIVE_INFINITY;
@@ -1108,7 +1187,12 @@ export function AtmosphereLayer({
       const centerWind = windField.sample(W * 0.5, H * 0.5, timeSec, baseWindMph, power);
 
       const releasedLeaves: EjectedLeaf[] = [];
-      physics.step(dt, condition, power, season, baseWindMph, releasedLeaves);
+      physics.step(dt, condition, power, season, baseWindMph, releasedLeaves, {
+        tempF: liveTempF,
+        humidity: liveRh,
+        intensity: effInt,
+        isDay,
+      });
       for (let e = 0; e < releasedLeaves.length; e++) {
         const lf = releasedLeaves[e]!;
         if (envMotes.length < 90) {
@@ -1129,10 +1213,13 @@ export function AtmosphereLayer({
         }
       }
 
-      if (condition === 'snow' && power === 4) {
+      if (condition === 'snow' && effInt >= 0.78) {
+        // Koschmieder visibility extinction veil on extreme heavy snow / blizzard
+        const visKm = Math.max(0.18, 1.4 - (effInt - 0.78) * 5.2);
+        const whiteoutA = koschmiederOpticalAlpha(visKm, 0.08) * 0.42;
         const g = ctx.createLinearGradient(0, 0, 0, H);
-        g.addColorStop(0, isDark ? 'rgba(203, 213, 225, 0.10)' : 'rgba(241, 245, 249, 0.18)');
-        g.addColorStop(1, isDark ? 'rgba(148, 163, 184, 0.04)' : 'rgba(226, 232, 240, 0.08)');
+        g.addColorStop(0, isDark ? `rgba(203, 213, 225, ${whiteoutA.toFixed(3)})` : `rgba(241, 245, 249, ${(whiteoutA * 1.4).toFixed(3)})`);
+        g.addColorStop(1, isDark ? `rgba(148, 163, 184, ${(whiteoutA * 0.4).toFixed(3)})` : `rgba(226, 232, 240, ${(whiteoutA * 0.55).toFixed(3)})`);
         ctx.fillStyle = g;
         ctx.fillRect(0, 0, W, H);
       }
@@ -1152,20 +1239,13 @@ export function AtmosphereLayer({
       }
 
       if (flakes.length > 0) {
-        const speedScale =
-          condition === 'snow'
-            ? 0.78 + power * 0.34
-            : isDiamondDust
-              ? 0.36 + power * 0.12
-              : 0.75;
-
         for (let i = 0; i < flakes.length; i++) {
           const f = flakes[i]!;
           f.phase += dt * f.swayFreq;
           f.rot += f.rotSpeed * dt;
           const curl = windField.sample(f.x, f.y, timeSec, baseWindMph, power);
           const force = physics.applyAirForce(f, dt, 1.0);
-          f.y += ((14 + f.depth * 26) * speedScale + curl.vy * 0.22 * f.depth + force.dvy * 12) * dt;
+          f.y += (f.fallSpeedPx * (0.75 + f.depth * 0.45) + curl.vy * 0.22 * f.depth + force.dvy * 12) * dt;
           f.x += (Math.sin(f.phase) * f.swayAmp * 0.55 + curl.vx * f.depth) * dt + force.dvx * dt * 16;
 
           if (isSnowing && physics.tryDepositSnowflake(f.x, f.y, f.r, power, f.iceBlue)) {
@@ -1249,12 +1329,7 @@ export function AtmosphereLayer({
             }
             d.y = -25 - Math.random() * 50;
             d.x = Math.random() * (W + 160) - 80;
-            d.vy =
-              condition === 'hail'
-                ? 640 + power * 110 + d.depth * 280
-                : condition === 'sleet'
-                  ? 540 + power * 70 + d.depth * 240
-                  : (condition === 'storm' ? 660 : 480) + power * 65 + d.depth * 280;
+            d.vy = d.baseVy;
             d.vx = d.vy * rainSkew;
             d.bounces = 0;
             continue;
@@ -1276,12 +1351,7 @@ export function AtmosphereLayer({
             }
             d.y = -25 - Math.random() * 50;
             d.x = Math.random() * (W + 160) - 80;
-            d.vy =
-              condition === 'hail'
-                ? 640 + power * 110 + d.depth * 280
-                : condition === 'sleet'
-                  ? 540 + power * 70 + d.depth * 240
-                  : (condition === 'storm' ? 660 : 480) + power * 65 + d.depth * 280;
+            d.vy = d.baseVy;
             d.vx = d.vy * rainSkew;
             d.bounces = 0;
           }
@@ -1579,8 +1649,21 @@ export function AtmosphereLayer({
           windAngleDeg: Math.round((centerWind.angleRad * 180) / Math.PI),
           gustFactor: Number(centerWind.gustFactor.toFixed(2)),
           colliderCount: physics.colliders.length,
-          particleCount: flakes.length + drops.length + envMotes.length + ribbons.length + physics.iceShards.length,
+          particleCount:
+            flakes.length +
+            drops.length +
+            envMotes.length +
+            ribbons.length +
+            physics.iceShards.length +
+            physics.sloughChunks.length,
           spectralSeed,
+          intensity: effInt,
+          rarity,
+          dominantHabit: habitProfile.dominantHabitLabel,
+          snowDensityKgM3: Math.round(snowRho),
+          frostPointF: psychro.frostPointF,
+          sloughEvents: physics.totalSloughEvents,
+          medianDropMm,
         });
       }
 
@@ -1611,7 +1694,7 @@ export function AtmosphereLayer({
       window.removeEventListener('scroll', onScroll);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [enabled, condition, power, frostPower, spectralSeed, isDay, season, frost.windMph, weather.windMph, activeEvents, holidayDisplay, isDarkTheme, colliderOptions]);
+  }, [enabled, condition, power, intensity, rarity, frostPower, spectralSeed, isDay, season, frost.windMph, wxOverride, weather.available, weather.tempF, weather.humidity, weather.windMph, activeEvents, holidayDisplay, isDarkTheme, colliderOptions]);
 
   const showEphemeralAura = Boolean(
     enabled && activeEvents.length > 0 && (holidayDisplay === 'ephemeral' || holidayDisplay === 'both'),
@@ -1678,6 +1761,35 @@ export function AtmosphereLayer({
                     </button>
                   );
                 })}
+              </div>
+
+              <p className="wfx-studio-section">Intensity Range ({Math.round(intensity * 100)}% · {rarity})</p>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 }}>
+                <input
+                  type="range"
+                  min={5}
+                  max={100}
+                  value={Math.round(intensity * 100)}
+                  onChange={(e) => setIntensityOverride(Number(e.target.value) / 100)}
+                  style={{ flex: 1, accentColor: '#38bdf8' }}
+                />
+                <button
+                  type="button"
+                  data-wfx-ignore
+                  onClick={() => setIntensityOverride('auto')}
+                  className={`wfx-studio-chip ${intensityOverride === 'auto' ? 'wfx-studio-chip--active' : ''}`}
+                >
+                  Auto
+                </button>
+                <button
+                  type="button"
+                  data-wfx-ignore
+                  onClick={() => triggerSlough()}
+                  className="wfx-studio-chip"
+                  title="Spike thaw LWC to trigger wet snow sloughing"
+                >
+                  Slough
+                </button>
               </div>
 
               <p className="wfx-studio-section">Weather Condition</p>

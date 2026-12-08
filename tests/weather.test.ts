@@ -18,6 +18,15 @@ import {
   generateSpectralField2D,
   generateTurbulenceSeries1D,
   CurlWindField,
+  computePsychrometrics,
+  evaluateMohrCoulombSlough,
+  freshSnowDensityKgM3,
+  heymsfieldWestbrookFallSpeedMs,
+  koschmiederOpticalAlpha,
+  makkonenFreezingFraction,
+  marshallPalmerLambda,
+  raindropTerminalVelocityMs,
+  selectCrystalHabitWeights,
   type ActiveCollider,
 } from '../dist/core.js';
 import {
@@ -53,6 +62,99 @@ describe('weatherCatalog', () => {
 
     assert.equal(getTierLabel('haze', 3), 'Smoke Haze');
     assert.deepEqual(computeOverrideSurface('haze', 2), { frostPower: 0, glazePower: 0, frostLevel: 0 });
+  });
+
+  it('does not invent frost at 57F during winter holidays and spans marginal to extreme ranges', () => {
+    const hanukkahEvents = detectSpecialEvents(new Date('2026-12-08T16:00:00-05:00'), 'auto', undefined, 'America/New_York');
+    const mildDay = deriveLiveWeatherAndPower(
+      { available: true, code: 0, tempF: 57, humidity: 72, isDay: true },
+      hanukkahEvents,
+    );
+    assert.equal(mildDay.condition, 'clear');
+    assert.equal(mildDay.frostPower, 0);
+    assert.equal(mildDay.frostLevel, 0);
+
+    const marginalChill = deriveLiveWeatherAndPower({ available: true, code: 1, tempF: 43, humidity: 58, isDay: true }, null);
+    const extremeFreeze = deriveLiveWeatherAndPower({ available: true, code: 1, tempF: -8, feelsF: -18, humidity: 92, isDay: false }, null);
+    assert.equal(marginalChill.rarity, 'marginal');
+    assert.ok(marginalChill.intensity < 0.28);
+    assert.equal(extremeFreeze.rarity, 'extreme');
+    assert.ok(extremeFreeze.intensity >= 0.84);
+    assert.ok(extremeFreeze.frostLevel > marginalChill.frostLevel * 3);
+
+    const lightDrizzle = deriveLiveWeatherAndPower({ available: true, code: 51, tempF: 54, precipMm: 0.15 }, null);
+    const downpour = deriveLiveWeatherAndPower({ available: true, code: 65, tempF: 58, precipMm: 14 }, null);
+    assert.equal(lightDrizzle.rarity, 'marginal');
+    assert.equal(downpour.rarity, 'extreme');
+  });
+});
+
+describe('atmosphericPhysics published equations', () => {
+  it('computes Alduchov-Eskridge frost point and saturation contrast cleanly', () => {
+    const humid = computePsychrometrics(28, 94);
+    const arid = computePsychrometrics(28, 25);
+    assert.ok(humid.frostPointF > humid.dewPointF - 0.1);
+    assert.ok(humid.frostPotential > arid.frostPotential);
+  });
+
+  it('models Mohr-Coulomb snow sloughing across dry spindrift, slab fracture, and wet thaw', () => {
+    assert.ok(freshSnowDensityKgM3(0) > freshSnowDensityKgM3(-20));
+
+    const stableFlat = evaluateMohrCoulombSlough({
+      depthPx: 5,
+      slopeRad: 0.08,
+      densityKgM3: 150,
+      lwc: 0,
+      sinterAgeSec: 20,
+      windMph: 6,
+      isOverhang: false,
+    });
+    assert.equal(stableFlat.shouldSlough, false);
+
+    const wetSlope = evaluateMohrCoulombSlough({
+      depthPx: 14,
+      slopeRad: 0.65,
+      densityKgM3: 240,
+      lwc: 0.09,
+      sinterAgeSec: 2,
+      windMph: 8,
+      isOverhang: true,
+    });
+    assert.equal(wetSlope.shouldSlough, true);
+    assert.equal(wetSlope.mode, 'wet_slush');
+    assert.ok(wetSlope.factorOfSafety < 1.0);
+
+    const windyPowder = evaluateMohrCoulombSlough({
+      depthPx: 7,
+      slopeRad: 0.15,
+      densityKgM3: 80,
+      lwc: 0,
+      sinterAgeSec: 1,
+      windMph: 28,
+      isOverhang: false,
+    });
+    assert.equal(windyPowder.shouldSlough, true);
+    assert.equal(windyPowder.mode, 'dry_spindrift');
+  });
+
+  it('matches Nakaya-Libbrecht crystal regimes, Heymsfield-Westbrook fall speeds, Marshall-Palmer, Makkonen, and Koschmieder', () => {
+    const dgz = selectCrystalHabitWeights(-15, 92);
+    const needle = selectCrystalHabitWeights(-6, 75);
+    assert.ok(dgz.weights[0]! > dgz.weights[3]!);
+    assert.ok(needle.weights[3]! > needle.weights[0]!);
+
+    const airyDendrite = heymsfieldWestbrookFallSpeedMs(3.5, 0.26, 0.12);
+    const denseGraupel = heymsfieldWestbrookFallSpeedMs(2.2, 0.84, 0.9);
+    assert.ok(denseGraupel > airyDendrite);
+
+    assert.ok(marshallPalmerLambda(20).medianDropMm > marshallPalmerLambda(0.5).medianDropMm);
+    assert.ok(raindropTerminalVelocityMs(4.0) > raindropTerminalVelocityMs(0.6));
+
+    const gl = makkonenFreezingFraction(-4, 14, 2.0);
+    assert.ok(gl.freezingFraction > 0.2 && gl.freezingFraction < 0.98);
+    assert.ok(makkonenFreezingFraction(2.5, 8, 2.0).basalDetachmentRisk > gl.basalDetachmentRisk);
+
+    assert.ok(koschmiederOpticalAlpha(0.25, 0.12) > koschmiederOpticalAlpha(5.0, 0.12));
   });
 });
 

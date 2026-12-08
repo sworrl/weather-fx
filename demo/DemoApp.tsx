@@ -108,16 +108,21 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
     activeEvents,
     wxOverride,
     powerOverride,
+    intensity,
+    rarity,
+    intensityOverride,
     eventOverrides,
     spectralSeed,
     holidayDisplay,
     setWxOverride,
     setPowerOverride,
+    setIntensityOverride,
     setEventOverrides,
     setHolidayDisplay,
     toggleEventOverride,
     resetOverrides,
     randomizeSpectralSeed,
+    triggerSlough,
   } = useAtmosphere();
   const isDark = useIsDark();
   const [sensorOffset, setSensorOffset] = useState(0);
@@ -218,6 +223,37 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
                   </button>
                 );
               })}
+            </div>
+
+            <p className="lab-section-label lab-mono">
+              Intensity Range ({Math.round(intensity * 100)}% &middot; {rarity.toUpperCase()})
+            </p>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 14 }}>
+              <input
+                type="range"
+                min={5}
+                max={100}
+                value={Math.round(intensity * 100)}
+                onChange={(e) => setIntensityOverride(Number(e.target.value) / 100)}
+                style={{ flex: 1, accentColor: '#38bdf8' }}
+              />
+              <button
+                type="button"
+                data-wfx-ignore
+                onClick={() => setIntensityOverride('auto')}
+                className={`lab-chip ${intensityOverride === 'auto' ? 'lab-chip--on' : ''}`}
+              >
+                Auto
+              </button>
+              <button
+                type="button"
+                data-wfx-ignore
+                onClick={() => triggerSlough()}
+                className="lab-chip"
+                title="Spike basal liquid water content to trigger Mohr-Coulomb snow/ice sloughing"
+              >
+                Thaw Slough
+              </button>
             </div>
 
             <p className="lab-section-label lab-mono">Stackable Events</p>
@@ -339,9 +375,26 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
                   <div style={{ fontSize: 18, fontWeight: 800 }}>{telemetry.particleCount}</div>
                 </div>
                 <div className="lab-kpi">
-                  <div style={{ fontSize: 10, color: 'var(--lab-muted)' }}>GUST MULT</div>
-                  <div style={{ fontSize: 18, fontWeight: 800 }}>{telemetry.gustFactor}x</div>
+                  <div style={{ fontSize: 10, color: 'var(--lab-muted)' }}>SLOUGH / RHO</div>
+                  <div style={{ fontSize: 15, fontWeight: 800 }}>
+                    {telemetry.sloughEvents} &middot; {telemetry.snowDensityKgM3} kg/m&sup3;
+                  </div>
                 </div>
+              </div>
+              <div
+                className="lab-mono"
+                style={{
+                  marginTop: 8,
+                  fontSize: 11,
+                  color: 'var(--lab-accent)',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: 14,
+                }}
+              >
+                <span>Habit: {telemetry.dominantHabit}</span>
+                <span>Frost Pt: {telemetry.frostPointF}&deg;F</span>
+                <span>Drop D0: {telemetry.medianDropMm} mm</span>
               </div>
             </div>
 
@@ -486,6 +539,13 @@ export function DemoApp() {
     colliderCount: 0,
     particleCount: 0,
     spectralSeed: 2026,
+    intensity: 0.72,
+    rarity: 'strong',
+    dominantHabit: 'Sector Plates',
+    snowDensityKgM3: 108,
+    frostPointF: 20,
+    sloughEvents: 0,
+    medianDropMm: 1.2,
   });
 
   return (

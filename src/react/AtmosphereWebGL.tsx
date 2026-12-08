@@ -5,7 +5,7 @@ import type { WeatherCondition } from '../core/weatherCatalog';
 
 type ShaderKind = 'drops' | 'mist' | 'solar' | 'frostglass' | 'none';
 
-function resolveShaderKind(condition: WeatherCondition, power: number, isDay: boolean): ShaderKind {
+function resolveShaderKind(condition: WeatherCondition, frostLevel: number, isDay: boolean): ShaderKind {
   switch (condition) {
     case 'rain':
     case 'freezing_rain':
@@ -18,9 +18,8 @@ function resolveShaderKind(condition: WeatherCondition, power: number, isDay: bo
     case 'cloudy':
       return 'mist';
     case 'frost':
-      return power >= 3 ? 'frostglass' : 'none';
     case 'snow':
-      return power >= 3 ? 'frostglass' : 'none';
+      return frostLevel >= 0.45 ? 'frostglass' : 'none';
     case 'heat':
       return 'solar';
     case 'clear':
@@ -115,9 +114,9 @@ void main() {
 
   float anvil = u_storm * smoothstep(0.55, 1.0, gl_FragCoord.y / u_res.y) * (0.14 + 0.16 * u_power);
   vec3 anvilCol = vec3(0.04, 0.07, 0.11) * anvil;
-  float edgeCond = smoothstep(0.38, 1.0, length((gl_FragCoord.xy / u_res.xy - 0.5) * vec2(1.15, 1.35))) * wipeMask * 0.08 * (0.5 + u_power);
+  float edgeCond = smoothstep(0.38, 1.0, length((gl_FragCoord.xy / u_res.xy - 0.5) * vec2(1.15, 1.35))) * wipeMask * 0.08 * (0.25 + u_power);
   vec3 dropCol = mix(shadeCol, icyCol, clamp(spec * 1.35 + rim * 0.45, 0.0, 1.0));
-  float dropA = clamp(alphaMask * (0.14 + 0.14 * u_power) + spec * 0.28 + edgeCond, 0.0, 0.46);
+  float dropA = clamp(alphaMask * (0.06 + 0.24 * u_power) + spec * (0.12 + 0.24 * u_power) + edgeCond, 0.0, 0.52);
   vec3 premul = dropCol * dropA + anvilCol;
   float outA = clamp(dropA + anvil * (1.0 - dropA), 0.0, 0.55);
 
@@ -161,13 +160,13 @@ void main() {
   float fine = fbm(uv * aspect * 22.0);
   float crystal = smoothstep(0.45, 0.85, n * 0.65 + fine * 0.35);
 
-  float rimBand = smoothstep(0.58 - u_power * 0.14, 1.06, rimDist + (n - 0.5) * 0.28);
+  float rimBand = smoothstep(0.68 - u_power * 0.18, 1.04, rimDist + (n - 0.5) * 0.28);
   float meltDist = length((gl_FragCoord.xy - u_mouse * u_res.xy) / max(1.0, u_res.y));
   float meltMask = mix(1.0, smoothstep(0.08, 0.24, meltDist), clamp(u_mouse_power, 0.0, 1.0) * 0.92);
 
   float glint = smoothstep(0.76, 0.96, fine) * rimBand;
   vec3 col = mix(vec3(0.76, 0.91, 1.0), vec3(0.95, 0.98, 1.0), glint + (1.0 - u_dark) * 0.25);
-  float alpha = clamp((rimBand * crystal * (0.09 + u_power * 0.11) + glint * 0.08) * meltMask, 0.0, 0.26);
+  float alpha = clamp((rimBand * crystal * (0.03 + u_power * 0.22) + glint * (0.03 + u_power * 0.09)) * meltMask, 0.0, 0.34);
   gl_FragColor = vec4(col * alpha, alpha);
 }
 `;
@@ -207,21 +206,21 @@ void main() {
   if (u_kind < 0.5) {
     float edgeWeight = mix(0.38, 1.0, smoothstep(0.72, 0.05, uv.y) * 0.58 + abs(uv.x - 0.5) * 0.85);
     col = fogCol;
-    baseAlpha = mask * edgeWeight * (0.12 + u_power * 0.065);
+    baseAlpha = mask * edgeWeight * (0.05 + u_power * 0.28);
   } else if (u_kind < 1.5) {
     float glint = smoothstep(0.84, 0.97, fine) * mist;
     col = mix(rimeCol, vec3(1.0), glint);
-    baseAlpha = mask * (0.11 + u_power * 0.06) + glint * 0.12;
+    baseAlpha = mask * (0.05 + u_power * 0.26) + glint * (0.04 + u_power * 0.12);
   } else if (u_kind < 2.5) {
     col = hazeCol;
-    baseAlpha = mask * (0.09 + u_power * 0.055);
+    baseAlpha = mask * (0.04 + u_power * 0.22);
   } else {
     float topBand = smoothstep(0.32, 1.0, uv.y);
     col = cloudCol;
-    baseAlpha = mask * topBand * (0.14 + u_power * 0.075);
+    baseAlpha = mask * topBand * (0.06 + u_power * 0.25);
   }
 
-  float outA = clamp(baseAlpha, 0.0, 0.36);
+  float outA = clamp(baseAlpha, 0.0, 0.50);
   gl_FragColor = vec4(col * outA, outA);
 }
 `;
@@ -252,27 +251,27 @@ void main() {
     * smoothstep(0.45, 0.0, uv.y) * 0.08 * u_power;
 
   vec3 col = mix(vec3(1.0, 0.90, 0.62), vec3(1.0, 0.58, 0.24), u_heat * 0.65);
-  float a = clamp(beam * (0.035 + u_power * 0.03) + mirage * 0.8, 0.0, 0.22);
+  float a = clamp(beam * (0.02 + u_power * 0.09) + mirage * 0.9, 0.0, 0.28);
   gl_FragColor = vec4(col * a, a);
 }
 `;
 
 export function AtmosphereWebGL() {
-  const { enabled, condition, power, weather, slot } = useAtmosphere();
+  const { enabled, condition, intensity, frost, weather, slot } = useAtmosphere();
   const isDark = useIsDark();
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   const isDay = weather.available ? weather.isDay !== false : slot !== 'night' && slot !== 'pre-dawn' && slot !== 'dusk';
-  const shaderKind = enabled ? resolveShaderKind(condition, power, isDay) : 'none';
+  const shaderKind = enabled ? resolveShaderKind(condition, frost.level, isDay) : 'none';
 
-  const powerRef = useRef(power);
+  const intensityRef = useRef(intensity);
   const conditionRef = useRef(condition);
   const darkRef = useRef(isDark);
   useEffect(() => {
-    powerRef.current = power;
+    intensityRef.current = intensity;
     conditionRef.current = condition;
     darkRef.current = isDark;
-  }, [power, condition, isDark]);
+  }, [intensity, condition, isDark]);
 
   useEffect(() => {
     const cv = canvasRef.current;
@@ -371,7 +370,7 @@ export function AtmosphereWebGL() {
     const renderFrame = (t: number) => {
       resize();
       const cond = conditionRef.current;
-      const pNorm = (powerRef.current - 1) / 3;
+      const pNorm = 0.06 + Math.pow(Math.max(0, Math.min(1, intensityRef.current)), 1.05) * 1.19;
       const dark = darkRef.current ? 1 : 0;
 
       gl.clearColor(0, 0, 0, 0);
