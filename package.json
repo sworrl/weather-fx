@@ -17,16 +17,25 @@
       "types": "./dist/react/index.d.ts",
       "import": "./dist/react.js"
     },
+    "./updater": {
+      "types": "./dist/updater/index.d.ts",
+      "import": "./dist/updater.js"
+    },
     "./styles.css": "./dist/styles.css"
+  },
+  "bin": {
+    "weather-fx-update": "./bin/weather-fx-update.mjs"
   },
   "files": [
     "dist",
+    "bin",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
     "dev": "vite --config vite.demo.config.ts",
     "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json && vite build",
+    "build:runtime": "node scripts/build-runtime.mjs",
     "build:demo": "vite build --config vite.demo.config.ts",
     "screenshots": "npm run build:demo && node scripts/capture-screenshots.mjs",
     "prepare": "npm run build",

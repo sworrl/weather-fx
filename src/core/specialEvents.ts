@@ -16,6 +16,21 @@ export type SpecialEventId =
   | 'halloween'
   | 'thanksgiving';
 
+export type HolidayDisplayMode = 'ephemeral' | 'pill' | 'both' | 'off';
+
+export const HOLIDAY_DISPLAY_MODES: readonly HolidayDisplayMode[] = [
+  'ephemeral',
+  'pill',
+  'both',
+  'off',
+] as const;
+
+export function isValidHolidayDisplayMode(
+  value: string | null | undefined,
+): value is HolidayDisplayMode {
+  return value === 'ephemeral' || value === 'pill' || value === 'both' || value === 'off';
+}
+
 export interface SpecialEventInfo {
   id: SpecialEventId;
   label: string;

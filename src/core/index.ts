@@ -6,3 +6,4 @@ export * from './weatherFetcher';
 export * from './seasonalTheme';
 export * from './surfacePhysics';
 export * from './footerBasinEngine';
+export * from './updatePolicy';

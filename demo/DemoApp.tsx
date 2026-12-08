@@ -6,6 +6,7 @@ import {
   CurlWindField,
   EVENT_CATALOG,
   FooterBasin,
+  HOLIDAY_DISPLAY_MODES,
   WEATHER_CATALOG,
   getSensorFrostStyle,
   sensorFreezeBadgeLabel,
@@ -13,6 +14,7 @@ import {
   useAtmosphere,
   useIsDark,
   type AtmosphereTelemetry,
+  type HolidayDisplayMode,
   type PowerLevel,
 } from '../src';
 
@@ -108,9 +110,11 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
     powerOverride,
     eventOverrides,
     spectralSeed,
+    holidayDisplay,
     setWxOverride,
     setPowerOverride,
     setEventOverrides,
+    setHolidayDisplay,
     toggleEventOverride,
     resetOverrides,
     randomizeSpectralSeed,
@@ -244,6 +248,25 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
               >
                 None
               </button>
+            </div>
+
+            <p className="lab-section-label lab-mono">Holiday Display Mode</p>
+            <div style={{ display: 'flex', gap: 6, marginBottom: 16 }}>
+              {HOLIDAY_DISPLAY_MODES.map((m: HolidayDisplayMode) => {
+                const active = holidayDisplay === m;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    data-wfx-ignore
+                    onClick={() => setHolidayDisplay(m)}
+                    className={`lab-chip ${active ? 'lab-chip--event' : ''}`}
+                    style={{ flex: 1, padding: '6px 4px', textTransform: 'capitalize' }}
+                  >
+                    {m}
+                  </button>
+                );
+              })}
             </div>
 
             <p className="lab-section-label lab-mono">Live 2D FFT Curl Streamfunction (64x64)</p>

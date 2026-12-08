@@ -26,7 +26,9 @@ import {
 } from '../core/seasonalTheme';
 import {
   detectSpecialEvents,
+  isValidHolidayDisplayMode,
   parseSpecialEventParam,
+  type HolidayDisplayMode,
   type SpecialEventId,
   type SpecialEventInfo,
 } from '../core/specialEvents';
@@ -74,6 +76,8 @@ export interface AtmosphereContextValue {
   resetOverrides: () => void;
   spectralSeed: number;
   randomizeSpectralSeed: () => void;
+  holidayDisplay: HolidayDisplayMode;
+  setHolidayDisplay: (next: HolidayDisplayMode | 'auto') => void;
   badgeDismissed: boolean;
   dismissBadge: () => void;
 }
@@ -92,6 +96,8 @@ export interface AtmosphereProviderProps {
   defaultWx?: WeatherOverride | undefined;
   /** Default power level when neither query params nor session storage exist. Default: 'auto'. */
   defaultPower?: PowerLevel | 'auto' | undefined;
+  /** How active holidays render by default. Default: 'ephemeral'. */
+  defaultHolidayDisplay?: HolidayDisplayMode | undefined;
   /** Disable remote Open-Meteo polling (useful for offline demos or tests). */
   disableRemoteWeather?: boolean | undefined;
 }
@@ -117,10 +123,11 @@ function readQueryParams(): {
   wx: WeatherOverride | null;
   power: PowerLevel | 'auto' | null;
   event: SpecialEventId[] | 'auto' | 'none' | null;
+  holidayDisplay: HolidayDisplayMode | null;
   night: number | undefined;
 } {
   if (typeof window === 'undefined') {
-    return { wx: null, power: null, event: null, night: undefined };
+    return { wx: null, power: null, event: null, holidayDisplay: null, night: undefined };
   }
   const sp = new URLSearchParams(window.location.search);
 
@@ -146,7 +153,10 @@ function readQueryParams(): {
     }
   }
 
-  return { wx, power, event, night };
+  const rawHolidayDisplay = sp.get('holidayDisplay')?.toLowerCase().trim() ?? sp.get('holiday')?.toLowerCase().trim();
+  const holidayDisplay = isValidHolidayDisplayMode(rawHolidayDisplay) ? rawHolidayDisplay : null;
+
+  return { wx, power, event, holidayDisplay, night };
 }
 
 export function AtmosphereProvider({
@@ -157,12 +167,14 @@ export function AtmosphereProvider({
   defaultMode = 'auto',
   defaultWx = 'auto',
   defaultPower = 'auto',
+  defaultHolidayDisplay = 'ephemeral',
   disableRemoteWeather = false,
 }: AtmosphereProviderProps) {
   const modeKey = `${storagePrefix}-atmosphere-mode`;
   const wxPreviewKey = `${storagePrefix}-atmosphere-wx`;
   const powerPreviewKey = `${storagePrefix}-atmosphere-power`;
   const eventPreviewKey = `${storagePrefix}-atmosphere-event`;
+  const holidayDisplayKey = `${storagePrefix}-holiday-display`;
   const badgeDismissedKey = `${storagePrefix}-event-badge-dismissed`;
 
   const [now, setNow] = useState(() => new Date());
@@ -218,6 +230,17 @@ export function AtmosphereProvider({
   });
 
   const [nightOverride] = useState<number | undefined>(() => readQueryParams().night);
+  const [holidayDisplayOverride, setHolidayDisplayOverride] = useState<HolidayDisplayMode | 'auto'>(() => {
+    const q = readQueryParams();
+    if (q.holidayDisplay) return q.holidayDisplay;
+    try {
+      const saved = sessionStorage.getItem(holidayDisplayKey);
+      if (isValidHolidayDisplayMode(saved)) return saved;
+    } catch {
+      /* ignore */
+    }
+    return 'auto';
+  });
   const [badgeDismissed, setBadgeDismissed] = useState<boolean>(() => {
     const q = readQueryParams();
     if (q.event && q.event !== 'none') return false;
@@ -344,16 +367,35 @@ export function AtmosphereProvider({
     setWxOverrideState('auto');
     setPowerOverrideState('auto');
     setEventOverridesState('auto');
+    setHolidayDisplayOverride('auto');
     setBadgeDismissed(false);
     try {
       sessionStorage.removeItem(wxPreviewKey);
       sessionStorage.removeItem(powerPreviewKey);
       sessionStorage.removeItem(eventPreviewKey);
+      sessionStorage.removeItem(holidayDisplayKey);
       sessionStorage.removeItem(badgeDismissedKey);
     } catch {
       /* ignore */
     }
-  }, [setMode, wxPreviewKey, powerPreviewKey, eventPreviewKey, badgeDismissedKey]);
+  }, [setMode, wxPreviewKey, powerPreviewKey, eventPreviewKey, holidayDisplayKey, badgeDismissedKey]);
+
+  const setHolidayDisplay = useCallback(
+    (next: HolidayDisplayMode | 'auto') => {
+      setHolidayDisplayOverride(next);
+      if (next === 'pill' || next === 'both') setBadgeDismissed(false);
+      try {
+        if (next === 'auto') sessionStorage.removeItem(holidayDisplayKey);
+        else sessionStorage.setItem(holidayDisplayKey, next);
+      } catch {
+        /* ignore */
+      }
+    },
+    [holidayDisplayKey],
+  );
+
+  const holidayDisplay: HolidayDisplayMode =
+    holidayDisplayOverride === 'auto' ? defaultHolidayDisplay : holidayDisplayOverride;
 
   const dismissBadge = useCallback(() => {
     setBadgeDismissed(true);
@@ -516,10 +558,11 @@ export function AtmosphereProvider({
       root.style.removeProperty('--wfx-glaze-op');
     }
 
-    if (enabled && activeEvents.length > 0) {
+    if (enabled && activeEvents.length > 0 && holidayDisplay !== 'off') {
       const first = activeEvents[0]!;
       root.setAttribute('data-wfx-event', first.id);
       root.setAttribute('data-wfx-events', activeEvents.map((e) => e.id).join(','));
+      root.setAttribute('data-wfx-holiday-display', holidayDisplay);
       root.style.setProperty('--wfx-event-accent', first.accent);
       root.style.setProperty('--wfx-event-glow', first.glow);
       if (activeEvents.length === 1) {
@@ -542,11 +585,12 @@ export function AtmosphereProvider({
     } else {
       root.removeAttribute('data-wfx-event');
       root.removeAttribute('data-wfx-events');
+      root.setAttribute('data-wfx-holiday-display', holidayDisplay);
       root.style.removeProperty('--wfx-event-accent');
       root.style.removeProperty('--wfx-event-glow');
       root.style.removeProperty('--wfx-event-gradient');
     }
-  }, [enabled, condition, power, surface.frostPower, surface.glazePower, surface.frostLevel, activeEvents, isDark, spectralSeed]);
+  }, [enabled, condition, power, surface.frostPower, surface.glazePower, surface.frostLevel, activeEvents, isDark, spectralSeed, holidayDisplay]);
 
   const locationName = location.name ?? 'Local Weather';
 
@@ -582,6 +626,8 @@ export function AtmosphereProvider({
       resetOverrides,
       spectralSeed,
       randomizeSpectralSeed,
+      holidayDisplay,
+      setHolidayDisplay,
       badgeDismissed,
       dismissBadge,
     }),
@@ -616,6 +662,8 @@ export function AtmosphereProvider({
       resetOverrides,
       spectralSeed,
       randomizeSpectralSeed,
+      holidayDisplay,
+      setHolidayDisplay,
       badgeDismissed,
       dismissBadge,
     ],

@@ -1,0 +1,78 @@
+name: CI and Runtime Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run linter
+        run: npm run lint
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build demo bundle
+        run: npm run build:demo
+
+      - name: Build runtime hot-load bundle
+        run: npm run build:runtime
+
+      - name: Upload runtime artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: weather-fx-runtime
+          path: |
+            dist/runtime/manifest.json
+            dist/runtime/weather-fx-runtime.js
+            dist/runtime/weather-fx-runtime.css
+            dist/runtime/weather-fx-runtime.tar.gz
+
+      - name: Publish latest-runtime release on main
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest-runtime"
+          TITLE="Weather-FX Latest Runtime"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TITLE="Weather-FX ${GITHUB_REF_NAME}"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/runtime/manifest.json \
+              dist/runtime/weather-fx-runtime.js \
+              dist/runtime/weather-fx-runtime.css \
+              dist/runtime/weather-fx-runtime.tar.gz \
+              --clobber
+          else
+            gh release create "$TAG" \
+              dist/runtime/manifest.json \
+              dist/runtime/weather-fx-runtime.js \
+              dist/runtime/weather-fx-runtime.css \
+              dist/runtime/weather-fx-runtime.tar.gz \
+              --title "$TITLE" \
+              --notes "Automated verified runtime build for commit ${GITHUB_SHA}."
+          fi

@@ -6,6 +6,7 @@ import {
   getTierLabel,
   computeOverrideSurface,
   deriveLiveWeatherAndPower,
+  isValidHolidayDisplayMode,
   detectSpecialEvents,
   parseSpecialEventParam,
   sensorFrostPower,
@@ -19,6 +20,15 @@ import {
   CurlWindField,
   type ActiveCollider,
 } from '../dist/core.js';
+import {
+  DEFAULT_UPDATE_POLICY,
+  classifySemverBump,
+  evaluateUpdateDecision,
+  isTriggerPermitted,
+  isWithinMaintenanceWindow,
+  normalizeUpdatePolicy,
+  type WeatherFxUpdatePolicy,
+} from '../dist/updater.js';
 
 describe('weatherCatalog', () => {
   it('defines all 14 weather conditions and derives live and manual states', () => {
@@ -58,6 +68,73 @@ describe('specialEvents', () => {
     assert.deepEqual(parseSpecialEventParam('hanukkah,christmas'), ['hanukkah', 'christmas']);
     assert.equal(parseSpecialEventParam('none'), 'none');
     assert.equal(parseSpecialEventParam('auto'), 'auto');
+  });
+
+  it('validates all four HolidayDisplayMode options', () => {
+    for (const mode of ['ephemeral', 'pill', 'both', 'off']) {
+      assert.equal(isValidHolidayDisplayMode(mode), true);
+    }
+    assert.equal(isValidHolidayDisplayMode('banner'), false);
+    assert.equal(isValidHolidayDisplayMode(null), false);
+  });
+});
+
+describe('updatePolicy engine', () => {
+  const baseInstalled = { version: '1.2.3', commitSha: 'aaaa1111bbbb2222' };
+  const patchRemote = { version: '1.2.4', commitSha: 'cccc3333dddd4444', prerelease: false };
+  const minorRemote = { version: '1.3.0', commitSha: 'eeee5555ffff6666', prerelease: false };
+  const majorRemote = { version: '2.0.0', commitSha: '99990000aaaa1111', prerelease: false };
+  const preRemote = { version: '1.3.1-beta.1', commitSha: '1234567890abcdef', prerelease: true };
+
+  it('evaluates off, notify, and semver auto-update permutations', () => {
+    assert.equal(
+      evaluateUpdateDecision({ ...DEFAULT_UPDATE_POLICY, enabled: false, mode: 'auto-latest' }, baseInstalled, patchRemote).shouldApply,
+      false,
+    );
+    assert.equal(
+      evaluateUpdateDecision({ ...DEFAULT_UPDATE_POLICY, mode: 'off' }, baseInstalled, patchRemote).shouldNotify,
+      false,
+    );
+    const notifyRes = evaluateUpdateDecision({ ...DEFAULT_UPDATE_POLICY, mode: 'notify' }, baseInstalled, minorRemote);
+    assert.equal(notifyRes.hasUpdate, true);
+    assert.equal(notifyRes.shouldNotify, true);
+    assert.equal(notifyRes.shouldApply, false);
+
+    assert.equal(evaluateUpdateDecision({ ...DEFAULT_UPDATE_POLICY, mode: 'auto-patch' }, baseInstalled, patchRemote).shouldApply, true);
+    assert.equal(evaluateUpdateDecision({ ...DEFAULT_UPDATE_POLICY, mode: 'auto-patch' }, baseInstalled, minorRemote).shouldApply, false);
+    assert.equal(evaluateUpdateDecision({ ...DEFAULT_UPDATE_POLICY, mode: 'auto-minor' }, baseInstalled, minorRemote).shouldApply, true);
+    assert.equal(evaluateUpdateDecision({ ...DEFAULT_UPDATE_POLICY, mode: 'auto-minor' }, baseInstalled, majorRemote).shouldApply, false);
+    assert.equal(evaluateUpdateDecision({ ...DEFAULT_UPDATE_POLICY, mode: 'auto-major' }, baseInstalled, majorRemote).shouldApply, true);
+    assert.equal(evaluateUpdateDecision({ ...DEFAULT_UPDATE_POLICY, mode: 'auto-latest' }, baseInstalled, { version: '1.2.3', commitSha: 'newcommit123456' }).shouldApply, true);
+    assert.equal(classifySemverBump('1.2.3', '1.2.4'), 'patch');
+    assert.equal(classifySemverBump('1.2.3', '1.3.0'), 'minor');
+    assert.equal(classifySemverBump('1.2.3', '2.0.0'), 'major');
+  });
+
+  it('supports pinned refs, prerelease gates, triggers, and overnight maintenance windows', () => {
+    const pinnedPolicy: WeatherFxUpdatePolicy = {
+      ...DEFAULT_UPDATE_POLICY,
+      mode: 'pinned',
+      pinnedRef: 'eeee5555',
+    };
+    assert.equal(evaluateUpdateDecision(pinnedPolicy, baseInstalled, minorRemote).shouldApply, true);
+    assert.equal(evaluateUpdateDecision(pinnedPolicy, baseInstalled, patchRemote).shouldApply, false);
+
+    assert.equal(evaluateUpdateDecision({ ...DEFAULT_UPDATE_POLICY, allowPrerelease: false }, baseInstalled, preRemote).shouldApply, false);
+    assert.equal(evaluateUpdateDecision({ ...DEFAULT_UPDATE_POLICY, allowPrerelease: true }, baseInstalled, preRemote).shouldApply, true);
+
+    assert.equal(isTriggerPermitted({ ...DEFAULT_UPDATE_POLICY, trigger: 'webhook' }, 'webhook'), true);
+    assert.equal(isTriggerPermitted({ ...DEFAULT_UPDATE_POLICY, trigger: 'webhook' }, 'poll'), false);
+    assert.equal(isTriggerPermitted({ ...DEFAULT_UPDATE_POLICY, trigger: 'manual' }, 'webhook'), false);
+    assert.equal(isTriggerPermitted({ ...DEFAULT_UPDATE_POLICY, trigger: 'manual' }, 'manual'), true);
+
+    const overnightWin = { enabled: true, startHourUtc: 22, endHourUtc: 4, daysOfWeek: [0, 1, 2, 3, 4, 5, 6] };
+    assert.equal(isWithinMaintenanceWindow(overnightWin, new Date('2026-12-08T23:30:00Z')), true);
+    assert.equal(isWithinMaintenanceWindow(overnightWin, new Date('2026-12-08T02:15:00Z')), true);
+    assert.equal(isWithinMaintenanceWindow(overnightWin, new Date('2026-12-08T14:00:00Z')), false);
+
+    const clamped = normalizeUpdatePolicy({ pollIntervalMinutes: 0, mode: 'auto-minor' });
+    assert.equal(clamped.pollIntervalMinutes, 1);
   });
 });
 

@@ -2,7 +2,7 @@
 
 Standalone client-side weather physics, FFT spectral turbulence, and WebGL optics engine with zero external runtime dependencies beyond optional React bindings. One stylesheet (`@falcontechnix/weather-fx/styles.css`) handles non-uniform procedural frost borders, thermal sensor overlays, the studio switcher, and the interactive footer basin.
 
-**Interactive Demo:** [demo/](demo/) (or deployed Pages URL `https://sworrl.github.io/weather-fx/` when Pages is enabled)
+**Interactive Demo:** [demo/](demo/)
 
 What is included:
 
@@ -12,7 +12,8 @@ What is included:
 - **Dual-canvas scroll-locked DOM surface physics ([surfacePhysics.ts](src/core/surfacePhysics.ts))**: 6 distinct hexagonal crystal habits fall onto cards, buttons, pills (`[data-wfx-pill]`), and circular dials (`[data-wfx-circle]`) using per-element `1D` FFT snow-drift profiles. Fast pointer swipes carve snow, brush droplets, scatter leaves, and snap hanging icicles into bouncing ice shards.
 - **WebGL refraction and glass shaders ([AtmosphereWebGL.tsx](src/react/AtmosphereWebGL.tsx))**: `drops` (refraction raindrops with cursor wiper clearing), `mist` (domain-warped fBm valley fog/haze), `frostglass` (`P3`/`P4` viewport-edge crystal frost melted by cursor proximity), and `solar` shaders. Skips allocating WebGL contexts on conditions that do not use one.
 - **Temperature-reactive element overlays**: `sensorFrostPower(tempF)` and `getSensorFrostStyle(tempF, isDark, seed, globalSeed)` render cold-zone frost (`-4°F` to `44°F`) with unique crystal placement per `seed` even at matching temperatures.
-- **Stacked seasonal/holiday events**: overlapping events combine palettes and header gradient underlines using 2025 to 2035 lunar/Hebrew lookup tables and DST-aware timezone checks.
+- **Stacked seasonal/holiday events**: overlapping events combine palettes and header gradient underlines using 2025 to 2035 lunar/Hebrew lookup tables and DST-aware timezone checks. Supports four display modes (`ephemeral` ambient omnipresent motifs by default, classic corner `pill`, `both`, or `off`).
+- **Auto-update policy engine and runtime bundle (`@falcontechnix/weather-fx/updater`)**: pure policy evaluator covering `off`, `notify`, `auto-patch`, `auto-minor`, `auto-major`, `auto-latest`, `pinned`, `manual`/`poll`/`webhook`/`both` triggers, maintenance windows, and SHA-256 verified hot-loadable ESM/CSS runtime bundles.
 - **Interactive footer precipitation basin ([footerBasinEngine.ts](src/core/footerBasinEngine.ts))**: shallow-water puddle simulation, FFT sastrugi snowpack with subsurface shadows, glaze ice fractures with hailstones, leaf/petal drifts, and 4 triggerable clearing rigs (snowplow with pitch suspension, triple vortex storm drains, infrared de-icer, and turbine sweeper).
 
 ## Previews
@@ -165,6 +166,19 @@ During testing or QA, append query parameters to preview any weather state immed
 
 - `?wx=snow&power=4` (any of the 14 conditions + `auto` or `off`, power `1` to `4`)
 - `?event=hanukkah,christmas&night=5` (comma-separated stacked holidays, `auto`, or `none`; `night` sets Hanukkah candles `1` to `8`)
+- `?holidayDisplay=ephemeral` (`ephemeral`, `pill`, `both`, or `off`; defaults to `ephemeral`)
+
+## Auto-Update Policy & Hot-Load Runtime
+
+`@falcontechnix/weather-fx/updater` exports policy evaluation helpers (`DEFAULT_UPDATE_POLICY`, `evaluateUpdateDecision`, `normalizeUpdatePolicy`, `isWithinMaintenanceWindow`, `fetchRuntimeManifest`, `loadRuntimeBundle`) and ships a CLI helper `weather-fx-update`.
+
+Supported update permutations:
+
+- **Modes**: `off`, `notify`, `auto-patch`, `auto-minor`, `auto-major`, `auto-latest`, `pinned` (by commit SHA or git tag)
+- **Triggers**: `manual`, `poll` (1 to 10,080 minute intervals), `webhook`, `both`
+- **Channels & Safety**: `main`, `stable`, `beta`, `custom`, prerelease toggle, SHA-256 verification against `manifest.json`, automatic rollback on failure, and UTC maintenance windows
+
+Run `npm run build:runtime` to output `dist/runtime/manifest.json`, `weather-fx-runtime.js`, `weather-fx-runtime.css`, and `weather-fx-runtime.tar.gz` (published automatically to the `latest-runtime` GitHub Release on pushes to `main`). Host React 18/19 applications attach `{ React, ReactDOM, jsxRuntime }` onto `globalThis.__WFX_HOST_REACT__` and call `loadRuntimeBundle(manifest)` to hot-swap without duplicate React runtimes.
 
 ## Local Development & Verification
 
