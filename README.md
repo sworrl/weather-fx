@@ -2,15 +2,41 @@
 
 Client-side weather and surface physics engine extracted from our production site work so other sites and apps can reuse it directly. Zero Tailwind dependency; one optional stylesheet (`@falcontechnix/weather-fx/styles.css`) handles procedural frost borders, sensor cards, the studio switcher, and the footer basin.
 
+**Live Demo:** https://sworrl.github.io/weather-fx/
+
 What is included:
 
 - **14 weather conditions x 4 power tiers (P1 to P4)**: `clear`, `frost`, `cloudy`, `fog`, `freezing_fog`, `rain`, `freezing_rain`, `sleet`, `snow`, `storm`, `hail`, `wind`, `heat`, and `haze`.
 - **Dual-canvas scroll-locked surface physics**: falling snow piles along rectangular cards, circular badges (`[data-wfx-circle]`), pill buttons (`[data-wfx-pill]`), and top bars without drifting out of place when scrolling. Includes freezing-rain icicles along curved undersides, melt drips, cascading splashes, and mouse hover/click snow clearing.
 - **WebGL refraction and atmospheric shaders**: raindrops with cursor wiper clearing on glass, domain-warped fBm valley fog/haze, and solar/heat shimmer. Skips allocating WebGL contexts on conditions that do not use one.
 - **Procedural 2x DPI frost and glaze textures**: deterministic hexagonal crystal corners, snow cornices, and icicles bound to `--wfx-*` CSS custom properties.
-- **Temperature-reactive element frost**: `sensorFrostPower(tempF)` and `getSensorFrostStyle(tempF, isDark)` add cold-room/sensor overlays independent of outdoor weather (`-4°F` to `45°F`).
+- **Temperature-reactive element frost**: `sensorFrostPower(tempF)` and `getSensorFrostStyle(tempF, isDark)` add cold-room/sensor overlays independent of outdoor weather (`-4°F` to `44°F`).
 - **Stacked seasonal/holiday events**: overlaps combine palettes and header accents cleanly (for example Hanukkah + Christmas in overlapping years), using 2025 to 2035 lunar/Hebrew lookup tables and US DST-aware timezone checks.
-- **Interactive footer precipitation basin**: shallow-water puddle simulation, windblown snowpack, glaze ice cracks with hailstones, leaf/petal drifts, and 4 triggerable clearing animations (snowplow with salt spreader, triple vortex storm drains, infrared de-icer drum, turbine sweeper).
+- **Interactive footer precipitation basin**: shallow-water puddle simulation, windblown snowpack, glaze ice fractures with hailstones, leaf/petal drifts, and 4 triggerable clearing animations (snowplow with salt spreader, triple vortex storm drains, infrared de-icer drum, turbine sweeper).
+
+## Previews
+
+All screenshots below are generated directly from the demo app using `npm run screenshots`.
+
+### Heavy Snow + Stacked Holidays (`?wx=snow&power=3&event=hanukkah,christmas`)
+
+![Heavy snow accumulation across circular emblem, pills, buttons, cards, and stacked Hanukkah and Christmas controls](docs/screenshots/hero-snow-holidays.png)
+
+### Freezing Rain + Curved Glaze Icicles (`?wx=freezing_rain&power=3&event=none`)
+
+![Freezing rain WebGL window drops with procedural underside icicles and melt droplets along rounded UI elements](docs/screenshots/freezing-rain-icicles.png)
+
+### Temperature-Reactive Sensor Overlays (`-4°F` to `68°F`)
+
+![Five cold-storage sensor cards showing automatic P4 Deep Freeze down to un-frosted ambient overlays](docs/screenshots/sensor-frost-cards.png)
+
+### Footer Basin: Mechanical Snowplow Clearing (`?wx=snow&power=3`)
+
+![Animated plow truck clearing accumulated footer snowpack with salt spreader and rooster-tail snow spray](docs/screenshots/footer-snowplow.png)
+
+### Footer Basin: Triple Vortex Storm Drains (`?wx=rain&power=3`)
+
+![Shallow-water rain basin draining down through three lit storm grates with spinning funnel vortices](docs/screenshots/footer-storm-drains.png)
 
 ## Install
 
@@ -48,6 +74,8 @@ export function App() {
         name: 'Pittsburgh, PA',
         timeZone: 'America/New_York',
       }}
+      defaultWx="auto"
+      defaultPower="auto"
     >
       <AtmosphereWebGL />
       <AtmosphereLayer />
@@ -79,6 +107,8 @@ export function App() {
   );
 }
 ```
+
+You can pass `defaultWx` (any condition, `'auto'`, or `'off'`) and `defaultPower` (`1 | 2 | 3 | 4 | 'auto'`) to `<AtmosphereProvider>` to control the initial fallback state when no query parameter or session override is present.
 
 ### Temperature-Reactive Cards
 
@@ -142,9 +172,10 @@ npm test
 npm run lint
 npm run build
 npm run dev
+npm run screenshots
 ```
 
-`npm test` builds `./dist` and runs unit tests in [tests/weather.test.ts](tests/weather.test.ts). `npm run dev` starts the interactive showcase app in [demo/](demo/).
+`npm test` builds `./dist` and runs unit tests in [tests/weather.test.ts](tests/weather.test.ts). `npm run dev` starts the interactive showcase app in [demo/](demo/). Run `npm run screenshots` to rebuild `demo-dist/` and refresh all 5 PNGs under [docs/screenshots/](docs/screenshots/) whenever a visual effect changes.
 
 ## License
 

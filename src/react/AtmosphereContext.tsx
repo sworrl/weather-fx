@@ -86,6 +86,10 @@ export interface AtmosphereProviderProps {
   storagePrefix?: string | undefined;
   /** Initial enablement mode when no URL/storage override exists. Default: 'auto'. */
   defaultMode?: 'auto' | 'off' | undefined;
+  /** Default weather override when neither query params nor session storage exist. Default: 'auto'. */
+  defaultWx?: WeatherOverride | undefined;
+  /** Default power level when neither query params nor session storage exist. Default: 'auto'. */
+  defaultPower?: PowerLevel | 'auto' | undefined;
   /** Disable remote Open-Meteo polling (useful for offline demos or tests). */
   disableRemoteWeather?: boolean | undefined;
 }
@@ -149,6 +153,8 @@ export function AtmosphereProvider({
   proxyUrl,
   storagePrefix = 'wfx',
   defaultMode = 'auto',
+  defaultWx = 'auto',
+  defaultPower = 'auto',
   disableRemoteWeather = false,
 }: AtmosphereProviderProps) {
   const modeKey = `${storagePrefix}-atmosphere-mode`;
@@ -181,7 +187,7 @@ export function AtmosphereProvider({
     } catch {
       /* ignore */
     }
-    return 'auto';
+    return defaultWx;
   });
 
   const [powerOverride, setPowerOverrideState] = useState<PowerLevel | 'auto'>(() => {
@@ -194,7 +200,7 @@ export function AtmosphereProvider({
     } catch {
       /* ignore */
     }
-    return 'auto';
+    return defaultPower;
   });
 
   const [eventOverrides, setEventOverridesState] = useState<SpecialEventId[] | 'auto' | 'none'>(() => {

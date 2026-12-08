@@ -474,7 +474,7 @@ html[data-wfx-event] [data-wfx-header]::after {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: 12px;
+  top: 10px;
   z-index: 20;
   display: flex;
   justify-content: center;

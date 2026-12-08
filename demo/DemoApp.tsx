@@ -109,7 +109,24 @@ function DemoContent() {
             {activeEvents.length > 0 ? ` · ${activeEvents.map((e) => e.shortLabel).join(' + ')}` : ''}
           </span>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <a
+            href="https://github.com/sworrl/weather-fx"
+            target="_blank"
+            rel="noreferrer"
+            style={{
+              padding: '7px 14px',
+              borderRadius: 9999,
+              border: `1px solid ${cardBorder}`,
+              background: isDark ? 'rgba(255,255,255,0.06)' : '#ffffff',
+              color: isDark ? '#f8fafc' : '#0f172a',
+              fontWeight: 600,
+              fontSize: 12,
+              textDecoration: 'none',
+            }}
+          >
+            GitHub
+          </a>
           <button
             type="button"
             onClick={toggleTheme}
@@ -382,7 +399,7 @@ function DemoContent() {
         </section>
 
         {/* Temperature-Reactive Sensor Tiles */}
-        <section style={{ marginBottom: 48 }}>
+        <section id="sensor-section" style={{ marginBottom: 48 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12, marginBottom: 14 }}>
             <h2 style={{ margin: 0, fontSize: 18 }}>Temperature-Reactive Sensor Overlays</h2>
             <label style={{ fontSize: 12, color: mutedText, display: 'inline-flex', alignItems: 'center', gap: 8 }}>
@@ -478,7 +495,8 @@ export function DemoApp() {
   return (
     <AtmosphereProvider
       location={{ lat: 40.4406, lon: -79.9959, name: 'Pittsburgh, PA', timeZone: 'America/New_York' }}
-      disableRemoteWeather
+      defaultWx="snow"
+      defaultPower={3}
     >
       <AtmosphereWebGL />
       <AtmosphereLayer locationLabel="Pittsburgh, PA" />
