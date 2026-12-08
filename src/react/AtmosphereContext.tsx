@@ -8,6 +8,10 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  computeHumidityAtmosphere,
+  type HumidityAtmosphere,
+} from '../core/atmosphericPhysics';
+import {
   applyProceduralSurfaceAssets,
   type PowerLevel,
   type SurfaceMode,
@@ -28,6 +32,7 @@ import {
   detectSpecialEvents,
   isValidHolidayDisplayMode,
   parseSpecialEventParam,
+  type HolidayCategory,
   type HolidayDisplayMode,
   type SpecialEventId,
   type SpecialEventInfo,
@@ -63,6 +68,10 @@ export interface AtmosphereContextValue {
   frostPower: 0 | PowerLevel;
   glazePower: 0 | PowerLevel;
   frost: FrostState;
+  humidityPct: number;
+  humidity: HumidityAtmosphere;
+  humidityOverride: number | 'auto';
+  setHumidityOverride: (next: number | 'auto') => void;
   specialEvent: SpecialEventInfo | null;
   activeEvents: SpecialEventInfo[];
   grad: { a: string; b: string; accent: string };
@@ -89,6 +98,7 @@ export interface AtmosphereContextValue {
   setHolidayDisplay: (next: HolidayDisplayMode | 'auto') => void;
   badgeDismissed: boolean;
   dismissBadge: () => void;
+  commercialLicenseKey?: string | undefined;
 }
 
 export interface AtmosphereProviderProps {
@@ -107,10 +117,14 @@ export interface AtmosphereProviderProps {
   defaultPower?: PowerLevel | 'auto' | undefined;
   /** How active holidays render by default. Default: 'ephemeral'. */
   defaultHolidayDisplay?: HolidayDisplayMode | undefined;
+  /** Restrict automatic holiday calendar detection to specific categories (all enabled by default). */
+  holidayCategories?: readonly HolidayCategory[] | undefined;
   /** Allow winter holidays to add trace frost when available & temp <= 48F. Default: false. */
   holidayWintryBoost?: boolean | undefined;
   /** Disable remote Open-Meteo polling (useful for offline demos or tests). */
   disableRemoteWeather?: boolean | undefined;
+  /** Optional Falcon Technix commercial dual-license key for white-label footer configuration. */
+  commercialLicenseKey?: string | undefined;
 }
 
 const DEFAULT_LOCATION: WeatherLocationConfig = {
@@ -140,16 +154,26 @@ function parseIntensityValue(raw: string | null): number | 'auto' | null {
   return Math.max(0.05, Math.min(1, Number(normalized.toFixed(3))));
 }
 
+function parseHumidityValue(raw: string | null): number | 'auto' | null {
+  if (!raw) return null;
+  const s = raw.toLowerCase().trim();
+  if (s === 'auto') return 'auto';
+  const n = Number(s);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(20, Math.min(100, Math.round(n)));
+}
+
 function readQueryParams(): {
   wx: WeatherOverride | null;
   power: PowerLevel | 'auto' | null;
   intensity: number | 'auto' | null;
+  humidity: number | 'auto' | null;
   event: SpecialEventId[] | 'auto' | 'none' | null;
   holidayDisplay: HolidayDisplayMode | null;
   night: number | undefined;
 } {
   if (typeof window === 'undefined') {
-    return { wx: null, power: null, intensity: null, event: null, holidayDisplay: null, night: undefined };
+    return { wx: null, power: null, intensity: null, humidity: null, event: null, holidayDisplay: null, night: undefined };
   }
   const sp = new URLSearchParams(window.location.search);
 
@@ -165,6 +189,7 @@ function readQueryParams(): {
 
   const power = parsePowerValue(sp.get('power') ?? sp.get('level'));
   const intensity = parseIntensityValue(sp.get('intensity'));
+  const humidity = parseHumidityValue(sp.get('rh') ?? sp.get('humidity'));
   const event = parseSpecialEventParam(sp.get('event'));
 
   let night: number | undefined;
@@ -179,7 +204,7 @@ function readQueryParams(): {
   const rawHolidayDisplay = sp.get('holidayDisplay')?.toLowerCase().trim() ?? sp.get('holiday')?.toLowerCase().trim();
   const holidayDisplay = isValidHolidayDisplayMode(rawHolidayDisplay) ? rawHolidayDisplay : null;
 
-  return { wx, power, intensity, event, holidayDisplay, night };
+  return { wx, power, intensity, humidity, event, holidayDisplay, night };
 }
 
 export function AtmosphereProvider({
@@ -191,13 +216,16 @@ export function AtmosphereProvider({
   defaultWx = 'auto',
   defaultPower = 'auto',
   defaultHolidayDisplay = 'ephemeral',
+  holidayCategories,
   holidayWintryBoost = false,
   disableRemoteWeather = false,
+  commercialLicenseKey,
 }: AtmosphereProviderProps) {
   const modeKey = `${storagePrefix}-atmosphere-mode`;
   const wxPreviewKey = `${storagePrefix}-atmosphere-wx`;
   const powerPreviewKey = `${storagePrefix}-atmosphere-power`;
   const intensityPreviewKey = `${storagePrefix}-atmosphere-intensity`;
+  const rhPreviewKey = `${storagePrefix}-atmosphere-rh`;
   const eventPreviewKey = `${storagePrefix}-atmosphere-event`;
   const holidayDisplayKey = `${storagePrefix}-holiday-display`;
   const badgeDismissedKey = `${storagePrefix}-event-badge-dismissed`;
@@ -260,6 +288,17 @@ export function AtmosphereProvider({
     if (q.intensity != null) return q.intensity;
     try {
       const saved = parseIntensityValue(sessionStorage.getItem(intensityPreviewKey));
+      if (saved != null) return saved;
+    } catch {
+      /* ignore */
+    }
+    return 'auto';
+  });
+  const [humidityOverride, setHumidityOverrideState] = useState<number | 'auto'>(() => {
+    const q = readQueryParams();
+    if (q.humidity != null) return q.humidity;
+    try {
+      const saved = parseHumidityValue(sessionStorage.getItem(rhPreviewKey));
       if (saved != null) return saved;
     } catch {
       /* ignore */
@@ -418,11 +457,27 @@ export function AtmosphereProvider({
     [setMode, intensityPreviewKey],
   );
 
+  const setHumidityOverride = useCallback(
+    (next: number | 'auto') => {
+      setMode('auto');
+      const val = next === 'auto' ? 'auto' : Math.max(20, Math.min(100, Math.round(next)));
+      setHumidityOverrideState(val);
+      try {
+        if (val === 'auto') sessionStorage.removeItem(rhPreviewKey);
+        else sessionStorage.setItem(rhPreviewKey, String(val));
+      } catch {
+        /* ignore */
+      }
+    },
+    [setMode, rhPreviewKey],
+  );
+
   const resetOverrides = useCallback(() => {
     setMode('auto');
     setWxOverrideState('auto');
     setPowerOverrideState('auto');
     setIntensityOverrideState('auto');
+    setHumidityOverrideState('auto');
     setEventOverridesState('auto');
     setHolidayDisplayOverride('auto');
     setBadgeDismissed(false);
@@ -430,13 +485,14 @@ export function AtmosphereProvider({
       sessionStorage.removeItem(wxPreviewKey);
       sessionStorage.removeItem(powerPreviewKey);
       sessionStorage.removeItem(intensityPreviewKey);
+      sessionStorage.removeItem(rhPreviewKey);
       sessionStorage.removeItem(eventPreviewKey);
       sessionStorage.removeItem(holidayDisplayKey);
       sessionStorage.removeItem(badgeDismissedKey);
     } catch {
       /* ignore */
     }
-  }, [setMode, wxPreviewKey, powerPreviewKey, intensityPreviewKey, eventPreviewKey, holidayDisplayKey, badgeDismissedKey]);
+  }, [setMode, wxPreviewKey, powerPreviewKey, intensityPreviewKey, rhPreviewKey, eventPreviewKey, holidayDisplayKey, badgeDismissedKey]);
 
   const setHolidayDisplay = useCallback(
     (next: HolidayDisplayMode | 'auto') => {
@@ -470,8 +526,14 @@ export function AtmosphereProvider({
 
   const activeEvents = useMemo(() => {
     if (!enabled) return [];
-    return detectSpecialEvents(now, eventOverrides, nightOverride, location.timeZone);
-  }, [enabled, now, eventOverrides, nightOverride, location.timeZone]);
+    return detectSpecialEvents(
+      now,
+      eventOverrides,
+      nightOverride,
+      location.timeZone,
+      holidayCategories ? { categories: holidayCategories } : undefined,
+    );
+  }, [enabled, now, eventOverrides, nightOverride, location.timeZone, holidayCategories]);
 
   const specialEvent = activeEvents[0] ?? null;
 
@@ -577,6 +639,59 @@ export function AtmosphereProvider({
     };
   }, [enabled, surface.frostPower, surface.frostLevel, tierLabel, condition, power, weather.windMph]);
 
+  const effectiveTempF = useMemo(() => {
+    if (wxOverride === 'auto' && weather.available && typeof weather.tempF === 'number') {
+      return weather.tempF;
+    }
+    if (condition === 'snow' || condition === 'freezing_rain' || condition === 'sleet') {
+      return 31 - intensity * 26;
+    }
+    if (condition === 'frost' || condition === 'freezing_fog') {
+      return 44 - intensity * 52;
+    }
+    if (condition === 'heat') {
+      return 84 + intensity * 22;
+    }
+    return 57;
+  }, [wxOverride, weather.available, weather.tempF, condition, intensity]);
+
+  const humidityPct: number = useMemo(() => {
+    if (humidityOverride !== 'auto') return humidityOverride;
+    if (wxOverride === 'auto' && weather.available && typeof weather.humidity === 'number') {
+      return Math.max(5, Math.min(100, Math.round(weather.humidity)));
+    }
+    switch (condition) {
+      case 'fog':
+        return 95;
+      case 'freezing_fog':
+        return 94;
+      case 'freezing_rain':
+      case 'rain':
+        return 90;
+      case 'storm':
+      case 'hail':
+        return 89;
+      case 'snow':
+      case 'sleet':
+        return 84;
+      case 'frost':
+        return 82;
+      case 'heat':
+        return 76;
+      case 'haze':
+        return 74;
+      case 'cloudy':
+        return 68;
+      default:
+        return 52;
+    }
+  }, [humidityOverride, wxOverride, weather.available, weather.humidity, condition]);
+
+  const humidity: HumidityAtmosphere = useMemo(
+    () => computeHumidityAtmosphere(effectiveTempF, humidityPct, frost.windMph),
+    [effectiveTempF, humidityPct, frost.windMph],
+  );
+
   const wxKind = useMemo(() => conditionToKind(condition), [condition]);
 
   const grad = useMemo(
@@ -635,6 +750,14 @@ export function AtmosphereProvider({
       root.style.removeProperty('--wfx-glaze-op');
     }
 
+    if (enabled && surface.frostPower === 0 && humidity.condensationIndex >= 0.14) {
+      root.setAttribute('data-wfx-humidity', humidity.regime);
+      root.style.setProperty('--wfx-humidity-op', (0.14 + humidity.condensationIndex * 0.44).toFixed(3));
+    } else {
+      root.removeAttribute('data-wfx-humidity');
+      root.style.removeProperty('--wfx-humidity-op');
+    }
+
     if (enabled && activeEvents.length > 0 && holidayDisplay !== 'off') {
       const first = activeEvents[0]!;
       root.setAttribute('data-wfx-event', first.id);
@@ -667,7 +790,7 @@ export function AtmosphereProvider({
       root.style.removeProperty('--wfx-event-glow');
       root.style.removeProperty('--wfx-event-gradient');
     }
-  }, [enabled, condition, power, intensity, rarity, surface.frostPower, surface.glazePower, surface.frostLevel, activeEvents, isDark, spectralSeed, holidayDisplay]);
+  }, [enabled, condition, power, intensity, rarity, surface.frostPower, surface.glazePower, surface.frostLevel, humidity.regime, humidity.condensationIndex, activeEvents, isDark, spectralSeed, holidayDisplay]);
 
   const locationName = location.name ?? 'Local Weather';
 
@@ -687,6 +810,10 @@ export function AtmosphereProvider({
       frostPower: surface.frostPower,
       glazePower: surface.glazePower,
       frost,
+      humidityPct,
+      humidity,
+      humidityOverride,
+      setHumidityOverride,
       specialEvent,
       activeEvents,
       grad,
@@ -713,6 +840,7 @@ export function AtmosphereProvider({
       setHolidayDisplay,
       badgeDismissed,
       dismissBadge,
+      commercialLicenseKey,
     }),
     [
       now,
@@ -729,6 +857,10 @@ export function AtmosphereProvider({
       surface.frostPower,
       surface.glazePower,
       frost,
+      humidityPct,
+      humidity,
+      humidityOverride,
+      setHumidityOverride,
       specialEvent,
       activeEvents,
       grad,
@@ -755,6 +887,7 @@ export function AtmosphereProvider({
       setHolidayDisplay,
       badgeDismissed,
       dismissBadge,
+      commercialLicenseKey,
     ],
   );
 

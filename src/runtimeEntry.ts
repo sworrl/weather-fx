@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 export * from './index';
 
 declare const __WFX_VERSION__: string;

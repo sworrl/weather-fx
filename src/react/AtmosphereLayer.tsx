@@ -19,7 +19,9 @@ import { CurlWindField } from '../core/spectralNoise';
 import {
   EVENT_CATALOG,
   HOLIDAY_DISPLAY_MODES,
+  type HolidayCategory,
   type HolidayDisplayMode,
+  type HolidayMotifKind,
   type SpecialEventId,
   type SpecialEventInfo,
 } from '../core/specialEvents';
@@ -29,6 +31,7 @@ import {
   type SurfaceColliderOptions,
 } from '../core/surfacePhysics';
 import { WEATHER_CATALOG, type WeatherCondition, type WeatherRarity } from '../core/weatherCatalog';
+import { AttributionFooter } from './AttributionFooter';
 
 export interface AtmosphereTelemetry {
   fps: number;
@@ -45,6 +48,12 @@ export interface AtmosphereTelemetry {
   frostPointF: number;
   sloughEvents: number;
   medianDropMm: number;
+  humidityPct: number;
+  dewPointF: number;
+  dewDepressionF: number;
+  kohlerGrowthFactor: number;
+  condensationIndex: number;
+  humidityRegimeLabel: string;
 }
 
 export interface AtmosphereLayerProps {
@@ -149,10 +158,35 @@ type FireworkBurst = {
   color: string;
 };
 
+type HumidityWisp = {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  rx: number;
+  ry: number;
+  phase: number;
+  alpha: number;
+};
+
+type EdgeDewBead = {
+  xFrac: number;
+  topOffset: number;
+  colliderIdx: number;
+  r: number;
+  maxR: number;
+  dripY: number;
+  creepSpeed: number;
+  phase: number;
+};
+
 type EphemeralZone = 'top-left' | 'top-right' | 'left-gutter' | 'right-gutter' | 'upper-band';
 
 type EphemeralMotif = {
   eventId: SpecialEventId;
+  motif: HolidayMotifKind;
+  accent: string;
+  sparkRgb: readonly [string, string, string];
   night?: number | undefined;
   zone: EphemeralZone;
   x: number;
@@ -166,18 +200,6 @@ type EphemeralMotif = {
   life: number;
   peakAlpha: number;
   phase: number;
-};
-
-const EVENT_COLORS: Record<SpecialEventId, [string, string, string]> = {
-  hanukkah: ['56,189,248', '224,242,254', '251,191,36'],
-  christmas: ['251,191,36', '52,211,153', '244,63,94'],
-  newyear: ['253,230,138', '248,250,252', '212,167,70'],
-  lunar: ['239,68,68', '251,191,36', '253,230,138'],
-  valentine: ['251,113,133', '244,114,182', '253,230,138'],
-  stpatricks: ['52,211,153', '16,185,129', '212,167,70'],
-  july4: ['96,165,250', '248,250,252', '248,113,113'],
-  halloween: ['249,115,22', '167,139,250', '251,191,36'],
-  thanksgiving: ['245,158,11', '217,119,6', '253,230,138'],
 };
 
 function buildSnowSpriteAtlas(): HTMLCanvasElement[] {
@@ -427,7 +449,7 @@ function WeatherGlyphSvg({ condition }: { condition: WeatherCondition }) {
 
 function EventEmblemSvg({ event }: { event: SpecialEventInfo }) {
   if (event.id === 'hanukkah') return <MenorahSvg night={event.night} />;
-  if (event.id === 'christmas') {
+  if (event.motif === 'tree_star') {
     return (
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden style={{ flexShrink: 0 }}>
         <path
@@ -441,7 +463,7 @@ function EventEmblemSvg({ event }: { event: SpecialEventInfo }) {
       </svg>
     );
   }
-  if (event.id === 'newyear' || event.id === 'july4') {
+  if (event.motif === 'firework_burst' || event.motif === 'tricolor_spark' || event.motif === 'bonfire_ember') {
     return (
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden style={{ flexShrink: 0 }}>
         <path
@@ -454,26 +476,46 @@ function EventEmblemSvg({ event }: { event: SpecialEventInfo }) {
       </svg>
     );
   }
-  if (event.id === 'halloween') {
+  if (event.motif === 'pumpkin' || event.motif === 'crescent_star') {
     return (
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden style={{ flexShrink: 0 }}>
         <path
           d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5Z"
           fill="#fbbf24"
-          stroke="#f97316"
-          strokeWidth="1.5"
+          stroke={event.accent}
+          strokeWidth="1.4"
           strokeLinejoin="round"
         />
       </svg>
     );
   }
-  if (event.id === 'valentine') {
+  if (event.motif === 'heart') {
     return (
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden style={{ flexShrink: 0 }}>
         <path
           d="M12 20.5s-7-4.5-8.8-9.2C1.9 7.8 4.4 4.5 7.8 4.5c2 0 3.4 1.1 4.2 2.4.8-1.3 2.2-2.4 4.2-2.4 3.4 0 5.9 3.3 4.6 6.8-1.8 4.7-8.8 9.2-8.8 9.2Z"
           fill="#fb7185"
         />
+      </svg>
+    );
+  }
+  if (event.motif === 'diya_lamp' || event.motif === 'candle_flame' || event.motif === 'kinara') {
+    return (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden style={{ flexShrink: 0 }}>
+        <path d="M12 4C12 4 15 7.6 15 9.8A3 3 0 1 1 9 9.8C9 7.6 12 4 12 4Z" fill="#fde68a" />
+        <path d="M6 14.5C6 17.5 8.7 19.5 12 19.5S18 17.5 18 14.5H6Z" fill={event.accent} />
+      </svg>
+    );
+  }
+  if (event.motif === 'earth_leaf' || event.motif === 'clover' || event.motif === 'maple_leaf' || event.motif === 'autumn_leaf') {
+    return (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden style={{ flexShrink: 0 }}>
+        <path
+          d="M12 3C7.5 6.5 6 10.5 6 13.5A6 6 0 0 0 18 13.5C18 10.5 16.5 6.5 12 3Z"
+          fill={event.accent}
+          fillOpacity="0.88"
+        />
+        <path d="M12 8v12" stroke="#fde68a" strokeWidth="1.4" strokeLinecap="round" />
       </svg>
     );
   }
@@ -521,6 +563,9 @@ function buildEphemeralMotif(
   const life = 7.5 + Math.random() * 5.5;
   return {
     eventId: ev.id,
+    motif: ev.motif,
+    accent: ev.accent,
+    sparkRgb: ev.sparkRgb,
     night: ev.night,
     zone,
     x,
@@ -556,7 +601,7 @@ function drawEphemeralMotif(
 
   const flicker = 0.85 + 0.15 * Math.sin(timeSec * 5.4 + m.phase);
 
-  if (m.eventId === 'hanukkah') {
+  if (m.motif === 'menorah' || m.eventId === 'hanukkah') {
     const lit = Math.max(1, Math.min(8, m.night ?? 4));
     const aura = ctx.createRadialGradient(0, -6, 2, 0, -6, 36);
     aura.addColorStop(0, 'rgba(56, 189, 248, 0.34)');
@@ -605,7 +650,6 @@ function drawEphemeralMotif(
       drawFlame(branchXs[i]!, -3.2, 0.9);
     }
 
-    // Subtle 6-point sapphire star glint nearby
     ctx.strokeStyle = 'rgba(125, 211, 252, 0.7)';
     ctx.lineWidth = 1.0;
     ctx.beginPath();
@@ -620,7 +664,7 @@ function drawEphemeralMotif(
       ctx.closePath();
     }
     ctx.stroke();
-  } else if (m.eventId === 'christmas') {
+  } else if (m.motif === 'tree_star') {
     const aura = ctx.createRadialGradient(0, 0, 2, 0, 0, 34);
     aura.addColorStop(0, 'rgba(253, 224, 71, 0.36)');
     aura.addColorStop(0.5, 'rgba(52, 211, 153, 0.16)');
@@ -630,7 +674,6 @@ function drawEphemeralMotif(
     ctx.arc(0, 0, 34, 0, Math.PI * 2);
     ctx.fill();
 
-    // 8-point filigree star + evergreen bough
     ctx.strokeStyle = '#fde68a';
     ctx.lineWidth = 1.4 * flicker;
     for (let i = 0; i < 4; i++) {
@@ -649,29 +692,25 @@ function drawEphemeralMotif(
     ctx.beginPath();
     ctx.arc(9, 10, 2.8, 0, Math.PI * 2);
     ctx.fill();
-  } else if (m.eventId === 'newyear' || m.eventId === 'july4') {
-    const isJ4 = m.eventId === 'july4';
+  } else if (
+    m.motif === 'firework_burst' ||
+    m.motif === 'tricolor_spark' ||
+    m.motif === 'bonfire_ember' ||
+    m.motif === 'patriotic_star'
+  ) {
     const rays = 12;
     const spread = 10 + Math.sin(progress * Math.PI) * 14;
     for (let r = 0; r < rays; r++) {
       const a = (r / rays) * Math.PI * 2 + m.phase * 0.25;
-      const col = isJ4
-        ? r % 3 === 0
-          ? 'rgba(96, 165, 250, 0.9)'
-          : r % 3 === 1
-            ? 'rgba(248, 250, 252, 0.92)'
-            : 'rgba(248, 113, 113, 0.9)'
-        : r % 2 === 0
-          ? 'rgba(253, 230, 138, 0.92)'
-          : 'rgba(248, 250, 252, 0.86)';
+      const col = `rgba(${m.sparkRgb[r % m.sparkRgb.length]!}, 0.9)`;
       ctx.strokeStyle = col;
-      ctx.lineWidth = 1.25;
+      ctx.lineWidth = 1.3;
       ctx.beginPath();
       ctx.moveTo(Math.cos(a) * 3, Math.sin(a) * 3);
       ctx.lineTo(Math.cos(a) * spread, Math.sin(a) * spread);
       ctx.stroke();
     }
-  } else if (m.eventId === 'halloween') {
+  } else if (m.motif === 'pumpkin') {
     const aura = ctx.createRadialGradient(0, 0, 2, 0, 0, 30);
     aura.addColorStop(0, 'rgba(249, 115, 22, 0.34)');
     aura.addColorStop(0.6, 'rgba(167, 139, 250, 0.14)');
@@ -688,7 +727,21 @@ function drawEphemeralMotif(
     ctx.beginPath();
     ctx.arc(4.5, -3, 9.5, 0, Math.PI * 2);
     ctx.fill();
-  } else if (m.eventId === 'valentine') {
+  } else if (m.motif === 'crescent_star') {
+    ctx.fillStyle = `rgba(${m.sparkRgb[0]}, 0.85)`;
+    ctx.beginPath();
+    ctx.arc(0, 0, 10.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.beginPath();
+    ctx.arc(4.5, -2.5, 9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = `rgba(${m.sparkRgb[2]}, 0.95)`;
+    ctx.beginPath();
+    ctx.arc(6.5, -5.5, 2.3, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (m.motif === 'heart') {
     const g = ctx.createRadialGradient(0, 0, 2, 0, 0, 28);
     g.addColorStop(0, 'rgba(251, 113, 133, 0.36)');
     g.addColorStop(1, 'rgba(251, 113, 133, 0)');
@@ -702,7 +755,7 @@ function drawEphemeralMotif(
     ctx.bezierCurveTo(-13, 1, -13, -10, 0, -4);
     ctx.bezierCurveTo(13, -10, 13, 1, 0, 9);
     ctx.fill();
-  } else if (m.eventId === 'stpatricks') {
+  } else if (m.motif === 'clover') {
     ctx.fillStyle = 'rgba(52, 211, 153, 0.72)';
     for (let k = 0; k < 4; k++) {
       const a = (k * Math.PI) / 2 + Math.PI / 4;
@@ -716,7 +769,7 @@ function drawEphemeralMotif(
     ctx.moveTo(0, 2);
     ctx.quadraticCurveTo(2, 12, 6, 15);
     ctx.stroke();
-  } else if (m.eventId === 'lunar') {
+  } else if (m.motif === 'lantern') {
     const aura = ctx.createRadialGradient(0, 0, 2, 0, 0, 32);
     aura.addColorStop(0, 'rgba(239, 68, 68, 0.36)');
     aura.addColorStop(0.6, 'rgba(251, 191, 36, 0.16)');
@@ -736,13 +789,62 @@ function drawEphemeralMotif(
     ctx.moveTo(0, 12);
     ctx.lineTo(0, 19);
     ctx.stroke();
+  } else if (m.motif === 'diya_lamp' || m.motif === 'candle_flame' || m.motif === 'kinara') {
+    const aura = ctx.createRadialGradient(0, -4, 2, 0, -4, 30);
+    aura.addColorStop(0, `rgba(${m.sparkRgb[1]}, 0.36)`);
+    aura.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, -4, 30, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = `rgba(${m.sparkRgb[0]}, 0.88)`;
+    ctx.beginPath();
+    ctx.ellipse(0, 6, 10, 4.5, 0, 0, Math.PI);
+    ctx.fill();
+    ctx.fillStyle = `rgba(${m.sparkRgb[1]}, ${0.92 * flicker})`;
+    ctx.beginPath();
+    ctx.ellipse(0, -4, 3, 6 * flicker, 0, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (m.motif === 'sun_equinox' || m.motif === 'solstice_rays' || m.motif === 'crown_star') {
+    const aura = ctx.createRadialGradient(0, 0, 2, 0, 0, 30);
+    aura.addColorStop(0, `rgba(${m.sparkRgb[0]}, 0.34)`);
+    aura.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, 0, 30, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = `rgba(${m.sparkRgb[0]}, 0.86)`;
+    ctx.beginPath();
+    ctx.arc(0, 0, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = `rgba(${m.sparkRgb[1]}, 0.82)`;
+    ctx.lineWidth = 1.2;
+    for (let k = 0; k < 8; k++) {
+      const a = (k / 8) * Math.PI * 2 + timeSec * 0.25;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * 8, Math.sin(a) * 8);
+      ctx.lineTo(Math.cos(a) * 14, Math.sin(a) * 14);
+      ctx.stroke();
+    }
+  } else if (m.motif === 'holi_powder' || m.motif === 'lotus_blossom' || m.motif === 'spring_blossom' || m.motif === 'marigold_petal') {
+    for (let k = 0; k < 6; k++) {
+      const a = (k / 6) * Math.PI * 2 + m.phase * 0.3;
+      ctx.fillStyle = `rgba(${m.sparkRgb[k % m.sparkRgb.length]!}, 0.72)`;
+      ctx.beginPath();
+      ctx.ellipse(Math.cos(a) * 7, Math.sin(a) * 7, 5.5, 3.2, a, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = `rgba(${m.sparkRgb[1]}, 0.9)`;
+    ctx.beginPath();
+    ctx.arc(0, 0, 3.2, 0, Math.PI * 2);
+    ctx.fill();
   } else {
-    // thanksgiving: warm copper leaf glow
-    ctx.fillStyle = 'rgba(245, 158, 11, 0.82)';
+    // autumn_leaf / earth_leaf / maple_leaf / poppy_wreath / olive_dove
+    ctx.fillStyle = `rgba(${m.sparkRgb[0]}, 0.82)`;
     ctx.beginPath();
     ctx.ellipse(0, 0, 12, 5.5, 0.3, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = 'rgba(253, 230, 138, 0.78)';
+    ctx.strokeStyle = `rgba(${m.sparkRgb[1]}, 0.78)`;
     ctx.lineWidth = 1.1;
     ctx.beginPath();
     ctx.moveTo(-10, -3);
@@ -762,6 +864,14 @@ const HOLIDAY_MODE_LABELS: Record<HolidayDisplayMode, string> = {
   off: 'Off',
 };
 
+const HOLIDAY_FILTER_TABS: { id: 'all' | HolidayCategory; label: string }[] = [
+  { id: 'all', label: 'All (60)' },
+  { id: 'us_federal', label: 'U.S. Fed' },
+  { id: 'cultural_seasonal', label: 'Cultural' },
+  { id: 'world_religious', label: 'World' },
+  { id: 'international', label: 'Intl' },
+];
+
 export function AtmosphereLayer({
   colliderOptions,
   locationLabel,
@@ -780,6 +890,10 @@ export function AtmosphereLayer({
     tierLabel,
     frostPower,
     frost,
+    humidityPct,
+    humidity,
+    humidityOverride,
+    setHumidityOverride,
     activeEvents,
     enabled,
     wxOverride,
@@ -799,6 +913,7 @@ export function AtmosphereLayer({
     setHolidayDisplay,
     badgeDismissed,
     dismissBadge,
+    commercialLicenseKey,
   } = useAtmosphere();
 
   const isDarkTheme = useIsDark();
@@ -808,6 +923,7 @@ export function AtmosphereLayer({
   const physicsRef = useRef<SurfacePhysicsEngine | null>(null);
   const telemetryCbRef = useRef(onTelemetry);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [holidayFilter, setHolidayFilter] = useState<'all' | HolidayCategory>('all');
 
   useEffect(() => {
     telemetryCbRef.current = onTelemetry;
@@ -964,7 +1080,7 @@ export function AtmosphereLayer({
             : condition === 'heat'
               ? 84 + effInt * 22
               : 54;
-    const liveRh = useLiveTemps && weather.humidity !== undefined ? weather.humidity : 84;
+    const liveRh = humidityPct;
     const tempC = fahrenheitToCelsius(liveTempF);
     const psychro = computePsychrometrics(liveTempF, liveRh);
     const habitProfile = selectCrystalHabitWeights(tempC, liveRh);
@@ -1086,13 +1202,12 @@ export function AtmosphereLayer({
 
     const eventPalette: string[] = [];
     for (const ev of activeEvents) {
-      const pair = EVENT_COLORS[ev.id];
-      for (const c of pair) {
+      for (const c of ev.sparkRgb) {
         if (!eventPalette.includes(c)) eventPalette.push(c);
       }
     }
     const hasFireworksEvent =
-      holidayDisplay !== 'off' && activeEvents.some((ev) => ev.id === 'july4' || ev.id === 'newyear');
+      holidayDisplay !== 'off' && activeEvents.some((ev) => Boolean(ev.fireworks));
     let targetMotes = 0;
     if (condition === 'wind') targetMotes = Math.round((5 + expCurve * 58) * dScale);
     else if (condition === 'heat') targetMotes = Math.round((6 + expCurve * 56) * dScale);
@@ -1142,6 +1257,42 @@ export function AtmosphereLayer({
             buildEphemeralMotif(ev, W, H, evIdx * 2 + k, true),
           );
         })
+      : [];
+
+    const showHumidVisuals =
+      humidity.condensationIndex >= 0.14 && liveTempF > 38 && frostPower === 0;
+    const vaporWisps: HumidityWisp[] = showHumidVisuals
+      ? Array.from(
+          { length: Math.round((3 + humidity.vaporDensity * 10) * dScale) },
+          (_, idx) => ({
+            x: Math.random() * W,
+            y: Math.random() * H,
+            vx: (idx % 2 === 0 ? 1 : -1) * (4 + Math.random() * 10 + baseWindMph * 0.4),
+            vy: (Math.random() - 0.5) * 3,
+            rx: 56 + Math.random() * 88,
+            ry: 16 + Math.random() * 24,
+            phase: Math.random() * Math.PI * 2,
+            alpha: (0.045 + humidity.vaporDensity * 0.095) * (isDarkTheme ? 1 : 0.72),
+          }),
+        )
+      : [];
+    const edgeDewBeads: EdgeDewBead[] = showHumidVisuals
+      ? Array.from(
+          { length: Math.round((8 + humidity.condensationIndex * 26) * dScale) },
+          (_, idx) => {
+            const maxR = 1.4 + humidity.condensationIndex * (1.8 + Math.random() * 1.9);
+            return {
+              xFrac: 0.04 + Math.random() * 0.92,
+              topOffset: Math.random() * 6,
+              colliderIdx: idx,
+              r: maxR * (0.4 + Math.random() * 0.6),
+              maxR,
+              dripY: 0,
+              creepSpeed: liveRh >= 86 ? 4 + Math.random() * 7 : 0,
+              phase: Math.random() * Math.PI * 2,
+            };
+          },
+        )
       : [];
 
     const starCount =
@@ -1552,6 +1703,73 @@ export function AtmosphereLayer({
         }
       }
 
+      if (vaporWisps.length > 0) {
+        for (let i = 0; i < vaporWisps.length; i++) {
+          const vw = vaporWisps[i]!;
+          vw.phase += dt * 0.75;
+          vw.x += (vw.vx + centerWind.vx * 0.18) * dt;
+          vw.y += (vw.vy + Math.sin(vw.phase) * 4) * dt;
+          if (vw.x > W + vw.rx) vw.x = -vw.rx;
+          else if (vw.x < -vw.rx) vw.x = W + vw.rx;
+          if (vw.y < -vw.ry) vw.y = H + vw.ry;
+          else if (vw.y > H + vw.ry) vw.y = -vw.ry;
+
+          const a = vw.alpha * (0.7 + 0.3 * Math.sin(vw.phase));
+          const gradW = ctx.createRadialGradient(vw.x, vw.y, vw.ry * 0.15, vw.x, vw.y, vw.rx);
+          gradW.addColorStop(0, `rgba(186, 230, 253, ${a.toFixed(3)})`);
+          gradW.addColorStop(0.55, `rgba(224, 242, 254, ${(a * 0.45).toFixed(3)})`);
+          gradW.addColorStop(1, 'rgba(186, 230, 253, 0)');
+          ctx.fillStyle = gradW;
+          ctx.beginPath();
+          ctx.ellipse(vw.x, vw.y, vw.rx, vw.ry, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      if (edgeDewBeads.length > 0 && physics.colliders.length > 0) {
+        for (let i = 0; i < edgeDewBeads.length; i++) {
+          const bd = edgeDewBeads[i]!;
+          const col = physics.colliders[bd.colliderIdx % physics.colliders.length];
+          if (!col || col.fixed) continue;
+          bd.phase += dt * 1.4;
+          if (bd.creepSpeed > 0 && bd.r > bd.maxR * 0.85) {
+            bd.dripY += bd.creepSpeed * dt;
+            if (bd.dripY > Math.min(36, col.height * 0.45)) {
+              bd.dripY = 0;
+              bd.r = bd.maxR * 0.45;
+            }
+          } else {
+            bd.r = Math.min(bd.maxR, bd.r + dt * 0.12 * humidity.condensationIndex);
+          }
+
+          const bx = col.left + bd.xFrac * col.width;
+          const by = col.top + bd.topOffset + bd.dripY;
+          if (by < -10 || by > H + 10) continue;
+
+          if (bd.dripY > 2) {
+            ctx.strokeStyle = isDark ? 'rgba(186, 230, 253, 0.18)' : 'rgba(14, 116, 144, 0.16)';
+            ctx.lineWidth = Math.max(0.7, bd.r * 0.35);
+            ctx.beginPath();
+            ctx.moveTo(bx, col.top + bd.topOffset);
+            ctx.lineTo(bx, by);
+            ctx.stroke();
+          }
+
+          const beadAlpha = 0.28 + humidity.condensationIndex * 0.42;
+          ctx.fillStyle = isDark
+            ? `rgba(186, 230, 253, ${(beadAlpha * 0.65).toFixed(3)})`
+            : `rgba(56, 189, 248, ${(beadAlpha * 0.5).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(bx, by, bd.r, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(0.85, beadAlpha * 1.25).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(bx - bd.r * 0.32, by - bd.r * 0.32, Math.max(0.55, bd.r * 0.34), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
       if (ephemeralMotifs.length > 0) {
         for (let i = 0; i < ephemeralMotifs.length; i++) {
           const m = ephemeralMotifs[i]!;
@@ -1664,6 +1882,12 @@ export function AtmosphereLayer({
           frostPointF: psychro.frostPointF,
           sloughEvents: physics.totalSloughEvents,
           medianDropMm,
+          humidityPct: humidity.rhPct,
+          dewPointF: humidity.dewPointF,
+          dewDepressionF: humidity.dewDepressionF,
+          kohlerGrowthFactor: humidity.kohlerGrowthFactor,
+          condensationIndex: humidity.condensationIndex,
+          humidityRegimeLabel: humidity.regimeLabel,
         });
       }
 
@@ -1694,7 +1918,7 @@ export function AtmosphereLayer({
       window.removeEventListener('scroll', onScroll);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [enabled, condition, power, intensity, rarity, frostPower, spectralSeed, isDay, season, frost.windMph, wxOverride, weather.available, weather.tempF, weather.humidity, weather.windMph, activeEvents, holidayDisplay, isDarkTheme, colliderOptions]);
+  }, [enabled, condition, power, intensity, rarity, frostPower, spectralSeed, isDay, season, frost.windMph, humidityPct, humidity.condensationIndex, humidity.vaporDensity, humidity.dewPointF, humidity.dewDepressionF, humidity.kohlerGrowthFactor, humidity.regimeLabel, humidity.rhPct, wxOverride, weather.available, weather.tempF, weather.humidity, weather.windMph, activeEvents, holidayDisplay, isDarkTheme, colliderOptions]);
 
   const showEphemeralAura = Boolean(
     enabled && activeEvents.length > 0 && (holidayDisplay === 'ephemeral' || holidayDisplay === 'both'),
@@ -1742,8 +1966,50 @@ export function AtmosphereLayer({
               <p className="wfx-studio-meta">
                 {displayLocation}:{' '}
                 {weather.available && weather.tempF !== undefined ? `${weather.tempF}°F` : 'Live'} · P{power}{' '}
-                {tierLabel}
+                {tierLabel} · {humidity.rhPct}% RH ({humidity.regimeLabel})
               </p>
+              <p className="wfx-studio-meta" style={{ fontSize: 10, opacity: 0.72, marginTop: 2 }}>
+                Td {humidity.dewPointF}°F · Spread {humidity.dewDepressionF}°F · Kohler gf {humidity.kohlerGrowthFactor}x
+              </p>
+
+              <p className="wfx-studio-section">
+                Humidity ({humidityPct}% RH{humidityOverride === 'auto' ? ' · Auto' : ''})
+              </p>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 }}>
+                <input
+                  type="range"
+                  min={20}
+                  max={100}
+                  value={humidityPct}
+                  onChange={(e) => setHumidityOverride(Number(e.target.value))}
+                  style={{ flex: 1, accentColor: '#38bdf8' }}
+                />
+                <button
+                  type="button"
+                  data-wfx-ignore
+                  onClick={() => setHumidityOverride('auto')}
+                  className={`wfx-studio-chip ${humidityOverride === 'auto' ? 'wfx-studio-chip--active' : ''}`}
+                >
+                  Auto
+                </button>
+              </div>
+              <div className="wfx-studio-grid">
+                {[
+                  { rh: 35, label: 'Dry 35%' },
+                  { rh: 78, label: 'Humid 78%' },
+                  { rh: 95, label: 'Fog-Bank 95%' },
+                ].map((preset) => (
+                  <button
+                    key={preset.rh}
+                    type="button"
+                    data-wfx-ignore
+                    onClick={() => setHumidityOverride(preset.rh)}
+                    className={`wfx-studio-chip ${humidityOverride === preset.rh ? 'wfx-studio-chip--active' : ''}`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
 
               <p className="wfx-studio-section">Power Level</p>
               <div className="wfx-studio-grid">
@@ -1814,8 +2080,21 @@ export function AtmosphereLayer({
                 })}
               </div>
 
-              <p className="wfx-studio-section">Special Events (Stackable)</p>
-              <div className="wfx-studio-grid">
+              <p className="wfx-studio-section">Special Events (Stackable · 60 Holidays)</p>
+              <div className="wfx-studio-grid" style={{ marginBottom: 4 }}>
+                {HOLIDAY_FILTER_TABS.map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    data-wfx-ignore
+                    onClick={() => setHolidayFilter(tab.id)}
+                    className={`wfx-studio-chip ${holidayFilter === tab.id ? 'wfx-studio-chip--active' : ''}`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              <div className="wfx-studio-grid" style={{ maxHeight: 112, overflowY: 'auto', paddingRight: 2 }}>
                 <button
                   type="button"
                   data-wfx-ignore
@@ -1824,7 +2103,7 @@ export function AtmosphereLayer({
                 >
                   Auto
                 </button>
-                {EVENT_CATALOG.map((ev) => {
+                {EVENT_CATALOG.filter((ev) => holidayFilter === 'all' || ev.category === holidayFilter).map((ev) => {
                   const active =
                     eventOverrides !== 'none' &&
                     (Array.isArray(eventOverrides)
@@ -1851,6 +2130,11 @@ export function AtmosphereLayer({
                   None
                 </button>
               </div>
+              {activeEvents[0] && (
+                <p className="wfx-studio-meta" style={{ fontSize: 10, opacity: 0.78, marginTop: 6 }}>
+                  {activeEvents[0].label} ({activeEvents[0].dateRule}): {activeEvents[0].history}
+                </p>
+              )}
 
               <p className="wfx-studio-section">Holiday Display</p>
               <div className="wfx-studio-grid">
@@ -1914,6 +2198,7 @@ export function AtmosphereLayer({
           </div>
         </div>
       )}
+      <AttributionFooter commercialLicenseKey={commercialLicenseKey} />
     </>
   );
 }

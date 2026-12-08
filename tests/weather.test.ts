@@ -1,5 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import {
   WEATHER_CATALOG,
   isValidWeatherCondition,
@@ -9,6 +13,12 @@ import {
   isValidHolidayDisplayMode,
   detectSpecialEvents,
   parseSpecialEventParam,
+  HOLIDAY_DATASET,
+  computeAstronomicalSeasonDates,
+  computeGoodFriday,
+  computeGregorianEaster,
+  computeInaugurationDate,
+  getHolidaysForYear,
   sensorFrostPower,
   sensorFreezeBadgeLabel,
   getSensorFrostStyle,
@@ -19,6 +29,7 @@ import {
   generateTurbulenceSeries1D,
   CurlWindField,
   computePsychrometrics,
+  computeHumidityAtmosphere,
   evaluateMohrCoulombSlough,
   freshSnowDensityKgM3,
   heymsfieldWestbrookFallSpeedMs,
@@ -27,6 +38,9 @@ import {
   marshallPalmerLambda,
   raindropTerminalVelocityMs,
   selectCrystalHabitWeights,
+  getBrandIconSvg,
+  computeCommercialLicenseSignature,
+  verifyCommercialLicenseKey,
   type ActiveCollider,
 } from '../dist/core.js';
 import {
@@ -90,7 +104,27 @@ describe('weatherCatalog', () => {
 });
 
 describe('atmosphericPhysics published equations', () => {
-  it('computes Alduchov-Eskridge frost point and saturation contrast cleanly', () => {
+  it('models mild coastal humidity & Beysens condensation without fake frost at 57F', () => {
+    const coastal = computeHumidityAtmosphere(57, 95, 8);
+    assert.equal(coastal.regime, 'saturated_fog_bank');
+    assert.ok(coastal.condensationIndex > 0.7);
+    assert.ok(coastal.kohlerGrowthFactor > 1.5);
+    assert.ok(coastal.dewDepressionF <= 2.5);
+
+    const arid = computeHumidityAtmosphere(72, 28, 12);
+    assert.equal(arid.regime, 'arid');
+    assert.ok(arid.condensationIndex < 0.05);
+
+    const fog57 = deriveLiveWeatherAndPower(
+      { available: true, code: 45, tempF: 57, humidity: 95, cloudCover: 90, isDay: true },
+      null,
+    );
+    assert.equal(fog57.condition, 'fog');
+    assert.equal(fog57.frostPower, 0);
+    assert.equal(fog57.glazePower, 0);
+  });
+
+  it('calculates Alduchov-Eskridge frost point and saturation contrast cleanly', () => {
     const humid = computePsychrometrics(28, 94);
     const arid = computePsychrometrics(28, 25);
     assert.ok(humid.frostPointF > humid.dewPointF - 0.1);
@@ -178,6 +212,94 @@ describe('specialEvents', () => {
     }
     assert.equal(isValidHolidayDisplayMode('banner'), false);
     assert.equal(isValidHolidayDisplayMode(null), false);
+  });
+
+  it('includes all 60 holidays and computes floating, Easter, quadrennial, astronomical, and lunisolar dates', () => {
+    assert.equal(HOLIDAY_DATASET.length, 60);
+    const categories = new Set(HOLIDAY_DATASET.map((h) => h.category));
+    assert.deepEqual([...categories].sort(), [
+      'cultural_seasonal',
+      'international',
+      'us_federal',
+      'world_religious',
+    ]);
+
+    assert.deepEqual(computeGregorianEaster(2026), { year: 2026, month: 4, day: 5 });
+    assert.deepEqual(computeGoodFriday(2026), { year: 2026, month: 4, day: 3 });
+    assert.deepEqual(computeGregorianEaster(2027), { year: 2027, month: 3, day: 28 });
+
+    assert.deepEqual(computeInaugurationDate(2025), { year: 2025, month: 1, day: 20 });
+    assert.equal(computeInaugurationDate(2026), null);
+    assert.deepEqual(computeInaugurationDate(2013), { year: 2013, month: 1, day: 21 });
+
+    const seasons2026 = computeAstronomicalSeasonDates(2026);
+    assert.equal(seasons2026.vernalEquinox.month, 3);
+    assert.equal(seasons2026.winterSolstice.month, 12);
+
+    const occ2026 = getHolidaysForYear(2026);
+    const election = occ2026.find((o) => o.holiday.id === 'election_day');
+    const th = occ2026.find((o) => o.holiday.id === 'thanksgiving');
+    const bf = occ2026.find((o) => o.holiday.id === 'black_friday');
+    const diwali = occ2026.find((o) => o.holiday.id === 'diwali');
+    assert.deepEqual(election?.start, { year: 2026, month: 11, day: 3 });
+    assert.deepEqual(th?.start, { year: 2026, month: 11, day: 26 });
+    assert.deepEqual(bf?.start, { year: 2026, month: 11, day: 27 });
+    assert.equal(diwali?.start.year, 2026);
+
+    const han5 = detectSpecialEvents(new Date('2026-12-08T17:00:00-05:00'), 'auto', undefined, 'America/New_York');
+    const hObj = han5.find((e) => e.id === 'hanukkah');
+    assert.equal(hObj?.night, 5);
+
+    const kwanzaaJan = detectSpecialEvents(new Date('2027-01-01T12:00:00-05:00'), 'auto', undefined, 'America/New_York');
+    assert.ok(kwanzaaJan.some((e) => e.id === 'newyear'));
+    assert.ok(kwanzaaJan.some((e) => e.id === 'kwanzaa'));
+  });
+});
+
+describe('branding, commercial key verification, and deployer CLI', () => {
+  it('generates distinct 3-tier bespoke SVGs and verifies commercial license keys', () => {
+    const sm = getBrandIconSvg('sm');
+    const md = getBrandIconSvg('md');
+    const lg = getBrandIconSvg('lg');
+    assert.ok(sm.includes('<svg') && sm.includes('0 0 24 24'));
+    assert.ok(md.includes('<svg') && md.includes('0 0 48 48'));
+    assert.ok(lg.includes('<svg') && lg.includes('0 0 96 96'));
+    assert.ok(sm.length < md.length && md.length < lg.length);
+
+    assert.equal(verifyCommercialLicenseKey('', 'example.com'), false);
+    assert.equal(verifyCommercialLicenseKey('WFX-FT-EXAMPLE-0001-DEADBEEF', 'example.com'), false);
+    const sig = computeCommercialLicenseSignature('EXAMPLE', 'A1B2');
+    const validKey = `WFX-FT-EXAMPLE-A1B2-${sig}`;
+    assert.equal(verifyCommercialLicenseKey(validKey, 'www.example.com'), true);
+    assert.equal(verifyCommercialLicenseKey(validKey, 'other-domain.org'), false);
+  });
+
+  it('scaffolds Go and Rust deployment bundles cleanly via weather-fx-deploy CLI', () => {
+    const cliPath = resolve(import.meta.dirname, '..', 'bin', 'weather-fx-deploy.mjs');
+    const goDir = mkdtempSync(join(tmpdir(), 'wfx-deploy-go-'));
+    const rustDir = mkdtempSync(join(tmpdir(), 'wfx-deploy-rust-'));
+    try {
+      execFileSync(
+        process.execPath,
+        [cliPath, '--non-interactive', '--target', goDir, '--backend', 'go', '--domain', 'test.example', '--mode', 'auto-minor', '--proxy', 'caddy'],
+        { encoding: 'utf8' },
+      );
+      assert.ok(existsSync(join(goDir, 'weather-fx-deploy', 'weatherfx_mount.go.example')));
+      assert.ok(existsSync(join(goDir, 'weather-fx-deploy', 'Caddyfile.weather-fx')));
+      const goPolicy = JSON.parse(readFileSync(join(goDir, 'weather-fx-deploy', 'policy.json'), 'utf8'));
+      assert.equal(goPolicy.mode, 'auto-minor');
+
+      execFileSync(
+        process.execPath,
+        [cliPath, '--non-interactive', '--target', rustDir, '--backend', 'rust', '--domain', 'rust.example', '--trigger', 'webhook', '--mode', 'auto-latest', '--proxy', 'nginx'],
+        { encoding: 'utf8' },
+      );
+      assert.ok(existsSync(join(rustDir, 'weather-fx-deploy', 'weatherfx_mount.rs.example')));
+      assert.ok(existsSync(join(rustDir, 'weather-fx-deploy', 'nginx-weather-fx.conf')));
+    } finally {
+      rmSync(goDir, { recursive: true, force: true });
+      rmSync(rustDir, { recursive: true, force: true });
+    }
   });
 });
 

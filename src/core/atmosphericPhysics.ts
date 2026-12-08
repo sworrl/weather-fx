@@ -58,6 +58,20 @@ export interface MakkonenIcicleState {
   basalDetachmentRisk: number;
 }
 
+export type HumidityRegime = 'arid' | 'comfortable' | 'humid' | 'marine_dew' | 'saturated_fog_bank';
+
+export interface HumidityAtmosphere {
+  rhPct: number;
+  dewPointF: number;
+  dewDepressionF: number;
+  kohlerGrowthFactor: number;
+  condensationIndex: number;
+  mieBloom: number;
+  vaporDensity: number;
+  regime: HumidityRegime;
+  regimeLabel: string;
+}
+
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
@@ -415,4 +429,64 @@ export function koschmiederOpticalAlpha(visibilityKm: number, pathLengthKm = 0.1
   const beta = 3.912 / v;
   const transmittance = Math.exp(-beta * Math.max(0.01, pathLengthKm));
   return clamp(1 - transmittance, 0, 0.85);
+}
+
+/**
+ * Hygroscopic aerosol growth (Petters & Kreidenweis 2007 kappa-Kohler theory, kappa=0.61 marine),
+ * Beysens (1995, 2006) dropwise breath-figure condensation nucleation from dewpoint depression,
+ * and Mie forward-scattering bloom factor. Operates cleanly at mild coastal temperatures (e.g. 57F)
+ * with zero freezing or frost output.
+ */
+export function computeHumidityAtmosphere(
+  tempF: number,
+  rhPct: number,
+  windMph = 6,
+): HumidityAtmosphere {
+  const rh = clamp(Number.isFinite(rhPct) ? rhPct : 60, 5, 100);
+  const psychro = computePsychrometrics(tempF, rh);
+  const dewDepressionF = Math.max(0, Number((tempF - psychro.dewPointF).toFixed(1)));
+
+  // Marine sea-salt / coastal urban hygroscopicity kappa = 0.61
+  const aw = Math.min(0.985, rh / 100);
+  const kappa = 0.61;
+  const kohlerGrowthFactor = Number(Math.pow(1 + (kappa * aw) / Math.max(0.015, 1 - aw), 1 / 3).toFixed(3));
+
+  // Beysens breath-figure dropwise nucleation rises sharply above RH ~68% as T - Td closes under ~12F
+  const rhDrive = clamp((rh - 64) / 36, 0, 1);
+  const spreadDrive = clamp(1 - dewDepressionF / 16, 0, 1);
+  // Moderate sea breeze accelerates moisture advection up to ~12 mph; high shear partially dries film
+  const advectionBoost = 0.88 + 0.16 * clamp(windMph / 10, 0, 1) - 0.1 * clamp((windMph - 22) / 25, 0, 1);
+  const rawCond = (rhDrive * 0.58 + Math.pow(rhDrive * spreadDrive, 0.72) * 0.48) * advectionBoost;
+  const condensationIndex = Number(clamp(rawCond, 0, 1).toFixed(3));
+
+  const mieBloom = Number(clamp(((kohlerGrowthFactor - 1.15) / 2.4) * (0.4 + 0.6 * spreadDrive), 0, 1).toFixed(3));
+  const vaporDensity = Number(clamp(rhDrive * 0.45 + spreadDrive * 0.55, 0, 1).toFixed(3));
+
+  let regime: HumidityRegime = 'comfortable';
+  let regimeLabel = 'Balanced Air';
+  if (rh < 35) {
+    regime = 'arid';
+    regimeLabel = 'Dry / Arid';
+  } else if (rh >= 92 || (rh >= 86 && dewDepressionF <= 4.5)) {
+    regime = 'saturated_fog_bank';
+    regimeLabel = 'Saturated Fog-Bank';
+  } else if (rh >= 80 || dewDepressionF <= 8.5) {
+    regime = 'marine_dew';
+    regimeLabel = 'Marine Layer Dew';
+  } else if (rh >= 66) {
+    regime = 'humid';
+    regimeLabel = 'Humid Air';
+  }
+
+  return {
+    rhPct: Math.round(rh),
+    dewPointF: psychro.dewPointF,
+    dewDepressionF,
+    kohlerGrowthFactor,
+    condensationIndex,
+    mieBloom,
+    vaporDensity,
+    regime,
+    regimeLabel,
+  };
 }

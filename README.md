@@ -1,28 +1,33 @@
-# @falcontechnix/weather-fx
+# Weather-FX by Falcon Technix (`@falcontechnix/weather-fx`)
 
-Standalone client-side weather physics, FFT spectral turbulence, and WebGL optics engine with zero external runtime dependencies beyond optional React bindings. One stylesheet (`@falcontechnix/weather-fx/styles.css`) handles non-uniform procedural frost borders, thermal sensor overlays, the studio switcher, and the interactive footer basin.
+Standalone client-side weather physics, coastal humidity condensation, inverse FFT spectral turbulence, and WebGL optics engine with optional React bindings, reusable Go and Rust runtime updaters, and an interactive deployment CLI. One stylesheet (`@falcontechnix/weather-fx/styles.css`) handles procedural frost borders, glass humidity sheen, thermal sensor overlays, the studio switcher, and the interactive footer basin.
 
-**Interactive Demo:** [demo/](demo/)
+**Interactive Demo:** [demo/](demo/) | **Product Home:** <https://falcontechnix.com/#weather-fx>
 
 What is included:
 
 - **14 weather conditions x 4 power tiers (P1 to P4)**: `clear`, `frost`, `cloudy`, `fog`, `freezing_fog`, `rain`, `freezing_rain`, `sleet`, `snow`, `storm`, `hail`, `wind`, `heat`, and `haze`.
+- **Coastal humidity and dropwise glass condensation ([atmosphericPhysics.ts](src/core/atmosphericPhysics.ts), [AtmosphereWebGL.tsx](src/react/AtmosphereWebGL.tsx))**: computes Petters-Kreidenweis kappa-Kohler marine aerosol swelling (`gf`), Beysens breath-figure dropwise nucleation from dewpoint depression (`T - Td`), and Mie forward-scattering bloom. High coastal humidity (such as `95% RH` at `57F`) renders coastal vapor wisps, coalescing card-edge dew beads, and wipeable WebGL lens condensation with zero fake frost.
 - **1D/2D radix-2 FFT spectral turbulence engine ([spectralNoise.ts](src/core/spectralNoise.ts))**: synthesizes Kolmogorov `1D` gust/drift envelopes (`generateTurbulenceSeries1D`), anisotropic `64x64` Hermitian `2D` moisture/nucleation fields (`generateSpectralField2D`), and a divergence-free `CurlWindField` driving wind eddies across snowflakes, rain angles, leaves, and droplets.
 - **Non-uniform per-element frost ([frostGenerator.ts](src/core/frostGenerator.ts))**: builds a 6-variant FFT texture pool per power level and calls `applyElementFrostVariation` on each collider so adjacent cards receive independent corner variants, windward reach scaling, shifted top-edge phases, and varying frost opacity instead of cloned stamps.
-- **Dual-canvas scroll-locked DOM surface physics ([surfacePhysics.ts](src/core/surfacePhysics.ts))**: 6 distinct hexagonal crystal habits fall onto cards, buttons, pills (`[data-wfx-pill]`), and circular dials (`[data-wfx-circle]`) using per-element `1D` FFT snow-drift profiles. Fast pointer swipes carve snow, brush droplets, scatter leaves, and snap hanging icicles into bouncing ice shards.
-- **WebGL refraction and glass shaders ([AtmosphereWebGL.tsx](src/react/AtmosphereWebGL.tsx))**: `drops` (refraction raindrops with cursor wiper clearing), `mist` (domain-warped fBm valley fog/haze), `frostglass` (`P3`/`P4` viewport-edge crystal frost melted by cursor proximity), and `solar` shaders. Skips allocating WebGL contexts on conditions that do not use one.
-- **Temperature-reactive element overlays**: `sensorFrostPower(tempF)` and `getSensorFrostStyle(tempF, isDark, seed, globalSeed)` render cold-zone frost (`-4°F` to `44°F`) with unique crystal placement per `seed` even at matching temperatures.
-- **Stacked seasonal/holiday events**: overlapping events combine palettes and header gradient underlines using 2025 to 2035 lunar/Hebrew lookup tables and DST-aware timezone checks. Supports four display modes (`ephemeral` ambient omnipresent motifs by default, classic corner `pill`, `both`, or `off`).
-- **Auto-update policy engine and runtime bundle (`@falcontechnix/weather-fx/updater`)**: pure policy evaluator covering `off`, `notify`, `auto-patch`, `auto-minor`, `auto-major`, `auto-latest`, `pinned`, `manual`/`poll`/`webhook`/`both` triggers, maintenance windows, and SHA-256 verified hot-loadable ESM/CSS runtime bundles.
+- **Dual-canvas scroll-locked DOM surface physics ([surfacePhysics.ts](src/core/surfacePhysics.ts))**: 6 distinct hexagonal crystal habits fall onto cards, buttons, pills (`[data-wfx-pill]`), and circular dials (`[data-wfx-circle]`) using per-element `1D` FFT snow-drift profiles. Pointer swipes carve snow, brush droplets, scatter leaves, and snap hanging icicles into bouncing ice shards.
+- **WebGL refraction and condensation shaders ([AtmosphereWebGL.tsx](src/react/AtmosphereWebGL.tsx))**: `drops` (refraction raindrops with cursor wiper clearing), `mist` (domain-warped fBm valley fog/haze with humid lens beads), `humid` (Beysens perimeter condensation film with cursor wiping), `frostglass` (`P3`/`P4` viewport-edge crystal frost melted by cursor proximity), and `solar` shaders. Skips allocating WebGL contexts on conditions that do not use one.
+- **60-holiday calendar ([holidayDataset.ts](src/core/holidayDataset.ts), [specialEvents.ts](src/core/specialEvents.ts))**: covers 12 U.S. Federal, 20 Cultural & Seasonal, 18 World Religious & Cultural, and 10 International/National holidays with fixed, floating nth-weekday, quadrennial, Meeus equinox/solstice, Gregorian Easter Computus, Hebrew, Hijri, Hindu/Buddhist, and Chinese lunisolar calculators plus historical origins. Supports stacking overlapping holidays and four display modes (`ephemeral` ambient motifs by default, `pill`, `both`, or `off`).
+- **Bespoke 3-size brand icon set and enforced footer attribution ([brandMark.ts](src/core/brandMark.ts), [AttributionFooter.tsx](src/react/AttributionFooter.tsx))**: progressive complexity across `sm` (20px geometric wing emblem), `md` (40px graduated barometric crest), and `lg` (88px compass/FFT instrument crest). `<AttributionFooter />` mounts automatically inside a closed Shadow DOM with integrity checks for AGPL-3.0 Section 7(b) notice preservation (configurable via Falcon Technix commercial license keys).
+- **Reusable Go and Rust backend updaters plus deployer CLI ([backends/go/](backends/go/), [backends/rust/](backends/rust/), [weather-fx-deploy.mjs](bin/weather-fx-deploy.mjs))**: full-parity HTTP asset servers and GitHub release pullers with SHA-256 verification, atomic swaps, rollback, HMAC-SHA256 webhook receivers, and interactive deployment scaffolding for Go, Rust, or static sites.
 - **Interactive footer precipitation basin ([footerBasinEngine.ts](src/core/footerBasinEngine.ts))**: shallow-water puddle simulation, FFT sastrugi snowpack with subsurface shadows, glaze ice fractures with hailstones, leaf/petal drifts, and 4 triggerable clearing rigs (snowplow with pitch suspension, triple vortex storm drains, infrared de-icer, and turbine sweeper).
 
 ## Previews
 
-All screenshots below are generated from the bespoke Weather Physics Workbench demo via `npm run screenshots`.
+All screenshots below are generated from the Weather Physics Workbench demo via `npm run screenshots`.
 
 ### Bespoke Workbench: Snow (P3) + 2D FFT Curl Visualizer (`?wx=snow&power=3&event=hanukkah,christmas`)
 
-![Obsidian weather physics workbench showing non-uniform per-card FFT frost, circular wind compass, live 64x64 FFT streamfunction heatmap, and stacked holiday badges](docs/screenshots/hero-snow-holidays.png)
+![Weather physics workbench showing non-uniform per-card FFT frost, circular wind compass, live 64x64 FFT streamfunction heatmap, and stacked holiday badges](docs/screenshots/hero-snow-holidays.png)
+
+### Coastal Humidity & Breath-Figure Condensation (`?wx=clear&rh=95&event=none`)
+
+![Coastal humidity preview showing WebGL glass condensation beads and mild 95% RH vapor wisps with zero frost](docs/screenshots/humidity-coastal-condensation.png)
 
 ### Freezing Rain + Shatterable Curved Icicles (`?wx=freezing_rain&power=3&event=none`)
 
@@ -65,6 +70,7 @@ import {
   AtmosphereLayer,
   AtmosphereWebGL,
   FooterBasin,
+  WeatherFxBrandMark,
 } from '@falcontechnix/weather-fx';
 
 export function App() {
@@ -83,7 +89,7 @@ export function App() {
       <AtmosphereLayer />
 
       <header data-wfx-header className="wfx-header">
-        My App
+        <WeatherFxBrandMark size="md" showWordmark />
       </header>
 
       <main>
@@ -92,7 +98,7 @@ export function App() {
           Status badge
         </div>
         <section data-wfx-surface className="wfx-surface">
-          Cards with `[data-wfx-surface]` catch snow, rain, icicles, and leaves.
+          Cards with `[data-wfx-surface]` catch snow, rain, icicles, dew beads, and leaves.
         </section>
       </main>
 
@@ -110,7 +116,7 @@ export function App() {
 }
 ```
 
-Use `spectralSeed` and `randomizeSpectralSeed()` from `useAtmosphere()` to regenerate the 2D FFT wind field and per-element frost patterns live, or pass `onTelemetry` to `<AtmosphereLayer />` for FPS, wind vector, gust multiplier, and active collider counts.
+Use `spectralSeed` and `randomizeSpectralSeed()` from `useAtmosphere()` to regenerate the 2D FFT wind field and per-element frost patterns live, or pass `onTelemetry` to `<AtmosphereLayer />` for FPS, wind vector, humidity regime, Kohler growth factor, and active collider counts.
 
 ### Temperature-Reactive Cards
 
@@ -140,7 +146,8 @@ Core equations in [atmosphericPhysics.ts](src/core/atmosphericPhysics.ts) and [s
 
 | Domain | Reference | Mechanism Modeled |
 | :--- | :--- | :--- |
-| Psychrometrics | Alduchov & Eskridge (1996) | Frost point, saturation over water/ice, ice supersaturation |
+| Psychrometrics | Alduchov & Eskridge (1996) | Frost point, dewpoint depression, saturation over water/ice |
+| Hygroscopic Growth & Dew | Petters & Kreidenweis (2007); Beysens (1995, 2006) | Kappa-Kohler aerosol growth, dropwise breath-figure nucleation, Mie bloom |
 | Snow Density | Hedstrom & Pomeroy (1998) | Temperature-dependent snowfall bulk density (`65-280 kg/m3`) |
 | Snow Sloughing | Mellor (1975); Reiweger et al. (2015); Bobillier et al. (2020) | Mohr-Coulomb shear stability, LWC weakening, wet slush & slab fracture |
 | Spindrift Scour | Li & Pomeroy (1997) | Density/LWC wind saltation threshold |
@@ -148,50 +155,44 @@ Core equations in [atmosphericPhysics.ts](src/core/atmosphericPhysics.ts) and [s
 | Drop Spectrum & Fall | Marshall & Palmer (1948); Atlas et al. (1973); Beard (1976) | Rain-rate `D0` sampling & terminal velocity `v_t(D)` |
 | Glaze & Optics | Makkonen (2000); Koschmieder (1924) | Freezing fraction, basal icicle detachment, optical whiteout extinction |
 
-All math, spectral synthesis, physics, and basin simulation code can be imported from `@falcontechnix/weather-fx/core`:
+All math, spectral synthesis, physics, holiday calculators, brand icons, and basin simulation code can be imported from `@falcontechnix/weather-fx/core`:
 
 - `fft1d`, `generateTurbulenceSeries1D`, `generateSpectralField2D`, `CurlWindField`, `hashSeed`
-- `computePsychrometrics`, `evaluateMohrCoulombSlough`, `freshSnowDensityKgM3`, `selectCrystalHabitWeights`, `heymsfieldWestbrookFallSpeedMs`, `marshallPalmerLambda`, `raindropTerminalVelocityMs`, `makkonenFreezingFraction`, `koschmiederOpticalAlpha`
+- `computePsychrometrics`, `computeHumidityAtmosphere`, `evaluateMohrCoulombSlough`, `freshSnowDensityKgM3`, `selectCrystalHabitWeights`, `heymsfieldWestbrookFallSpeedMs`, `marshallPalmerLambda`, `raindropTerminalVelocityMs`, `makkonenFreezingFraction`, `koschmiederOpticalAlpha`
 - `SurfacePhysicsEngine` and `colliderTopYAt` / `colliderBottomYAt`
 - `FooterBasinEngine` and `mapConditionToBasinMode`
 - `applyProceduralSurfaceAssets`, `applyElementFrostVariation`, `clearElementFrostVariation`, `getSensorFrostStyle`, `sensorFrostPower`
 - `WEATHER_CATALOG`, `deriveLiveWeatherAndPower`, `getTierLabel`
-- `EVENT_CATALOG`, `detectSpecialEvents`, `parseSpecialEventParam`
+- `HOLIDAY_DATASET`, `EVENT_CATALOG`, `detectSpecialEvents`, `parseSpecialEventParam`, `getHolidaysForYear`, `computeGregorianEaster`, `computeAstronomicalSeasonDates`, `computeInaugurationDate`, `nthWeekdayOfMonth`, `lastWeekdayOfMonth`
+- `getBrandIconSvg`, `verifyCommercialLicenseKey`, `WFX_BRAND_FULL`
 - `fetchLiveWeather` (polls an optional `proxyUrl` first, then Open-Meteo directly)
 - `getSeason`, `getTimeSlot`, `brandGradient`, `tintGradientForHour`
 
-## DOM Surface Attributes & Colliders
-
-Add any of these attributes or classes to opt elements into surface accumulation and CSS frost overlays:
-
-- `data-wfx-header` / `.wfx-header`: header shelf for glaze icicles and stacked holiday underline gradient.
-- `data-wfx-circle` / `.wfx-circle`: circular emblem/dial with curved radial top and bottom rim attachment.
-- `data-wfx-pill` / `.wfx-pill`: pill badge with tapered corner bounds and non-tiled snow cornice.
-- `data-wfx-surface` / `.wfx-surface`: panel or card collecting asymmetric FFT drifts, bottom drips, leaves, and per-element corner frost.
-- `data-wfx-ignore`: skips automatic button discovery on interactive UI controls.
-- `data-wfx-ring-outset="<px>"`: offsets circular collision rim outward to match thick borders (defaults to `4` on circles).
-
-You can also pass custom selectors or a custom `classify(el)` callback into `<AtmosphereLayer colliderOptions={...} />`.
-
 ## URL Query Preview Parameters
 
-During testing or QA, append query parameters to preview any weather state immediately:
+During testing or QA, append query parameters to preview any state immediately:
 
 - `?wx=snow&power=4` (any of the 14 conditions + `auto` or `off`, power `1` to `4`)
-- `?event=hanukkah,christmas&night=5` (comma-separated stacked holidays, `auto`, or `none`; `night` sets Hanukkah candles `1` to `8`)
+- `?rh=95` (relative humidity override from `20` to `100`, or `auto`)
+- `?event=hanukkah,christmas&night=5` (any of the 60 holiday IDs comma-separated, `auto`, or `none`; `night` sets Hanukkah candles `1` to `8`)
 - `?holidayDisplay=ephemeral` (`ephemeral`, `pill`, `both`, or `off`; defaults to `ephemeral`)
 
-## Auto-Update Policy & Hot-Load Runtime
+## Go & Rust Backends + Interactive Deployer CLI
 
-`@falcontechnix/weather-fx/updater` exports policy evaluation helpers (`DEFAULT_UPDATE_POLICY`, `evaluateUpdateDecision`, `normalizeUpdatePolicy`, `isWithinMaintenanceWindow`, `fetchRuntimeManifest`, `loadRuntimeBundle`) and ships a CLI helper `weather-fx-update`.
+Deployers can pull and serve hot-loadable runtime bundles from GitHub Releases using either reusable backend or the interactive generator:
 
-Supported update permutations:
+```bash
+npx @falcontechnix/weather-fx weather-fx-deploy
+```
 
-- **Modes**: `off`, `notify`, `auto-patch`, `auto-minor`, `auto-major`, `auto-latest`, `pinned` (by commit SHA or git tag)
-- **Triggers**: `manual`, `poll` (1 to 10,080 minute intervals), `webhook`, `both`
-- **Channels & Safety**: `main`, `stable`, `beta`, `custom`, prerelease toggle, SHA-256 verification against `manifest.json`, automatic rollback on failure, and UTC maintenance windows
+This wizard prompts for target directory, backend runtime (`go`, `rust`, or `static`), update policy (`off`, `notify`, `auto-patch`, `auto-minor`, `auto-major`, `auto-latest`, `pinned`), trigger (`both`, `webhook`, `poll`, `manual`), holiday mode, and reverse-proxy config (`caddy`, `nginx`, or `none`), and outputs a ready `policy.json`, env template, systemd unit, reverse-proxy snippet, and frontend loader (`weatherFxRuntime.ts`).
 
-Run `npm run build:runtime` to output `dist/runtime/manifest.json`, `weather-fx-runtime.js`, `weather-fx-runtime.css`, and `weather-fx-runtime.tar.gz` (published automatically to the `latest-runtime` GitHub Release on pushes to `main`). Host React 18/19 applications attach `{ React, ReactDOM, jsxRuntime }` onto `globalThis.__WFX_HOST_REACT__` and call `loadRuntimeBundle(manifest)` to hot-swap without duplicate React runtimes.
+Direct backend modules live under:
+
+- **Go (`github.com/sworrl/weather-fx/backends/go`)**: stdlib-only package + `cmd/weather-fx-server` daemon. Test with `cd backends/go && go test -v ./...`.
+- **Rust (`weather-fx-updater`)**: Axum + Tokio + Reqwest + SHA-256/HMAC sidecar crate in [backends/rust/](backends/rust/). Test with `cd backends/rust && cargo test`.
+
+Both backends expose identical routes (`GET /weather-fx-runtime/manifest.json`, `GET /weather-fx-runtime/<sha>/<asset>`, `POST /webhooks/weather-fx`, optional bearer-gated `/api/weather-fx/*` admin endpoints).
 
 ## Local Development & Verification
 
@@ -200,12 +201,16 @@ npm install
 npm test
 npm run lint
 npm run build
+npm run build:runtime
 npm run dev
 npm run screenshots
 ```
 
-`npm test` builds `./dist` and runs unit tests in [tests/weather.test.ts](tests/weather.test.ts). `npm run dev` starts the Physics Workbench showcase in [demo/](demo/). Run `npm run screenshots` to rebuild `demo-dist/` and refresh all 5 PNGs under [docs/screenshots/](docs/screenshots/) whenever a visual effect changes.
+`npm test` builds `./dist` and runs unit tests in [tests/weather.test.ts](tests/weather.test.ts). Run `npm run screenshots` to rebuild `demo-dist/` and refresh all PNGs under [docs/screenshots/](docs/screenshots/) whenever visual effects change.
 
 ## License
 
-MIT.
+Dual-licensed:
+
+- **Open Source**: GNU Affero General Public License v3.0 (`AGPL-3.0-only`). See [LICENSE](LICENSE). Under AGPL-3.0 Sections 7(b) and 13, network deployments must disclose corresponding source code and preserve the `Weather-FX by Falcon Technix` footer attribution badge.
+- **Commercial**: Proprietary/white-label licenses without AGPL source disclosure or public attribution are available through Falcon Technix (`licensing@falcontechnix.com`, <https://falcontechnix.com/#weather-fx>). See [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md).

@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use crate::manager::{is_valid_hex_sha, verify_webhook_signature, WeatherFxManager};
+use crate::policy::Policy;
+use axum::body::Bytes;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use serde::Deserialize;
+use std::fs;
+use std::sync::Arc;
+use subtle::ConstantTimeEq;
+
+#[derive(Clone)]
+struct AppState {
+    manager: Arc<WeatherFxManager>,
+    admin_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyBody {
+    #[serde(default)]
+    r#ref: String,
+    force: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkflowRunEvent {
+    #[serde(default)]
+    action: String,
+    workflow_run: Option<WorkflowRunInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkflowRunInfo {
+    #[serde(default)]
+    conclusion: String,
+}
+
+fn check_bearer(headers: &HeaderMap, admin_token: &str) -> bool {
+    if admin_token.is_empty() {
+        return false;
+    }
+    let Some(val) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(token) = val.trim().strip_prefix("Bearer ") else {
+        return false;
+    };
+    token.as_bytes().ct_eq(admin_token.as_bytes()).into()
+}
+
+pub fn build_router(manager: Arc<WeatherFxManager>, admin_token: Option<String>) -> Router {
+    let tok = admin_token.unwrap_or_default();
+    let state = AppState {
+        manager,
+        admin_token: tok.clone(),
+    };
+
+    let mut router = Router::new()
+        .route("/weather-fx-runtime/manifest.json", get(handle_manifest))
+        .route("/weather-fx-runtime/:sha/:file", get(handle_asset))
+        .route("/webhooks/weather-fx", post(handle_webhook))
+        .route("/healthz", get(|| async { (StatusCode::OK, "ok\n") }));
+
+    if !tok.is_empty() {
+        router = router
+            .route("/api/weather-fx/status", get(handle_admin_status))
+            .route("/api/weather-fx/policy", put(handle_admin_policy).post(handle_admin_policy))
+            .route("/api/weather-fx/check", post(handle_admin_check))
+            .route("/api/weather-fx/apply", post(handle_admin_apply))
+            .route("/api/weather-fx/rollback", post(handle_admin_rollback));
+    }
+
+    router.with_state(state)
+}
+
+async fn handle_manifest(State(state): State<AppState>) -> Response {
+    let st = state.manager.status().await;
+    let short = &st.active_sha[..st.active_sha.len().min(8)];
+    let mut payload = serde_json::json!({
+        "active": !st.active_sha.is_empty(),
+        "version": st.active_version,
+        "commitSha": st.active_sha,
+        "shortSha": short,
+        "holidayDisplay": st.policy.holiday_display,
+        "updatedAt": st.last_update_at,
+    });
+    if !st.active_sha.is_empty() {
+        payload["jsUrl"] = serde_json::json!(format!("/weather-fx-runtime/{}/weather-fx-runtime.js", st.active_sha));
+        payload["cssUrl"] = serde_json::json!(format!("/weather-fx-runtime/{}/weather-fx-runtime.css", st.active_sha));
+    }
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(payload),
+    )
+        .into_response()
+}
+
+async fn handle_asset(
+    State(state): State<AppState>,
+    AxumPath((sha, file)): AxumPath<(String, String)>,
+) -> Response {
+    let sha_lower = sha.to_ascii_lowercase();
+    if !is_valid_hex_sha(&sha_lower) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let content_type = match file.as_str() {
+        "weather-fx-runtime.js" => "application/javascript; charset=utf-8",
+        "weather-fx-runtime.css" => "text/css; charset=utf-8",
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let disk_path = state.manager.base_dir().join("releases").join(sha_lower).join(file);
+    let Ok(bytes) = fs::read(disk_path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn handle_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if state.manager.webhook_secret().is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "webhook secret not configured"})),
+        )
+            .into_response();
+    }
+    let sig = headers
+        .get("X-Hub-Signature-256")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !verify_webhook_signature(state.manager.webhook_secret(), &body, sig) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "invalid signature"})),
+        )
+            .into_response();
+    }
+
+    let evt = headers
+        .get("X-GitHub-Event")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if evt == "ping" {
+        return (StatusCode::OK, Json(serde_json::json!({"ok": true, "event": "ping"}))).into_response();
+    }
+    if evt != "push" && evt != "release" && evt != "workflow_run" {
+        return (StatusCode::OK, Json(serde_json::json!({"ok": true, "ignored": evt}))).into_response();
+    }
+    if evt == "workflow_run" {
+        if let Ok(wr) = serde_json::from_slice::<WorkflowRunEvent>(&body) {
+            let conclusion = wr.workflow_run.map(|w| w.conclusion).unwrap_or_default();
+            if wr.action != "completed" || conclusion != "success" {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({"ok": true, "ignored": "workflow_run not completed/success"})),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    match state.manager.check_or_apply("webhook", false, "").await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({"error": err})),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_admin_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !check_bearer(&headers, &state.admin_token) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
+    }
+    let st = state.manager.status().await;
+    (StatusCode::OK, Json(serde_json::json!({"ok": true, "status": st}))).into_response()
+}
+
+async fn handle_admin_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(policy): Json<Policy>,
+) -> Response {
+    if !check_bearer(&headers, &state.admin_token) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
+    }
+    let norm = state.manager.set_policy(policy).await;
+    (StatusCode::OK, Json(serde_json::json!({"ok": true, "policy": norm}))).into_response()
+}
+
+async fn handle_admin_check(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !check_bearer(&headers, &state.admin_token) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
+    }
+    match state.manager.check_or_apply("manual", false, "").await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": err}))).into_response(),
+    }
+}
+
+async fn handle_admin_apply(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<ApplyBody>>,
+) -> Response {
+    if !check_bearer(&headers, &state.admin_token) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
+    }
+    let (target_ref, force) = match body {
+        Some(Json(b)) => (b.r#ref.trim().to_string(), b.force.unwrap_or(true)),
+        None => (String::new(), true),
+    };
+    match state.manager.check_or_apply("manual", force, &target_ref).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": err}))).into_response(),
+    }
+}
+
+async fn handle_admin_rollback(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !check_bearer(&headers, &state.admin_token) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
+    }
+    match state.manager.rollback().await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": err}))).into_response(),
+    }
+}

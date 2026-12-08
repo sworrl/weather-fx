@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 export * from './spectralNoise';
 export * from './atmosphericPhysics';
 export * from './weatherCatalog';
+export * from './holidayDataset';
 export * from './specialEvents';
 export * from './frostGenerator';
 export * from './weatherFetcher';
@@ -8,3 +11,4 @@ export * from './seasonalTheme';
 export * from './surfacePhysics';
 export * from './footerBasinEngine';
 export * from './updatePolicy';
+export * from './brandMark';

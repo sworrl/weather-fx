@@ -165,6 +165,11 @@ try {
       afterLoadWaitMs: 400,
     },
     {
+      file: 'humidity-coastal-condensation.png',
+      url: `http://localhost:${PORT}/?wx=clear&rh=95&event=none`,
+      waitMs: 1800,
+    },
+    {
       file: 'footer-snowplow.png',
       url: `http://localhost:${PORT}/?wx=snow&power=3&event=none`,
       waitMs: 900,
@@ -204,7 +209,7 @@ try {
   }
 
   cdp.close();
-  console.log('All 5 screenshots captured with 0 console/runtime errors.');
+  console.log('All 6 screenshots captured with 0 console/runtime errors.');
 } finally {
   killProc(browserProc);
   killProc(viteProc);

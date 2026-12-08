@@ -3,9 +3,14 @@ import { useAtmosphere } from './AtmosphereContext';
 import { useIsDark } from './useIsDark';
 import type { WeatherCondition } from '../core/weatherCatalog';
 
-type ShaderKind = 'drops' | 'mist' | 'solar' | 'frostglass' | 'none';
+type ShaderKind = 'drops' | 'mist' | 'solar' | 'frostglass' | 'humid' | 'none';
 
-function resolveShaderKind(condition: WeatherCondition, frostLevel: number, isDay: boolean): ShaderKind {
+function resolveShaderKind(
+  condition: WeatherCondition,
+  frostLevel: number,
+  isDay: boolean,
+  condensationIndex: number,
+): ShaderKind {
   switch (condition) {
     case 'rain':
     case 'freezing_rain':
@@ -16,14 +21,19 @@ function resolveShaderKind(condition: WeatherCondition, frostLevel: number, isDa
     case 'freezing_fog':
     case 'haze':
     case 'cloudy':
+      if ((condition === 'cloudy' || condition === 'haze') && condensationIndex >= 0.42 && frostLevel === 0) {
+        return 'humid';
+      }
       return 'mist';
     case 'frost':
     case 'snow':
       return frostLevel >= 0.45 ? 'frostglass' : 'none';
     case 'heat':
-      return 'solar';
+      return condensationIndex >= 0.35 ? 'humid' : 'solar';
     case 'clear':
-      return isDay ? 'solar' : 'none';
+    case 'wind':
+      if (frostLevel === 0 && condensationIndex >= 0.18) return 'humid';
+      return condition === 'clear' && isDay ? 'solar' : 'none';
     default:
       return 'none';
   }
@@ -178,7 +188,15 @@ uniform vec2 u_res;
 uniform float u_power;
 uniform float u_kind;
 uniform float u_dark;
+uniform float u_humidity;
+uniform vec2 u_mouse;
+uniform float u_mouse_power;
 
+vec2 hash22(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.xx + p3.yz) * p3.zy);
+}
 float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
 float noise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
   return mix(mix(hash(i),hash(i+vec2(1,0)),f.x), mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x), f.y); }
@@ -207,6 +225,22 @@ void main() {
     float edgeWeight = mix(0.38, 1.0, smoothstep(0.72, 0.05, uv.y) * 0.58 + abs(uv.x - 0.5) * 0.85);
     col = fogCol;
     baseAlpha = mask * edgeWeight * (0.05 + u_power * 0.28);
+
+    // Subtle Beysens coastal lens beads along viewport margins during humid fog-bank states
+    vec2 centered = (uv - 0.5) * vec2(1.12, 1.32);
+    float rimZone = smoothstep(0.44, 0.96, length(centered));
+    vec2 st = p * 28.0;
+    vec2 gid = floor(st);
+    vec2 gv = fract(st) - 0.5;
+    vec2 rn = hash22(gid);
+    float bActive = step(rn.x, u_humidity * 0.62);
+    float bDist = length(gv - (rn - 0.5) * 0.5);
+    float bRad = mix(0.08, 0.22, rn.y);
+    float bead = smoothstep(bRad, bRad * 0.35, bDist) * bActive * rimZone;
+    float wipeDist = length((gl_FragCoord.xy - u_mouse * u_res.xy) / max(1.0, u_res.y));
+    float wipeMask = mix(1.0, smoothstep(0.06, 0.22, wipeDist), clamp(u_mouse_power, 0.0, 1.0) * 0.92);
+    baseAlpha = clamp(baseAlpha + bead * 0.14 * u_humidity * wipeMask, 0.0, 0.52);
+    col = mix(col, vec3(0.86, 0.95, 1.0), bead * 0.35 * u_humidity);
   } else if (u_kind < 1.5) {
     float glint = smoothstep(0.84, 0.97, fine) * mist;
     col = mix(rimeCol, vec3(1.0), glint);
@@ -222,6 +256,85 @@ void main() {
 
   float outA = clamp(baseAlpha, 0.0, 0.50);
   gl_FragColor = vec4(col * outA, outA);
+}
+`;
+
+const HUMID_FRAG = `
+precision highp float;
+uniform float u_time;
+uniform vec2 u_res;
+uniform float u_humidity;
+uniform float u_mie;
+uniform float u_dark;
+uniform vec2 u_mouse;
+uniform float u_mouse_power;
+
+vec2 hash22(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.xx + p3.yz) * p3.zy);
+}
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
+float noise(vec2 p){
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+float fbm(vec2 p){
+  float v = 0.0;
+  float a = 0.5;
+  for (int i = 0; i < 4; i++) {
+    v += a * noise(p);
+    p *= 2.08;
+    a *= 0.5;
+  }
+  return v;
+}
+
+vec3 cellBeads(vec2 uvAsp, float scale, float thresh) {
+  vec2 st = uvAsp * scale;
+  vec2 id = floor(st);
+  vec2 gv = fract(st) - 0.5;
+  vec2 rn = hash22(id);
+  float active = step(rn.x, thresh);
+  vec2 offset = (rn - 0.5) * 0.48;
+  vec2 d = gv - offset;
+  float r = mix(0.08, 0.24, rn.y);
+  float dist = length(d);
+  float mask = smoothstep(r, r * 0.34, dist) * active;
+  vec2 norm = dist < r ? (d / max(0.001, r)) * active : vec2(0.0);
+  return vec3(norm * mask, mask);
+}
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_res.xy;
+  vec2 aspect = uv * vec2(u_res.x / max(1.0, u_res.y), 1.0);
+  vec2 centered = (uv - 0.5) * vec2(1.08, 1.24);
+  float rimDist = length(centered);
+
+  float n = fbm(aspect * 3.1 + vec2(u_time * 0.02, -u_time * 0.012));
+  float breathZone = smoothstep(0.42 - u_humidity * 0.16, 1.04, rimDist + (n - 0.5) * 0.24);
+
+  // Two-scale Beysens dropwise condensation spectrum (coarse primary droplets + interstitial satellites)
+  vec3 coarse = cellBeads(aspect, 18.0, 0.24 + u_humidity * 0.52);
+  vec3 fine = cellBeads(aspect + vec2(0.41, 0.19), 34.0, 0.35 + u_humidity * 0.55);
+
+  float wipeDist = length((gl_FragCoord.xy - u_mouse * u_res.xy) / max(1.0, u_res.y));
+  float wipeMask = mix(1.0, smoothstep(0.06, 0.23, wipeDist), clamp(u_mouse_power, 0.0, 1.0) * 0.92);
+
+  vec2 norm = coarse.xy + fine.xy * 0.65;
+  float dropMask = clamp((coarse.z * 0.72 + fine.z * 0.45) * breathZone * wipeMask, 0.0, 1.0);
+  float spec = pow(clamp(dot(normalize(vec3(-norm.x, -norm.y, 0.72)), normalize(vec3(-0.5, 0.76, 0.62))), 0.0, 1.0), 7.0) * dropMask;
+
+  // Mie forward-scattering vapor veil
+  float mieVeil = n * (0.04 + u_mie * 0.14) * mix(0.45, 1.0, breathZone) * wipeMask;
+  float filmAlpha = breathZone * (0.03 + u_humidity * 0.14) * wipeMask;
+  float alpha = clamp(filmAlpha + dropMask * (0.06 + u_humidity * 0.20) + spec * 0.22 + mieVeil, 0.0, 0.42);
+
+  vec3 vaporCol = u_dark > 0.5 ? vec3(0.68, 0.83, 0.93) : vec3(0.88, 0.95, 0.99);
+  vec3 dropCol = mix(vaporCol, vec3(0.95, 0.99, 1.0), clamp(spec * 1.4, 0.0, 1.0));
+  gl_FragColor = vec4(dropCol * alpha, alpha);
 }
 `;
 
@@ -257,21 +370,27 @@ void main() {
 `;
 
 export function AtmosphereWebGL() {
-  const { enabled, condition, intensity, frost, weather, slot } = useAtmosphere();
+  const { enabled, condition, intensity, frost, humidity, weather, slot } = useAtmosphere();
   const isDark = useIsDark();
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   const isDay = weather.available ? weather.isDay !== false : slot !== 'night' && slot !== 'pre-dawn' && slot !== 'dusk';
-  const shaderKind = enabled ? resolveShaderKind(condition, frost.level, isDay) : 'none';
+  const shaderKind = enabled
+    ? resolveShaderKind(condition, frost.level, isDay, humidity.condensationIndex)
+    : 'none';
 
   const intensityRef = useRef(intensity);
   const conditionRef = useRef(condition);
   const darkRef = useRef(isDark);
+  const humidityCondRef = useRef(humidity.condensationIndex);
+  const mieBloomRef = useRef(humidity.mieBloom);
   useEffect(() => {
     intensityRef.current = intensity;
     conditionRef.current = condition;
     darkRef.current = isDark;
-  }, [intensity, condition, isDark]);
+    humidityCondRef.current = humidity.condensationIndex;
+    mieBloomRef.current = humidity.mieBloom;
+  }, [intensity, condition, isDark, humidity.condensationIndex, humidity.mieBloom]);
 
   useEffect(() => {
     const cv = canvasRef.current;
@@ -288,7 +407,9 @@ export function AtmosphereWebGL() {
           ? MIST_FRAG
           : shaderKind === 'frostglass'
             ? FROSTGLASS_FRAG
-            : SOLAR_FRAG;
+            : shaderKind === 'humid'
+              ? HUMID_FRAG
+              : SOLAR_FRAG;
 
     const compile = (type: number, src: string) => {
       const sh = gl.createShader(type);
@@ -334,6 +455,8 @@ export function AtmosphereWebGL() {
       dark: gl.getUniformLocation(prog, 'u_dark'),
       kind: gl.getUniformLocation(prog, 'u_kind'),
       heat: gl.getUniformLocation(prog, 'u_heat'),
+      humidity: gl.getUniformLocation(prog, 'u_humidity'),
+      mie: gl.getUniformLocation(prog, 'u_mie'),
       mouse: gl.getUniformLocation(prog, 'u_mouse'),
       mousePower: gl.getUniformLocation(prog, 'u_mouse_power'),
     };
@@ -386,6 +509,8 @@ export function AtmosphereWebGL() {
         gl.uniform1f(U.kind, k);
       }
       if (U.heat) gl.uniform1f(U.heat, cond === 'heat' ? 1.0 : 0.0);
+      if (U.humidity) gl.uniform1f(U.humidity, humidityCondRef.current);
+      if (U.mie) gl.uniform1f(U.mie, mieBloomRef.current);
       if (mouseState.power > 0.005) {
         const idleMs = performance.now() - mouseState.lastAt;
         if (idleMs > 90) mouseState.power = Math.max(0, mouseState.power - 0.032);

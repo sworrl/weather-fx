@@ -1,20 +1,60 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 /**
- * Special events and holiday calendar anchored to an IANA timezone (defaults to
- * America/New_York). Supports overlapping holidays simultaneously, Thanksgiving
- * (4th Thursday of November), and 2025-2035 lookup tables for Hanukkah and
- * Lunar New Year.
+ * Special events and comprehensive 60-holiday calendar anchored to an IANA timezone
+ * (defaults to America/New_York). Supports overlapping holidays simultaneously,
+ * U.S. federal/floating rules, astronomical equinoxes/solstices, Gregorian Easter,
+ * plus Hebrew, Islamic, Hindu, Buddhist, and Chinese lunisolar observances.
  */
 
-export type SpecialEventId =
-  | 'hanukkah'
-  | 'christmas'
-  | 'newyear'
-  | 'lunar'
-  | 'valentine'
-  | 'stpatricks'
-  | 'july4'
-  | 'halloween'
-  | 'thanksgiving';
+import {
+  HANUKKAH_FIRST_EVE,
+  HOLIDAY_CATEGORY_LABELS,
+  HOLIDAY_DATASET,
+  HOLIDAY_MAP,
+  addCalendarDays,
+  computeAstronomicalSeasonDates,
+  computeGoodFriday,
+  computeGregorianEaster,
+  computeInaugurationDate,
+  dateFromUtcDayNumber,
+  getHolidaysForYear,
+  lastWeekdayOfMonth,
+  nthWeekdayOfMonth,
+  resolveHolidayDatesForYear,
+  utcDayNumber,
+  type CalendarDate,
+  type HolidayCategory,
+  type HolidayDefinition,
+  type HolidayMotifKind,
+  type HolidayOccurrence,
+  type HolidayRuleType,
+  type SpecialEventId,
+} from './holidayDataset';
+
+export {
+  HOLIDAY_CATEGORY_LABELS,
+  HOLIDAY_DATASET,
+  HOLIDAY_MAP,
+  addCalendarDays,
+  computeAstronomicalSeasonDates,
+  computeGoodFriday,
+  computeGregorianEaster,
+  computeInaugurationDate,
+  dateFromUtcDayNumber,
+  getHolidaysForYear,
+  lastWeekdayOfMonth,
+  nthWeekdayOfMonth,
+  resolveHolidayDatesForYear,
+  utcDayNumber,
+  type CalendarDate,
+  type HolidayCategory,
+  type HolidayDefinition,
+  type HolidayMotifKind,
+  type HolidayOccurrence,
+  type HolidayRuleType,
+  type SpecialEventId,
+};
 
 export type HolidayDisplayMode = 'ephemeral' | 'pill' | 'both' | 'off';
 
@@ -35,52 +75,26 @@ export interface SpecialEventInfo {
   id: SpecialEventId;
   label: string;
   shortLabel: string;
-  night?: number;
+  category: HolidayCategory;
+  motif: HolidayMotifKind;
+  night?: number | undefined;
   accent: string;
   accentSoft: string;
   glow: string;
-  wintryBoost?: number;
+  sparkRgb: readonly [string, string, string];
+  fireworks?: boolean | undefined;
+  wintryBoost?: number | undefined;
+  dateRule: string;
+  established?: string | undefined;
+  history: string;
 }
 
-export const EVENT_CATALOG: { id: SpecialEventId; label: string }[] = [
-  { id: 'hanukkah', label: 'Hanukkah' },
-  { id: 'christmas', label: 'Christmas' },
-  { id: 'newyear', label: 'New Year' },
-  { id: 'lunar', label: 'Lunar New Year' },
-  { id: 'valentine', label: "Valentine's" },
-  { id: 'stpatricks', label: "St. Patrick's" },
-  { id: 'july4', label: 'July 4th' },
-  { id: 'halloween', label: 'Halloween' },
-  { id: 'thanksgiving', label: 'Thanksgiving' },
-];
-
-const HANUKKAH_FIRST_EVE: Record<number, [number, number]> = {
-  2025: [12, 14],
-  2026: [12, 4],
-  2027: [12, 24],
-  2028: [12, 12],
-  2029: [12, 1],
-  2030: [12, 20],
-  2031: [12, 9],
-  2032: [11, 27],
-  2033: [12, 16],
-  2034: [12, 6],
-  2035: [12, 25],
-};
-
-const LUNAR_NEW_YEAR: Record<number, [number, number]> = {
-  2025: [1, 29],
-  2026: [2, 17],
-  2027: [2, 6],
-  2028: [1, 26],
-  2029: [2, 13],
-  2030: [2, 3],
-  2031: [1, 23],
-  2032: [2, 11],
-  2033: [1, 31],
-  2034: [2, 19],
-  2035: [2, 8],
-};
+export const EVENT_CATALOG: { id: SpecialEventId; label: string; category: HolidayCategory }[] =
+  HOLIDAY_DATASET.map((h) => ({
+    id: h.id,
+    label: h.shortLabel,
+    category: h.category,
+  }));
 
 export interface ZonedDateParts {
   year: number;
@@ -122,10 +136,6 @@ export function getZonedDateParts(now: Date, timeZone = 'America/New_York'): Zon
   return { year, month, day, hour };
 }
 
-function utcDayNumber(y: number, m: number, d: number): number {
-  return Math.floor(Date.UTC(y, m - 1, d) / 86_400_000);
-}
-
 function detectHanukkahNight(z: ZonedDateParts): number | null {
   for (const checkYear of [z.year, z.year - 1]) {
     const start = HANUKKAH_FIRST_EVE[checkYear];
@@ -139,116 +149,64 @@ function detectHanukkahNight(z: ZonedDateParts): number | null {
   return null;
 }
 
-function detectThanksgivingWindow(z: ZonedDateParts): boolean {
-  if (z.month !== 11) return false;
-  const nov1Dow = new Date(Date.UTC(z.year, 10, 1)).getUTCDay();
-  const firstThursday = 1 + ((4 - nov1Dow + 7) % 7);
-  const fourthThursday = firstThursday + 21;
-  return z.day >= fourthThursday - 1 && z.day <= fourthThursday + 1;
-}
-
 function buildEvent(id: SpecialEventId, z: ZonedDateParts, overrideNight?: number): SpecialEventInfo {
+  const meta = HOLIDAY_MAP[id];
   const clampNight = (n: number) => Math.max(1, Math.min(8, Math.round(n)));
-  switch (id) {
-    case 'hanukkah': {
-      const night =
-        overrideNight != null && Number.isFinite(overrideNight)
-          ? clampNight(overrideNight)
-          : (detectHanukkahNight(z) ?? 4);
-      return {
-        id: 'hanukkah',
-        label: `Hanukkah · Night ${night}`,
-        shortLabel: `Night ${night}`,
-        night,
-        accent: '#38bdf8',
-        accentSoft: 'rgba(56, 189, 248, 0.24)',
-        glow: 'rgba(251, 191, 36, 0.40)',
-        wintryBoost: 0.32,
-      };
-    }
-    case 'christmas': {
-      const isCoreDay = z.month === 12 && (z.day === 24 || z.day === 25);
-      return {
-        id: 'christmas',
-        label: isCoreDay ? 'Merry Christmas' : 'Holiday Season',
-        shortLabel: isCoreDay ? 'Christmas' : 'Holidays',
-        accent: '#e11d48',
-        accentSoft: 'rgba(52, 211, 153, 0.24)',
-        glow: 'rgba(251, 191, 36, 0.42)',
-        wintryBoost: 0.42,
-      };
-    }
-    case 'newyear': {
-      const isEve = z.month === 12 && z.day === 31;
-      return {
-        id: 'newyear',
-        label: isEve ? "New Year's Eve" : 'Happy New Year',
-        shortLabel: 'New Year',
-        accent: '#fde68a',
-        accentSoft: 'rgba(253, 230, 138, 0.24)',
-        glow: 'rgba(248, 250, 252, 0.42)',
-        wintryBoost: 0.28,
-      };
-    }
-    case 'lunar':
-      return {
-        id: 'lunar',
-        label: 'Lunar New Year',
-        shortLabel: 'Lunar New Year',
-        accent: '#ef4444',
-        accentSoft: 'rgba(239, 68, 68, 0.22)',
-        glow: 'rgba(251, 191, 36, 0.44)',
-      };
-    case 'valentine':
-      return {
-        id: 'valentine',
-        label: "Valentine's Day",
-        shortLabel: "Valentine's",
-        accent: '#fb7185',
-        accentSoft: 'rgba(251, 113, 133, 0.22)',
-        glow: 'rgba(253, 230, 138, 0.36)',
-      };
-    case 'stpatricks':
-      return {
-        id: 'stpatricks',
-        label: "St. Patrick's Day",
-        shortLabel: "St. Patrick's",
-        accent: '#34d399',
-        accentSoft: 'rgba(52, 211, 153, 0.24)',
-        glow: 'rgba(212, 167, 70, 0.38)',
-      };
-    case 'july4':
-      return {
-        id: 'july4',
-        label: 'Independence Day',
-        shortLabel: 'July 4th',
-        accent: '#60a5fa',
-        accentSoft: 'rgba(96, 165, 250, 0.24)',
-        glow: 'rgba(239, 68, 68, 0.36)',
-      };
-    case 'halloween':
-      return {
-        id: 'halloween',
-        label: 'Halloween',
-        shortLabel: 'Halloween',
-        accent: '#f97316',
-        accentSoft: 'rgba(167, 139, 250, 0.24)',
-        glow: 'rgba(249, 115, 22, 0.40)',
-      };
-    case 'thanksgiving':
-      return {
-        id: 'thanksgiving',
-        label: 'Thanksgiving',
-        shortLabel: 'Thanksgiving',
-        accent: '#f59e0b',
-        accentSoft: 'rgba(245, 158, 11, 0.24)',
-        glow: 'rgba(217, 119, 6, 0.38)',
-      };
+
+  if (id === 'hanukkah') {
+    const night =
+      overrideNight != null && Number.isFinite(overrideNight)
+        ? clampNight(overrideNight)
+        : (detectHanukkahNight(z) ?? 4);
+    return {
+      id: 'hanukkah',
+      label: `Hanukkah · Night ${night}`,
+      shortLabel: `Night ${night}`,
+      category: meta.category,
+      motif: meta.motif,
+      night,
+      accent: meta.accent,
+      accentSoft: meta.accentSoft,
+      glow: meta.glow,
+      sparkRgb: meta.sparkRgb,
+      wintryBoost: meta.wintryBoost,
+      dateRule: meta.dateRule,
+      established: meta.established,
+      history: meta.history,
+    };
   }
+
+  let label = meta.name;
+  let shortLabel = meta.shortLabel;
+  if (id === 'christmas') {
+    const isCoreDay = z.month === 12 && (z.day === 24 || z.day === 25);
+    label = isCoreDay ? 'Merry Christmas' : 'Holiday Season';
+    shortLabel = isCoreDay ? 'Christmas' : 'Holidays';
+  } else if (id === 'newyear') {
+    const isEve = z.month === 12 && z.day === 31;
+    label = isEve ? "New Year's Eve" : 'Happy New Year';
+  }
+
+  return {
+    id,
+    label,
+    shortLabel,
+    category: meta.category,
+    motif: meta.motif,
+    accent: meta.accent,
+    accentSoft: meta.accentSoft,
+    glow: meta.glow,
+    sparkRgb: meta.sparkRgb,
+    fireworks: meta.fireworks,
+    wintryBoost: meta.wintryBoost,
+    dateRule: meta.dateRule,
+    established: meta.established,
+    history: meta.history,
+  };
 }
 
 export function isValidSpecialEventId(value: string | null | undefined): value is SpecialEventId {
-  return EVENT_CATALOG.some((e) => e.id === value);
+  return typeof value === 'string' && value in HOLIDAY_MAP;
 }
 
 export function parseSpecialEventParam(
@@ -269,11 +227,16 @@ export function parseSpecialEventParam(
   return ids.length > 0 ? ids : null;
 }
 
+export interface DetectSpecialEventsOptions {
+  categories?: readonly HolidayCategory[] | undefined;
+}
+
 export function detectSpecialEvents(
   now: Date,
   overrideIds?: SpecialEventId[] | SpecialEventId | 'none' | 'auto' | null,
   overrideNight?: number,
   timeZone = 'America/New_York',
+  options?: DetectSpecialEventsOptions,
 ): SpecialEventInfo[] {
   if (overrideIds === 'none') return [];
 
@@ -294,47 +257,57 @@ export function detectSpecialEvents(
     }
   }
 
+  const todayNum = utcDayNumber(z.year, z.month, z.day);
   const found: SpecialEventInfo[] = [];
+  const allowedCategories = options?.categories;
+
   const push = (id: SpecialEventId, night?: number) => {
+    const meta = HOLIDAY_MAP[id];
+    if (!meta) return;
+    if (allowedCategories && allowedCategories.length > 0 && !allowedCategories.includes(meta.category)) {
+      return;
+    }
     if (!found.some((e) => e.id === id)) {
       found.push(buildEvent(id, z, night));
     }
   };
 
-  if ((z.month === 12 && z.day === 31) || (z.month === 1 && z.day === 1)) {
-    push('newyear');
-  }
-  if (z.month === 12 && (z.day === 24 || z.day === 25)) {
-    push('christmas');
-  }
+  // Multi-day Hanukkah check uses exact 16:00 sundown window
   const hanukkahNight = detectHanukkahNight(z);
   if (hanukkahNight !== null) {
     push('hanukkah', hanukkahNight);
   }
+
+  // Seasonal holiday season window for Christmas Dec 13-26 (preserves prior ambient window)
   if (z.month === 12 && z.day >= 13 && z.day <= 26) {
     push('christmas');
   }
-  const lny = LUNAR_NEW_YEAR[z.year];
-  if (lny) {
-    const diff = utcDayNumber(z.year, z.month, z.day) - utcDayNumber(z.year, lny[0], lny[1]);
-    if (diff === -1 || diff === 0) {
-      push('lunar');
+
+  // Check resolved dates across z.year and z.year - 1 (captures Dec 26 - Jan 1 Kwanzaa)
+  for (const checkYear of [z.year, z.year - 1]) {
+    const occurrences = getHolidaysForYear(checkYear, allowedCategories);
+    for (const occ of occurrences) {
+      const id = occ.holiday.id;
+      if (id === 'hanukkah') continue;
+      const startNum = utcDayNumber(occ.start.year, occ.start.month, occ.start.day);
+      const endNum = utcDayNumber(occ.end.year, occ.end.month, occ.end.day);
+
+      // Lead-in eve windows for flagship US/global dates matching prior behavior
+      let windowStart = startNum;
+      let windowEnd = endNum;
+      if (id === 'thanksgiving') {
+        windowStart = startNum - 1;
+        windowEnd = endNum + 1;
+      } else if (id === 'lunar' || id === 'valentine' || id === 'july4') {
+        windowStart = startNum - 1;
+      } else if (id === 'halloween') {
+        windowStart = startNum - 3;
+      }
+
+      if (todayNum >= windowStart && todayNum <= windowEnd) {
+        push(id);
+      }
     }
-  }
-  if (z.month === 2 && (z.day === 13 || z.day === 14)) {
-    push('valentine');
-  }
-  if (z.month === 3 && z.day === 17) {
-    push('stpatricks');
-  }
-  if (z.month === 7 && (z.day === 3 || z.day === 4)) {
-    push('july4');
-  }
-  if (z.month === 10 && z.day >= 28 && z.day <= 31) {
-    push('halloween');
-  }
-  if (detectThanksgivingWindow(z)) {
-    push('thanksgiving');
   }
 
   return found;
@@ -345,6 +318,7 @@ export function detectSpecialEvent(
   overrideId?: SpecialEventId | 'none' | 'auto' | null,
   overrideNight?: number,
   timeZone = 'America/New_York',
+  options?: DetectSpecialEventsOptions,
 ): SpecialEventInfo | null {
-  return detectSpecialEvents(now, overrideId, overrideNight, timeZone)[0] ?? null;
+  return detectSpecialEvents(now, overrideId, overrideNight, timeZone, options)[0] ?? null;
 }

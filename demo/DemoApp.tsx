@@ -8,12 +8,14 @@ import {
   FooterBasin,
   HOLIDAY_DISPLAY_MODES,
   WEATHER_CATALOG,
+  WeatherFxBrandMark,
   getSensorFrostStyle,
   sensorFreezeBadgeLabel,
   sensorFrostPower,
   useAtmosphere,
   useIsDark,
   type AtmosphereTelemetry,
+  type HolidayCategory,
   type HolidayDisplayMode,
   type PowerLevel,
 } from '../src';
@@ -111,12 +113,16 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
     intensity,
     rarity,
     intensityOverride,
+    humidityPct,
+    humidity,
+    humidityOverride,
     eventOverrides,
     spectralSeed,
     holidayDisplay,
     setWxOverride,
     setPowerOverride,
     setIntensityOverride,
+    setHumidityOverride,
     setEventOverrides,
     setHolidayDisplay,
     toggleEventOverride,
@@ -126,6 +132,7 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
   } = useAtmosphere();
   const isDark = useIsDark();
   const [sensorOffset, setSensorOffset] = useState(0);
+  const [holidayCat, setHolidayCat] = useState<'all' | HolidayCategory>('all');
 
   const toggleTheme = () => {
     const root = document.documentElement;
@@ -153,9 +160,9 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
     <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
       <header data-wfx-header className="wfx-header lab-header">
         <div className="lab-brand">
-          <strong className="lab-title lab-mono">WEATHER-FX // PHYSICS LAB</strong>
+          <WeatherFxBrandMark size="sm" showWordmark />
           <span className="lab-mono" style={{ fontSize: 12, color: 'var(--lab-muted)' }}>
-            P{power} {tierLabel}
+            P{power} {tierLabel} &middot; {humidity.rhPct}% RH
             {activeEvents.length > 0 ? ` · ${activeEvents.map((e) => e.shortLabel).join(' + ')}` : ''}
           </span>
         </div>
@@ -256,9 +263,63 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
               </button>
             </div>
 
-            <p className="lab-section-label lab-mono">Stackable Events</p>
-            <div className="lab-chip-grid" style={{ marginBottom: 16 }}>
-              {EVENT_CATALOG.map((ev) => {
+            <p className="lab-section-label lab-mono">
+              Humidity ({humidityPct}% RH &middot; {humidity.regimeLabel})
+            </p>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+              <input
+                type="range"
+                min={20}
+                max={100}
+                value={humidityPct}
+                onChange={(e) => setHumidityOverride(Number(e.target.value))}
+                style={{ flex: 1, accentColor: '#38bdf8' }}
+              />
+              <button
+                type="button"
+                data-wfx-ignore
+                onClick={() => setHumidityOverride('auto')}
+                className={`lab-chip ${humidityOverride === 'auto' ? 'lab-chip--on' : ''}`}
+              >
+                Auto
+              </button>
+              <button
+                type="button"
+                data-wfx-ignore
+                onClick={() => {
+                  setWxOverride('clear');
+                  setHumidityOverride(95);
+                }}
+                className={`lab-chip ${humidityOverride === 95 ? 'lab-chip--on' : ''}`}
+              >
+                Fog-Bank 95%
+              </button>
+            </div>
+
+            <p className="lab-section-label lab-mono">Stackable Events (60 Holidays)</p>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 6 }}>
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'us_federal', label: 'U.S.' },
+                  { id: 'cultural_seasonal', label: 'Cultural' },
+                  { id: 'world_religious', label: 'World' },
+                  { id: 'international', label: 'Intl' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  data-wfx-ignore
+                  onClick={() => setHolidayCat(tab.id)}
+                  className={`lab-chip ${holidayCat === tab.id ? 'lab-chip--on' : ''}`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+            <div className="lab-chip-grid" style={{ marginBottom: 16, maxHeight: 132, overflowY: 'auto' }}>
+              {EVENT_CATALOG.filter((ev) => holidayCat === 'all' || ev.category === holidayCat).map((ev) => {
                 const active =
                   eventOverrides !== 'none' &&
                   (Array.isArray(eventOverrides)
@@ -394,7 +455,30 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
               >
                 <span>Habit: {telemetry.dominantHabit}</span>
                 <span>Frost Pt: {telemetry.frostPointF}&deg;F</span>
+                <span>Dew Pt: {humidity.dewPointF}&deg;F (Spread {humidity.dewDepressionF}&deg;F)</span>
+                <span>Kohler gf: {humidity.kohlerGrowthFactor}x</span>
                 <span>Drop D0: {telemetry.medianDropMm} mm</span>
+              </div>
+              <div
+                style={{
+                  marginTop: 12,
+                  paddingTop: 10,
+                  borderTop: '1px solid var(--lab-border)',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+                  <WeatherFxBrandMark size="sm" />
+                  <WeatherFxBrandMark size="md" />
+                  <WeatherFxBrandMark size="lg" px={56} />
+                </div>
+                <span className="lab-mono" style={{ fontSize: 10.5, color: 'var(--lab-muted)' }}>
+                  Bespoke Icon Set (sm / md / lg) &middot; GNU AGPL-3.0
+                </span>
               </div>
             </div>
 
@@ -546,6 +630,12 @@ export function DemoApp() {
     frostPointF: 20,
     sloughEvents: 0,
     medianDropMm: 1.2,
+    humidityPct: 84,
+    dewPointF: 24,
+    dewDepressionF: 4,
+    kohlerGrowthFactor: 1.38,
+    condensationIndex: 0.45,
+    humidityRegimeLabel: 'Marine Layer Dew',
   });
 
   return (

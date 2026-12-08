@@ -217,6 +217,21 @@ html[data-wfx-wx='haze'] [data-wfx-header] {
   border-bottom-color: rgba(245, 158, 11, 0.35);
 }
 
+/* Coastal humidity / breath-figure glass sheen without ice or frost */
+html[data-wfx-humidity] .wfx-surface,
+html[data-wfx-humidity] [data-wfx-surface],
+html[data-wfx-humidity] .wfx-pill,
+html[data-wfx-humidity] [data-wfx-pill] {
+  box-shadow:
+    inset 0 1px 0 rgba(186, 230, 253, var(--wfx-humidity-op, 0.24)),
+    inset 0 0 18px rgba(125, 211, 252, calc(var(--wfx-humidity-op, 0.24) * 0.28));
+}
+
+html[data-wfx-humidity] .wfx-header,
+html[data-wfx-humidity] [data-wfx-header] {
+  border-bottom-color: rgba(125, 211, 252, var(--wfx-humidity-op, 0.26));
+}
+
 /* Per-sensor and cold-room temperature-reactive frost overlays */
 .wfx-temp-frost {
   position: relative;

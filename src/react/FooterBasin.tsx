@@ -7,6 +7,7 @@ import {
   type BasinHudState,
   type DemoFillKind,
 } from '../core/footerBasinEngine';
+import { AttributionFooter } from './AttributionFooter';
 
 export interface FooterBasinProps {
   /** Custom rig paint scheme, side lettering, and clearing button labels. */
@@ -42,7 +43,7 @@ export function FooterBasin({
   showDemoFills = true,
   className = '',
 }: FooterBasinProps = {}) {
-  const { enabled, condition, power, season, frost, weather } = useAtmosphere();
+  const { enabled, condition, power, season, frost, weather, commercialLicenseKey } = useAtmosphere();
   const isDark = useIsDark();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<FooterBasinEngine | null>(null);
@@ -157,7 +158,7 @@ export function FooterBasin({
     engineRef.current?.setWeather(enabled, condition, power, season, wind);
   }, [enabled, condition, power, season, frost.windMph, weather.windMph]);
 
-  if (!enabled) return null;
+  if (!enabled) return <AttributionFooter commercialLicenseKey={commercialLicenseKey} />;
 
   const handleClear = () => {
     const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
@@ -222,6 +223,7 @@ export function FooterBasin({
           )}
         </div>
       </div>
+      <AttributionFooter commercialLicenseKey={commercialLicenseKey} />
     </div>
   );
 }
