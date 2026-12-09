@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { useEffect } from 'react';
-import { registerWeatherFxAttribution } from '../core/brandMark';
+import { useEffect, useRef } from 'react';
+import { type AttributionHandle, registerWeatherFxAttribution } from '../core/brandMark';
 import { useIsDark } from './useIsDark';
 
 export interface AttributionFooterProps {
@@ -25,17 +25,28 @@ export function AttributionFooter({
 }: AttributionFooterProps = {}) {
   const autoDark = useIsDark();
   const isDark = theme === 'auto' ? autoDark : theme === 'dark';
+  const isDarkRef = useRef(isDark);
+  const handleRef = useRef<AttributionHandle | null>(null);
 
   useEffect(() => {
     const handle = registerWeatherFxAttribution({
       commercialLicenseKey,
-      isDark,
+      isDark: isDarkRef.current,
     });
+    handleRef.current = handle;
 
     return () => {
       handle.unregister();
+      if (handleRef.current === handle) {
+        handleRef.current = null;
+      }
     };
-  }, [commercialLicenseKey, isDark]);
+  }, [commercialLicenseKey]);
+
+  useEffect(() => {
+    isDarkRef.current = isDark;
+    handleRef.current?.updateTheme(isDark);
+  }, [isDark]);
 
   return null;
 }

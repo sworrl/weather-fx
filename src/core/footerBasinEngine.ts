@@ -39,6 +39,14 @@ export interface BasinHudState {
   hasContent: boolean;
 }
 
+export interface BasinAutoClearConfig {
+  enabled: boolean;
+  fullThresholdPct?: number;
+  scrollBottomThresholdPct?: number;
+  cooldownSec?: number;
+  fullDwellSec?: number;
+}
+
 interface RoosterParticle {
   x: number;
   y: number;
@@ -154,6 +162,17 @@ export class FooterBasinEngine {
   private clearedGlowTimer = 0;
   private drainLedsGreen = 0;
 
+  private autoClear: Required<BasinAutoClearConfig> = {
+    enabled: false,
+    fullThresholdPct: 86,
+    scrollBottomThresholdPct: 55,
+    cooldownSec: 14,
+    fullDwellSec: 3.5,
+  };
+  private autoClearCooldown = 0;
+  private fullDwellElapsed = 0;
+  private reducedMotion = false;
+
   private pointer = {
     active: false,
     x: -9999,
@@ -191,6 +210,106 @@ export class FooterBasinEngine {
   public onHudChange(cb: (hud: BasinHudState) => void): void {
     this.hudCallback = cb;
     this.emitHud(true);
+  }
+
+  public setAutoClear(config: Partial<BasinAutoClearConfig> | boolean): void {
+    if (typeof config === 'boolean') {
+      this.autoClear = { ...this.autoClear, enabled: config };
+    } else {
+      this.autoClear = {
+        enabled: config.enabled ?? this.autoClear.enabled,
+        fullThresholdPct: config.fullThresholdPct ?? this.autoClear.fullThresholdPct,
+        scrollBottomThresholdPct: config.scrollBottomThresholdPct ?? this.autoClear.scrollBottomThresholdPct,
+        cooldownSec: config.cooldownSec ?? this.autoClear.cooldownSec,
+        fullDwellSec: config.fullDwellSec ?? this.autoClear.fullDwellSec,
+      };
+    }
+    if (!this.autoClear.enabled) {
+      this.fullDwellElapsed = 0;
+    }
+  }
+
+  public setReducedMotion(reduced: boolean): void {
+    this.reducedMotion = Boolean(reduced);
+  }
+
+  /**
+   * Computes current accumulation fill percentage relative to the active storm
+   * equilibrium cap across snow, water, ice, leaves, and mist.
+   */
+  public getCapacityFillPct(): number {
+    const mode = this.effectiveMode();
+    if (mode === 'dry') return 0;
+
+    if (mode === 'snow') {
+      let sum = 0;
+      for (let i = 0; i < this.binsCount; i++) sum += this.snowBins[i] ?? 0;
+      const avg = sum / Math.max(1, this.binsCount);
+      const hudPct = Math.min(100, Math.round((avg / 38) * 100));
+      const maxSnow = 26 + this.power * 5;
+      const capPct = Math.min(100, Math.round((avg / Math.max(1, maxSnow)) * 100));
+      return Math.max(hudPct, capPct);
+    }
+
+    if (mode === 'water') {
+      let sum = 0;
+      for (let i = 0; i < this.binsCount; i++) sum += this.waterH[i] ?? 0;
+      const avg = sum / Math.max(1, this.binsCount);
+      const hudPct = Math.min(100, Math.round((avg / 34) * 100));
+      const maxWater = 20 + this.power * 4;
+      const capPct = Math.min(100, Math.round((avg / Math.max(1, maxWater)) * 100));
+      return Math.max(hudPct, capPct);
+    }
+
+    if (mode === 'ice') {
+      let sum = 0;
+      for (let i = 0; i < this.binsCount; i++) sum += this.iceBins[i] ?? 0;
+      const avg = sum / Math.max(1, this.binsCount);
+      const hudPct = Math.min(100, Math.round((avg / 24) * 100));
+      const maxIce = 14 + this.power * 3;
+      const capPct = Math.min(100, Math.round((avg / Math.max(1, maxIce)) * 100));
+      return Math.max(hudPct, capPct);
+    }
+
+    if (mode === 'leaves') {
+      const hudPct = Math.min(100, Math.round((this.leaves.length / 80) * 100));
+      const maxLeaves = 36 + this.power * 16;
+      const capPct = Math.min(100, Math.round((this.leaves.length / Math.max(1, maxLeaves)) * 100));
+      return Math.max(hudPct, capPct);
+    }
+
+    if (mode === 'mist') {
+      let sum = 0;
+      for (let i = 0; i < this.binsCount; i++) sum += this.mistDensity[i] ?? 0;
+      const avg = sum / Math.max(1, this.binsCount);
+      const hudPct = Math.min(100, Math.round(avg * 100));
+      const capPct = Math.min(100, Math.round((avg / 0.72) * 100));
+      return Math.max(hudPct, capPct);
+    }
+
+    return 0;
+  }
+
+  public notifyScrollAtBottom(reducedMotion = this.reducedMotion): boolean {
+    if (
+      !this.enabled ||
+      !this.autoClear.enabled ||
+      this.clearing ||
+      this.autoClearCooldown > 0 ||
+      !this.hasAccumulatedContent()
+    ) {
+      return false;
+    }
+    if (this.getCapacityFillPct() >= this.autoClear.scrollBottomThresholdPct) {
+      this.fullDwellElapsed = 0;
+      if (reducedMotion) {
+        this.clearInstantReducedMotion();
+      } else {
+        this.triggerClear();
+      }
+      return true;
+    }
+    return false;
   }
 
   public resize(w: number, h: number): void {
@@ -450,6 +569,8 @@ export class FooterBasinEngine {
     this.particles = [];
     this.clearing = false;
     this.clearedGlowTimer = 1.6;
+    this.autoClearCooldown = this.autoClear.cooldownSec;
+    this.fullDwellElapsed = 0;
     this.emitHud(true);
   }
 
@@ -660,11 +781,13 @@ export class FooterBasinEngine {
     if (!this.enabled) return;
     if (this.clearedGlowTimer > 0) this.clearedGlowTimer = Math.max(0, this.clearedGlowTimer - dt);
     if (this.drainLedsGreen > 0) this.drainLedsGreen = Math.max(0, this.drainLedsGreen - dt);
+    if (this.autoClearCooldown > 0) this.autoClearCooldown = Math.max(0, this.autoClearCooldown - dt);
 
     const mode = this.effectiveMode();
     const maxSnow = 26 + this.power * 5;
     const maxWater = 20 + this.power * 4;
     const maxIce = 14 + this.power * 3;
+    const maxMist = Math.min(0.92, 0.58 + this.power * 0.08);
 
     if (!this.clearing && !this.manualOverrideMode) {
       if (mode === 'snow') {
@@ -684,7 +807,10 @@ export class FooterBasinEngine {
         }
         if (Math.random() < dt * (4 + this.power * 4)) {
           const idx = Math.floor(Math.random() * this.binsCount);
-          this.waterV[idx] = (this.waterV[idx] ?? 0) - (35 + this.power * 16);
+          const imp = 35 + this.power * 16;
+          this.waterV[idx] = (this.waterV[idx] ?? 0) - imp;
+          if (idx > 0) this.waterV[idx - 1] = (this.waterV[idx - 1] ?? 0) + imp * 0.5;
+          if (idx + 1 < this.binsCount) this.waterV[idx + 1] = (this.waterV[idx + 1] ?? 0) + imp * 0.5;
           if (this.splashes.length < 32) {
             this.splashes.push({
               x: idx * BIN_W,
@@ -715,6 +841,14 @@ export class FooterBasinEngine {
             isPetal: this.season === 'spring',
             settled: false,
           });
+        }
+      } else if (mode === 'mist') {
+        const rate = dt * (0.045 + this.power * 0.025);
+        for (let i = 0; i < this.binsCount; i++) {
+          const cur = this.mistDensity[i] ?? 0;
+          if (cur < maxMist) {
+            this.mistDensity[i] = Math.min(maxMist, cur + rate * (0.75 + 0.25 * Math.sin(i * 0.2)));
+          }
         }
       } else if (mode === 'dry') {
         const tempC = fahrenheitToCelsius(this.tempF);
@@ -795,9 +929,27 @@ export class FooterBasinEngine {
         this.clearing = false;
         this.manualOverrideMode = null;
         this.clearedGlowTimer = 2.0;
+        this.autoClearCooldown = this.autoClear.cooldownSec;
+        this.fullDwellElapsed = 0;
         if (this.clearMode === 'water') this.drainLedsGreen = 3.0;
         this.emitHud(true);
       }
+    } else if (this.autoClear.enabled && this.autoClearCooldown <= 0 && this.hasAccumulatedContent()) {
+      if (this.getCapacityFillPct() >= this.autoClear.fullThresholdPct) {
+        this.fullDwellElapsed += dt;
+        if (this.fullDwellElapsed >= this.autoClear.fullDwellSec) {
+          this.fullDwellElapsed = 0;
+          if (this.reducedMotion) {
+            this.clearInstantReducedMotion();
+          } else {
+            this.triggerClear();
+          }
+        }
+      } else {
+        this.fullDwellElapsed = Math.max(0, this.fullDwellElapsed - dt);
+      }
+    } else {
+      this.fullDwellElapsed = 0;
     }
 
     for (let i = this.particles.length - 1; i >= 0; i--) {

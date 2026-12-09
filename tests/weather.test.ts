@@ -623,7 +623,8 @@ describe('frostGenerator sensor thresholds & non-uniformity', () => {
 
     const basinSrc = readFileSync(resolve(import.meta.dirname, '..', 'src', 'react', 'FooterBasin.tsx'), 'utf8');
     assert.ok(!basinSrc.includes('showDemoFills = true'));
-    assert.ok(basinSrc.includes('const showBar = isDemo || hud.hasContent || hud.clearing;'));
+    assert.ok(basinSrc.includes('const showBar = isDemo;'));
+    assert.ok(basinSrc.includes('notifyScrollAtBottom'));
   });
 });
 
@@ -869,5 +870,53 @@ describe('realistic atmospheric thermodynamics, ephemeris, optics, and basin cou
     }
     basin.step(0.05);
     assert.equal(basin.getHudState().hasContent, true);
+  });
+
+  it('auto-clears across snow, water, ice, leaves, and mist when full or near full at scroll bottom', () => {
+    for (const [cond, season] of [
+      ['snow', 'winter'],
+      ['rain', 'spring'],
+      ['freezing_rain', 'winter'],
+      ['wind', 'fall'],
+      ['fog', 'fall'],
+    ] as const) {
+      const basin = new FooterBasinEngine();
+      basin.resize(600, 140);
+      basin.setAutoClear({ enabled: true, fullThresholdPct: 92, scrollBottomThresholdPct: 60, cooldownSec: 12, fullDwellSec: 1.0 });
+      basin.setWeather(true, cond, 3, season, 10, cond === 'rain' ? 54 : 28, 85);
+
+      for (let t = 0; t < 240; t++) {
+        basin.step(0.08);
+        if (basin.getHudState().clearing) break;
+      }
+      assert.equal(basin.getHudState().clearing, true, `expected full auto-clear for ${cond}`);
+
+      // Complete clear cycle and verify cooldown blocks immediate re-trigger on scroll bottom
+      for (let t = 0; t < 80; t++) {
+        basin.step(0.08);
+      }
+      assert.equal(basin.getHudState().clearing, false);
+      assert.equal(basin.notifyScrollAtBottom(false), false);
+    }
+
+    // Demo mode keeps auto-clear off and scroll-bottom disabled
+    const demoBasin = new FooterBasinEngine();
+    demoBasin.resize(600, 140);
+    demoBasin.setAutoClear(false);
+    demoBasin.setWeather(true, 'snow', 3, 'winter', 12, 24, 85);
+    for (let t = 0; t < 160; t++) {
+      demoBasin.step(0.08);
+    }
+    assert.equal(demoBasin.getHudState().clearing, false);
+    assert.equal(demoBasin.notifyScrollAtBottom(false), false);
+
+    // Near-full scroll bottom triggers clear immediately when auto-clear is enabled
+    const scrollBasin = new FooterBasinEngine();
+    scrollBasin.resize(600, 140);
+    scrollBasin.setAutoClear({ enabled: true, fullThresholdPct: 95, scrollBottomThresholdPct: 60, cooldownSec: 10, fullDwellSec: 10 });
+    scrollBasin.setWeather(true, 'rain', 3, 'spring', 8, 52, 90);
+    assert.ok(scrollBasin.getCapacityFillPct() >= 60);
+    assert.equal(scrollBasin.notifyScrollAtBottom(false), true);
+    assert.equal(scrollBasin.getHudState().clearing, true);
   });
 });

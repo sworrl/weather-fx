@@ -18,6 +18,8 @@ export interface FooterBasinProps {
   demo?: boolean | undefined;
   /** Show quick demo-fill buttons ('Pile Snow', 'Pool Rain', 'Freeze Ice', 'Drift Leaves'). Default: false. */
   showDemoFills?: boolean | undefined;
+  /** Automatically clear basin when full or near full at scroll bottom. Defaults to !demo. */
+  autoClear?: boolean | undefined;
   /** Extra CSS class name on the basin container. */
   className?: string | undefined;
 }
@@ -44,6 +46,7 @@ export function FooterBasin({
   height = 156,
   demo,
   showDemoFills,
+  autoClear,
   className = '',
 }: FooterBasinProps = {}) {
   const {
@@ -64,6 +67,9 @@ export function FooterBasin({
   const engineRef = useRef<FooterBasinEngine | null>(null);
   const darkRef = useRef(isDark);
   const brandRef = useRef(brand);
+  const isDemo = Boolean(demo ?? showDemoFills ?? demoMode);
+  const autoClearEnabled = enabled && (autoClear ?? !isDemo);
+  const autoClearRef = useRef(autoClearEnabled);
   const [hud, setHud] = useState<BasinHudState>(INITIAL_HUD);
 
   useEffect(() => {
@@ -84,6 +90,7 @@ export function FooterBasin({
     if (!ctx) return;
 
     const engine = new FooterBasinEngine(brandRef.current);
+    engine.setAutoClear({ enabled: autoClearRef.current });
     engineRef.current = engine;
     engine.onHudChange((next) => setHud(next));
     registerBasinSink((evt) => engine.receiveDeposit(evt));
@@ -160,6 +167,9 @@ export function FooterBasin({
 
     return () => {
       registerBasinSink(null);
+      if (engineRef.current === engine) {
+        engineRef.current = null;
+      }
       if (rafId) cancelAnimationFrame(rafId);
       if (ro) ro.disconnect();
       window.removeEventListener('resize', syncSize);
@@ -168,12 +178,39 @@ export function FooterBasin({
       canvas.removeEventListener('pointerleave', onLeave);
       document.removeEventListener('visibilitychange', onVis);
     };
-  }, [height, registerBasinSink]);
+  }, [enabled, height, registerBasinSink]);
 
   useEffect(() => {
     const wind = frost.windMph || weather.windMph || 6;
     engineRef.current?.setWeather(enabled, condition, power, season, wind, effectiveTempF, humidityPct);
   }, [enabled, condition, power, season, frost.windMph, weather.windMph, effectiveTempF, humidityPct]);
+
+  useEffect(() => {
+    autoClearRef.current = autoClearEnabled;
+    const engine = engineRef.current;
+    if (!engine) return;
+    const isReduced = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    engine.setReducedMotion(isReduced());
+    engine.setAutoClear({ enabled: autoClearEnabled });
+
+    if (!autoClearEnabled) return;
+
+    const checkScrollBottom = () => {
+      const doc = document.documentElement;
+      const scrollable = doc.scrollHeight - window.innerHeight > 80;
+      const atBottom = scrollable && window.scrollY + window.innerHeight >= doc.scrollHeight - 48;
+      if (atBottom) {
+        engine.notifyScrollAtBottom(isReduced());
+      }
+    };
+
+    window.addEventListener('scroll', checkScrollBottom, { passive: true });
+    window.addEventListener('resize', checkScrollBottom, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', checkScrollBottom);
+      window.removeEventListener('resize', checkScrollBottom);
+    };
+  }, [autoClearEnabled]);
 
   if (!enabled) return <AttributionFooter commercialLicenseKey={commercialLicenseKey} />;
 
@@ -186,9 +223,8 @@ export function FooterBasin({
     engineRef.current?.triggerClear();
   };
 
-  const isDemo = Boolean(demo ?? showDemoFills ?? demoMode);
   const showDemoFillBtns = Boolean((showDemoFills ?? demo ?? demoMode) && isDemo);
-  const showBar = isDemo || hud.hasContent || hud.clearing;
+  const showBar = isDemo;
   const isPrecipCondition =
     condition === 'snow' ||
     condition === 'sleet' ||
