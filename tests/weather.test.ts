@@ -91,6 +91,9 @@ import {
   buildSyntheticGlyphProfile,
   isWordartCandidate,
   sampleBottomAttachX,
+  detectSolidOuterRingSpreadPx,
+  extractPolarRingSignature,
+  estimateRingAngleDeltaRad,
   type ActiveCollider,
 } from '../dist/core.js';
 import {
@@ -1717,5 +1720,131 @@ describe('wordart glyph contour physics and button animation shedding (v1.8.0)',
       else g['Element'] = prevEl;
       if (prevScrollYDesc) Object.defineProperty(globalThis, 'scrollY', prevScrollYDesc);
     }
+  });
+
+  it('detects solid CSS outer rings without double-counting blurred drop shadows', () => {
+    assert.equal(detectSolidOuterRingSpreadPx('none'), 0);
+    assert.equal(detectSolidOuterRingSpreadPx('rgba(0, 0, 0, 0.7) 0px 6px 30px 0px'), 0);
+    assert.equal(
+      detectSolidOuterRingSpreadPx(
+        'rgb(255, 255, 255) 0px 0px 0px 0px, rgba(212, 167, 70, 0.8) 0px 0px 0px 4px, rgba(0, 0, 0, 0.25) 0px 25px 50px -12px',
+      ),
+      4,
+    );
+    assert.equal(
+      detectSolidOuterRingSpreadPx('inset rgba(255, 255, 255, 0.1) 0px 0px 0px 4px, rgba(0, 0, 0, 0) 0px 0px 0px 5px'),
+      0,
+    );
+  });
+
+  it('detects signed clockwise and counter-clockwise wheel rotation and flings surface material tangentially', () => {
+    const size = 48;
+    const renderSyntheticWheel = (angleRad: number): Uint8ClampedArray => {
+      const buf = new Uint8ClampedArray(size * size * 4);
+      const cx = (size - 1) * 0.5;
+      const cy = (size - 1) * 0.5;
+      const rMax = size * 0.48;
+      const sliceColors: [number, number, number][] = [
+        [235, 64, 52],
+        [46, 204, 113],
+        [52, 152, 219],
+        [241, 196, 15],
+        [155, 89, 182],
+        [230, 126, 34],
+        [26, 188, 156],
+        [240, 240, 240],
+      ];
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const dx = x - cx;
+          const dy = y - cy;
+          const d = Math.hypot(dx, dy);
+          if (d > rMax || d < rMax * 0.22) continue;
+          const th = ((Math.atan2(dy, dx) - angleRad) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2);
+          const idx = Math.floor((th / (Math.PI * 2)) * sliceColors.length) % sliceColors.length;
+          const col = sliceColors[idx]!;
+          const off = (y * size + x) * 4;
+          buf[off] = col[0];
+          buf[off + 1] = col[1];
+          buf[off + 2] = col[2];
+          buf[off + 3] = 255;
+        }
+      }
+      return buf;
+    };
+
+    const sig0 = extractPolarRingSignature(renderSyntheticWheel(0), size);
+    const sigCW = extractPolarRingSignature(renderSyntheticWheel(0.35), size);
+    const sigCCW = extractPolarRingSignature(renderSyntheticWheel(-0.35), size);
+    assert.ok(sig0 && sigCW && sigCCW);
+
+    const estSame = estimateRingAngleDeltaRad(sig0, sig0);
+    assert.equal(estSame.changed, false);
+
+    const estCW = estimateRingAngleDeltaRad(sig0, sigCW);
+    assert.equal(estCW.changed, true);
+    assert.ok(Math.abs(estCW.deltaRad - 0.35) < 0.08, `expected CW ~0.35 rad, got ${estCW.deltaRad}`);
+
+    const estCCW = estimateRingAngleDeltaRad(sig0, sigCCW);
+    assert.equal(estCCW.changed, true);
+    assert.ok(Math.abs(estCCW.deltaRad + 0.35) < 0.08, `expected CCW ~-0.35 rad, got ${estCCW.deltaRad}`);
+
+    // Verify centrifugal fling physics on a snow-loaded wheel collider
+    const engine = new SurfacePhysicsEngine({ autoDiscover: false });
+    const mockWheel = { id: 'wheelCanvas' } as unknown as Element;
+    const wheelCol: ActiveCollider = {
+      el: mockWheel,
+      kind: 'circle',
+      fixed: false,
+      borderRadius: 160,
+      borderBottomRadius: 160,
+      ringOutset: 0,
+      left: 200,
+      top: 100,
+      width: 320,
+      height: 320,
+      right: 520,
+      bottom: 420,
+      radius: 160,
+      cx: 360,
+      cy: 260,
+      state: {
+        binWidth: 4,
+        snowBins: new Float32Array(80),
+        drips: [],
+        icicles: [],
+        leaves: [],
+        lastWidth: 320,
+      },
+    };
+    engine.colliders = [wheelCol];
+    wheelCol.state.snowBins.fill(9);
+    wheelCol.state.icicles.push({ relX: 160, length: 10, targetLength: 12, baseWidth: 3, glintPhase: 0, lean: 0 });
+    wheelCol.state.drips.push({ relX: 0.5, radius: 1.8, maxRadius: 2.8, shimmerPhase: 0 });
+
+    engine.setElementAngularVelocity(mockWheel, 12);
+    const releasedCW: unknown[] = [];
+    engine.step(0.05, 'snow', 3, 'winter', 4, releasedCW as never);
+    assert.ok(engine.sloughChunks.length >= 2);
+    assert.ok(engine.puffs.length >= 4);
+    assert.ok(engine.iceShards.length >= 1);
+    assert.ok(engine.fallingDrops.length >= 1);
+    const topRightFling = engine.sloughChunks.some((ch) => ch.vx > 80);
+    assert.ok(topRightFling, 'expected clockwise top-arc tangential vx > 80');
+
+    // Incoming snowflakes whip off instead of piling back up while spinning rapidly
+    const depthBefore = wheelCol.state.snowBins[40]!;
+    const hit = engine.tryDepositSnowflake(360, 100, 2.2, 4, false);
+    assert.equal(hit, true);
+    assert.equal(wheelCol.state.snowBins[40], depthBefore);
+
+    // Reverse CCW spin launches top-arc snow leftwards (vx < -80)
+    engine.sloughChunks.length = 0;
+    wheelCol.state.snowBins.fill(9);
+    wheelCol.state.spinFlingCooldown = 0;
+    engine.setElementAngularVelocity(mockWheel, -12);
+    engine.step(0.05, 'snow', 3, 'winter', 4, releasedCW as never);
+    const topLeftFling = engine.sloughChunks.some((ch) => ch.vx < -80);
+    assert.ok(topLeftFling, 'expected counter-clockwise top-arc tangential vx < -80');
   });
 });
