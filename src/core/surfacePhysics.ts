@@ -32,13 +32,17 @@ export type ColliderKind = 'circle' | 'pill' | 'rect' | 'header';
 
 export interface SurfaceColliderOptions {
   /** Override comma-separated CSS selector list discovered during scans. */
-  selector?: string;
+  selector?: string | undefined;
   /** Custom classifier overriding attribute/class inspection per matched element. */
-  classify?: (el: Element) => ColliderKind;
+  classify?: ((el: Element) => ColliderKind) | undefined;
   /** Outset in px around circular emblems with an outer border ring. Default: 4. */
-  circleRingOutset?: number;
+  circleRingOutset?: number | undefined;
   /** Exclude ancestors matching this selector (e.g. dialogs). Default: '[role="dialog"]'. */
-  excludeAncestor?: string;
+  excludeAncestor?: string | undefined;
+  /** Automatically discover visual UI surfaces, buttons, headers, and circular elements without manual data-wfx tags. Default: true unless selector is overridden. */
+  autoDiscover?: boolean | undefined;
+  /** Maximum number of active colliders tracked per frame. Default: 48. */
+  maxColliders?: number | undefined;
 }
 
 export interface ActiveCollider {
@@ -57,6 +61,8 @@ export interface ActiveCollider {
   radius: number;
   cx: number;
   cy: number;
+  /** Unobstructed vertical clearance in px above the collider's top edge. */
+  topClearance?: number | undefined;
   state: ColliderState;
 }
 
@@ -244,7 +250,202 @@ export const DEFAULT_COLLIDER_SELECTOR = [
   'button:not([data-wfx-ignore])',
 ].join(',');
 
-export function defaultClassifyElement(el: Element): ColliderKind {
+export const AUTO_DISCOVER_SELECTOR = [
+  'header',
+  'nav',
+  'button',
+  'a[href]',
+  'img',
+  'canvas',
+  'form',
+  'section',
+  'article',
+  'aside',
+  '[role="button"]',
+  '[role="banner"]',
+  '[role="region"]',
+  '[class*="card"]',
+  '[class*="panel"]',
+  '[class*="btn"]',
+  '[class*="pill"]',
+  '[class*="badge"]',
+  '[class*="avatar"]',
+  '[class*="logo"]',
+  '[class*="header"]',
+  '[class*="setup"]',
+  '[class*="box"]',
+  '[class*="banner"]',
+  '[class*="wheel"]',
+  '[class*="tile"]',
+  '[class*="widget"]',
+  '[class*="surface"]',
+].join(',');
+
+/** Parse CSS color string opacity in [0, 1]. Returns 0 for transparent/none. */
+export function parseCssAlpha(color: string | null | undefined): number {
+  if (!color) return 0;
+  const s = color.trim().toLowerCase();
+  if (!s || s === 'transparent' || s === 'none') return 0;
+
+  // rgba(r, g, b, a) or rgb(r g b / a)
+  const slashMatch = s.match(/\/\s*([\d.]+)(%?)\s*\)$/);
+  if (slashMatch) {
+    const raw = Number.parseFloat(slashMatch[1]!);
+    if (!Number.isFinite(raw)) return 1;
+    return slashMatch[2] === '%' ? Math.max(0, Math.min(1, raw / 100)) : Math.max(0, Math.min(1, raw));
+  }
+  const rgbaMatch = s.match(/^rgba\([^,]+,[^,]+,[^,]+,\s*([\d.]+)\s*\)$/);
+  if (rgbaMatch) {
+    const a = Number.parseFloat(rgbaMatch[1]!);
+    return Number.isFinite(a) ? Math.max(0, Math.min(1, a)) : 1;
+  }
+  if (s.startsWith('rgb(') || s.startsWith('hsl(')) return 1;
+  if (s.startsWith('#')) {
+    if (s.length === 9) {
+      const a = Number.parseInt(s.slice(7, 9), 16);
+      return Number.isFinite(a) ? a / 255 : 1;
+    }
+    if (s.length === 5) {
+      const a = Number.parseInt(s.slice(4, 5), 16);
+      return Number.isFinite(a) ? a / 15 : 1;
+    }
+    return 1;
+  }
+  return 1;
+}
+
+export interface VisualSurfaceStyleInput {
+  tagName: string;
+  backgroundColor?: string | undefined;
+  backgroundImage?: string | undefined;
+  borderTopWidth?: string | undefined;
+  borderTopStyle?: string | undefined;
+  borderTopColor?: string | undefined;
+  borderWidth?: string | undefined;
+  borderStyle?: string | undefined;
+  borderColor?: string | undefined;
+  boxShadow?: string | undefined;
+  backdropFilter?: string | undefined;
+  webkitBackdropFilter?: string | undefined;
+  zIndex?: string | undefined;
+  naturalWidth?: number | undefined;
+}
+
+/**
+ * Determine whether a DOM element renders a visible physical surface (fill, gradient,
+ * border, drop-shadow, backdrop blur, image, or canvas) rather than an invisible flex/grid wrapper.
+ */
+export function hasVisualSurfaceStyle(style: VisualSurfaceStyleInput): boolean {
+  const tag = style.tagName.toUpperCase();
+  const zRaw = style.zIndex ? Number.parseInt(style.zIndex, 10) : Number.NaN;
+  if (Number.isFinite(zRaw) && zRaw < 0) {
+    return false;
+  }
+
+  if (tag === 'CANVAS') return true;
+
+  const hasFill = parseCssAlpha(style.backgroundColor) >= 0.08;
+  const hasBgImage = Boolean(style.backgroundImage && style.backgroundImage !== 'none');
+
+  const topBw = Number.parseFloat(style.borderTopWidth ?? style.borderWidth ?? '0') || 0;
+  const topBs = (style.borderTopStyle ?? style.borderStyle ?? 'none').toLowerCase();
+  const topBc = style.borderTopColor ?? style.borderColor ?? 'transparent';
+  const hasBorder = topBw >= 1 && topBs !== 'none' && parseCssAlpha(topBc) >= 0.08;
+
+  const hasShadow = Boolean(style.boxShadow && style.boxShadow !== 'none');
+  const bf = style.backdropFilter || style.webkitBackdropFilter || '';
+  const hasBackdrop = Boolean(bf && bf !== 'none');
+
+  if (tag === 'IMG') {
+    if (typeof style.naturalWidth === 'number' && style.naturalWidth === 0) {
+      return hasFill || hasBgImage || hasBorder || hasShadow;
+    }
+    return true;
+  }
+
+  return hasFill || hasBgImage || hasBorder || hasShadow || hasBackdrop;
+}
+
+/**
+ * Resolve CSS computed border-radius strings (e.g. "50%", "50% 50%", "24px", "12px 16px")
+ * into effective minimum pixel radius for the element's box dimensions.
+ */
+export function parseCssBorderRadiusPx(raw: string | null | undefined, width: number, height: number): number {
+  if (!raw) return 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const tokens = trimmed.split(/\s+/);
+  const parseAxis = (tok: string, axisPx: number): number => {
+    const val = Number.parseFloat(tok);
+    if (!Number.isFinite(val) || val <= 0) return 0;
+    return tok.endsWith('%') ? (val / 100) * axisPx : val;
+  };
+  if (tokens.length >= 2) {
+    const rx = parseAxis(tokens[0]!, width);
+    const ry = parseAxis(tokens[1]!, height);
+    return Math.max(0, Math.min(rx, ry));
+  }
+  const tok = tokens[0]!;
+  return parseAxis(tok, Math.min(width, height));
+}
+
+export interface ElementGeometryInput {
+  tagName: string;
+  width: number;
+  height: number;
+  top: number;
+  viewportWidth: number;
+  fixed: boolean;
+  borderTopLeftRadius: number;
+  borderTopRightRadius?: number | undefined;
+  borderBottomLeftRadius?: number | undefined;
+  borderBottomRightRadius?: number | undefined;
+  role?: string | null | undefined;
+  explicitKind?: ColliderKind | null | undefined;
+}
+
+/**
+ * Classify a DOM element into 'circle', 'header', 'pill', or 'rect' purely from
+ * its rendered box proportions, corner radii, positioning, and semantic tag.
+ */
+export function classifyElementGeometry(input: ElementGeometryInput): ColliderKind {
+  if (input.explicitKind) return input.explicitKind;
+
+  const tag = input.tagName.toUpperCase();
+  if (
+    tag === 'HEADER' ||
+    (input.fixed && input.top <= 16 && input.width >= input.viewportWidth * 0.72 && input.height <= 260)
+  ) {
+    return 'header';
+  }
+
+  const minDim = Math.min(input.width, input.height);
+  const aspect = input.width / Math.max(1, input.height);
+  const tl = input.borderTopLeftRadius;
+  const tr = input.borderTopRightRadius ?? tl;
+  const bl = input.borderBottomLeftRadius ?? tl;
+  const br = input.borderBottomRightRadius ?? tl;
+  const minRadius = Math.min(tl, tr, bl, br);
+
+  if (
+    minDim >= 36 &&
+    input.width <= Math.min(input.viewportWidth * 0.85, 680) &&
+    aspect >= 0.84 &&
+    aspect <= 1.18 &&
+    minRadius >= minDim * 0.42
+  ) {
+    return 'circle';
+  }
+
+  const isActionTag = tag === 'BUTTON' || tag === 'A' || input.role === 'button';
+  if ((isActionTag && input.height <= 64) || (input.height <= 56 && tl >= Math.min(input.height * 0.28, 10))) {
+    return 'pill';
+  }
+
+  return 'rect';
+}
+
+function getExplicitColliderKind(el: Element): ColliderKind | null {
   if (el.hasAttribute('data-wfx-circle') || el.classList.contains('wfx-circle') || el.hasAttribute('data-jb-hero-logo')) {
     return 'circle';
   }
@@ -278,12 +479,37 @@ export function defaultClassifyElement(el: Element): ColliderKind {
     el.hasAttribute('data-jb-frost-pill') ||
     el.classList.contains('jb-frost-bar') ||
     el.classList.contains('ft-pill') ||
-    el.classList.contains('wxpill') ||
-    el.tagName === 'BUTTON'
+    el.classList.contains('wxpill')
   ) {
     return 'pill';
   }
-  return 'rect';
+  return null;
+}
+
+export function defaultClassifyElement(el: Element): ColliderKind {
+  const explicit = getExplicitColliderKind(el);
+  if (explicit) return explicit;
+  const rect = el.getBoundingClientRect();
+  const cs = getComputedStyle(el);
+  const vw = typeof window !== 'undefined' ? Math.max(1, window.innerWidth) : 1280;
+  const tl = parseCssBorderRadiusPx(cs.borderTopLeftRadius, rect.width, rect.height);
+  const tr = parseCssBorderRadiusPx(cs.borderTopRightRadius, rect.width, rect.height) || tl;
+  const bl = parseCssBorderRadiusPx(cs.borderBottomLeftRadius, rect.width, rect.height) || tl;
+  const br = parseCssBorderRadiusPx(cs.borderBottomRightRadius, rect.width, rect.height) || tr;
+  return classifyElementGeometry({
+    tagName: el.tagName,
+    width: rect.width,
+    height: rect.height,
+    top: rect.top,
+    viewportWidth: vw,
+    fixed: isFixedOrSticky(el),
+    borderTopLeftRadius: tl,
+    borderTopRightRadius: tr,
+    borderBottomLeftRadius: bl,
+    borderBottomRightRadius: br,
+    role: el.getAttribute('role'),
+    explicitKind: null,
+  });
 }
 
 function createColliderState(width: number, elKey: number): ColliderState {
@@ -412,7 +638,7 @@ export function sampleBottomAttachX(col: ActiveCollider, biasAbsX?: number): num
   return localBias * 0.65 + randomX * 0.35;
 }
 
-/** Max snow depth envelope tapers cleanly off rounded pill/circle ends and varies per-element via FFT drift profile. */
+/** Max snow depth envelope tapers cleanly off rounded pill/circle ends and respects vertical clearance above the surface. */
 export function maxSnowDepthAtBin(col: ActiveCollider, binIdx: number, globalMax: number): number {
   const count = col.state.snowBins.length;
   if (count <= 2) return globalMax;
@@ -421,7 +647,15 @@ export function maxSnowDepthAtBin(col: ActiveCollider, binIdx: number, globalMax
   const dp = col.state.driftProfile;
   const spectralMod = dp ? 0.78 + ((dp[Math.min(dp.length - 1, Math.floor(u * dp.length))] ?? 0) + 1) * 0.24 : 1.0;
   const thermal = col.state.thermalBias ?? 1.0;
-  const effMax = globalMax * spectralMod * thermal;
+  let effMax = globalMax * spectralMod * thermal;
+
+  if (col.kind === 'pill' || col.height < 52) {
+    effMax = Math.min(effMax, Math.max(4, col.height * 0.34));
+  }
+  if (col.topClearance !== undefined) {
+    effMax = Math.min(effMax, Math.max(0, col.topClearance - 3));
+  }
+  if (effMax <= 0) return 0;
 
   if (col.kind === 'circle') {
     const r = col.radius;
@@ -443,11 +677,221 @@ export function maxSnowDepthAtBin(col: ActiveCollider, binIdx: number, globalMax
   return effMax * (0.45 + 0.55 * taper);
 }
 
+const SKIP_AUTO_TAGS = new Set(['INPUT', 'SELECT', 'TEXTAREA', 'CODE', 'KBD', 'SCRIPT', 'STYLE', 'SVG', 'PATH', 'OPTION']);
+
+function isWfxCanvasOverlay(el: Element): boolean {
+  return (
+    el.classList.contains('wfx-webgl-canvas') ||
+    el.classList.contains('wfx-air-canvas') ||
+    el.classList.contains('wfx-surface-canvas') ||
+    el.classList.contains('wfx-ambient-canvas') ||
+    el.id === 'wfxMountRoot'
+  );
+}
+
+function isWfxUiChrome(el: Element): boolean {
+  return Boolean(
+    isWfxCanvasOverlay(el) ||
+      el.closest('.wfx-basin-bar, .wfx-studio-badge, .wfx-studio-panel, .wfx-wp-screen, .wfx-attribution'),
+  );
+}
+
+function isExplicitColliderAttr(el: Element): boolean {
+  return (
+    el.hasAttribute('data-wfx-circle') ||
+    el.hasAttribute('data-wfx-pill') ||
+    el.hasAttribute('data-wfx-surface') ||
+    el.hasAttribute('data-wfx-header') ||
+    el.hasAttribute('data-wfx-temp-frost') ||
+    el.hasAttribute('data-sensor-frost') ||
+    el.hasAttribute('data-jb-hero-logo') ||
+    el.hasAttribute('data-jb-frost-pill') ||
+    el.classList.contains('wfx-circle') ||
+    el.classList.contains('wfx-pill') ||
+    el.classList.contains('wfx-surface') ||
+    el.classList.contains('wfx-header') ||
+    el.classList.contains('wfx-temp-frost') ||
+    el.classList.contains('jb-sensor-frost') ||
+    el.classList.contains('jb-frost-bar') ||
+    el.classList.contains('jb-frost-header')
+  );
+}
+
+interface ClipBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+function isElementVisibleAndUnclipped(
+  el: Element,
+  rect: DOMRect,
+  W: number,
+  H: number,
+  kindHint: ColliderKind,
+  cache: Map<Element, { hidden: boolean; clip: ClipBounds | null }>,
+): boolean {
+  const clip: ClipBounds = { left: 0, top: -360, right: W, bottom: H + 360 };
+  let cur: Element | null = el;
+  const chain: Element[] = [];
+
+  while (cur && cur !== document.documentElement) {
+    const cached = cache.get(cur);
+    if (cached) {
+      if (cached.hidden) {
+        for (let i = 0; i < chain.length; i++) cache.set(chain[i]!, { hidden: true, clip: null });
+        return false;
+      }
+      if (cached.clip) {
+        clip.left = Math.max(clip.left, cached.clip.left);
+        clip.top = Math.max(clip.top, cached.clip.top);
+        clip.right = Math.min(clip.right, cached.clip.right);
+        clip.bottom = Math.min(clip.bottom, cached.clip.bottom);
+      }
+      break;
+    }
+
+    if (
+      cur.hasAttribute('hidden') ||
+      cur.hasAttribute('inert') ||
+      cur.getAttribute('aria-hidden') === 'true'
+    ) {
+      cache.set(cur, { hidden: true, clip: null });
+      return false;
+    }
+
+    const cs = getComputedStyle(cur);
+    if (
+      cs.display === 'none' ||
+      cs.visibility === 'hidden' ||
+      cs.visibility === 'collapse' ||
+      (Number.parseFloat(cs.opacity) || 0) < 0.12
+    ) {
+      cache.set(cur, { hidden: true, clip: null });
+      return false;
+    }
+
+    let ownClip: ClipBounds | null = null;
+    if (cur !== el) {
+      const ovX = cs.overflowX;
+      const ovY = cs.overflowY;
+      if (
+        ovX === 'hidden' ||
+        ovX === 'clip' ||
+        ovX === 'scroll' ||
+        ovX === 'auto' ||
+        ovY === 'hidden' ||
+        ovY === 'clip' ||
+        ovY === 'scroll' ||
+        ovY === 'auto'
+      ) {
+        const cr = cur.getBoundingClientRect();
+        ownClip = { left: cr.left, top: cr.top, right: cr.right, bottom: cr.bottom };
+        clip.left = Math.max(clip.left, cr.left);
+        clip.top = Math.max(clip.top, cr.top);
+        clip.right = Math.min(clip.right, cr.right);
+        clip.bottom = Math.min(clip.bottom, cr.bottom);
+      }
+    }
+    cache.set(cur, { hidden: false, clip: ownClip });
+    chain.push(cur);
+    cur = cur.parentElement;
+  }
+
+  if (rect.bottom <= clip.top + 4 || rect.top >= clip.bottom - 4 || rect.right <= clip.left + 4 || rect.left >= clip.right - 4) {
+    return false;
+  }
+  if (kindHint !== 'header' && rect.top < clip.top - 4) {
+    return false;
+  }
+  return true;
+}
+
+function isTopEdgeExposed(el: Element, rect: DOMRect, cs: CSSStyleDeclaration, W: number, H: number): boolean {
+  if (typeof document === 'undefined' || typeof document.elementsFromPoint !== 'function') {
+    return true;
+  }
+  if (rect.bottom <= 2 || rect.top >= H - 2) {
+    return true;
+  }
+
+  const pointerNone = cs.pointerEvents === 'none';
+  const y1 = Math.max(1, Math.min(H - 1, Math.min(rect.bottom - 2, rect.top + Math.min(8, rect.height * 0.25))));
+  const y2 = Math.max(1, Math.min(H - 1, Math.min(rect.bottom - 2, rect.top + Math.min(20, rect.height * 0.45))));
+  const ys = y1 === y2 ? [y1] : [y1, y2];
+  const xs = [
+    Math.max(1, Math.min(W - 1, rect.left + rect.width * 0.22)),
+    Math.max(1, Math.min(W - 1, rect.left + rect.width * 0.5)),
+    Math.max(1, Math.min(W - 1, rect.left + rect.width * 0.78)),
+  ];
+
+  for (let yi = 0; yi < ys.length; yi++) {
+    const sy = ys[yi]!;
+    for (let xi = 0; xi < xs.length; xi++) {
+      const sx = xs[xi]!;
+      const hits = document.elementsFromPoint(sx, sy);
+      let topHit: Element | null = null;
+      for (let k = 0; k < hits.length; k++) {
+        const h = hits[k]!;
+        if (isWfxCanvasOverlay(h)) continue;
+        topHit = h;
+        break;
+      }
+      if (!topHit) continue;
+      if (topHit === el || el.contains(topHit)) return true;
+      if (pointerNone && el.parentElement && (topHit === el.parentElement || el.parentElement.contains(topHit))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function computeTopClearances(colliders: ActiveCollider[]): void {
+  for (let i = 0; i < colliders.length; i++) {
+    const col = colliders[i]!;
+    if (col.kind === 'header') {
+      col.topClearance = undefined;
+      continue;
+    }
+    let clearance = Math.max(0, col.top);
+
+    for (let j = 0; j < colliders.length; j++) {
+      if (i === j) continue;
+      const other = colliders[j]!;
+      if (other.bottom > col.top + 4) continue;
+      const overlapX = Math.min(col.right, other.right) - Math.max(col.left, other.left);
+      if (overlapX > 8) {
+        clearance = Math.min(clearance, Math.max(0, col.top - other.bottom));
+      }
+    }
+
+    const prevSib = col.el.previousElementSibling;
+    if (prevSib) {
+      const sRect = prevSib.getBoundingClientRect();
+      if (sRect.width > 8 && sRect.height > 6 && sRect.bottom <= col.top + 4) {
+        const overlapX = Math.min(col.right, sRect.right) - Math.max(col.left, sRect.left);
+        if (overlapX > 8) {
+          clearance = Math.min(clearance, Math.max(0, col.top - sRect.bottom));
+        }
+      }
+    }
+
+    col.topClearance = clearance;
+  }
+}
+
 export class SurfacePhysicsEngine {
   private states = new WeakMap<Element, ColliderState>();
+  private frostedElements = new Set<HTMLElement>();
   private nextElId = 1;
   private selector: string;
+  private customSelector: boolean;
   private classify: (el: Element) => ColliderKind;
+  private customClassify: boolean;
+  private autoDiscover: boolean;
+  private maxColliders: number;
   private circleRingOutset: number;
   private excludeAncestor: string;
 
@@ -483,15 +927,34 @@ export class SurfacePhysicsEngine {
   private lastScanAt = 0;
 
   constructor(options: SurfaceColliderOptions = {}) {
+    this.customSelector = options.selector !== undefined;
     this.selector = options.selector ?? DEFAULT_COLLIDER_SELECTOR;
+    this.customClassify = options.classify !== undefined;
     this.classify = options.classify ?? defaultClassifyElement;
+    this.autoDiscover = options.autoDiscover ?? !this.customSelector;
+    this.maxColliders = options.maxColliders ?? 48;
     this.circleRingOutset = options.circleRingOutset ?? 4;
     this.excludeAncestor = options.excludeAncestor ?? '[role="dialog"]';
   }
 
   public configure(options: SurfaceColliderOptions): void {
-    if (options.selector !== undefined) this.selector = options.selector;
-    if (options.classify !== undefined) this.classify = options.classify;
+    if (options.selector !== undefined) {
+      this.customSelector = true;
+      this.selector = options.selector;
+    } else if (options.autoDiscover !== undefined) {
+      this.customSelector = false;
+      this.selector = DEFAULT_COLLIDER_SELECTOR;
+    }
+    if (options.classify !== undefined) {
+      this.customClassify = true;
+      this.classify = options.classify;
+    }
+    if (options.autoDiscover !== undefined) {
+      this.autoDiscover = options.autoDiscover;
+    } else if (options.selector !== undefined) {
+      this.autoDiscover = false;
+    }
+    if (options.maxColliders !== undefined) this.maxColliders = options.maxColliders;
     if (options.circleRingOutset !== undefined) this.circleRingOutset = options.circleRingOutset;
     if (options.excludeAncestor !== undefined) this.excludeAncestor = options.excludeAncestor;
     this.lastScanAt = 0;
@@ -504,12 +967,15 @@ export class SurfacePhysicsEngine {
     windDeg: number,
     globalSeed: number,
   ): void {
+    const activeSet = new Set<HTMLElement>();
     const baseKey = frostPower === 0 ? 'off' : `${frostPower}:${dark ? 'd' : 'l'}:${Math.round(windDeg)}:${globalSeed}`;
     for (let i = 0; i < this.colliders.length; i++) {
       const col = this.colliders[i]!;
       if (!(col.el instanceof HTMLElement)) continue;
       if (col.el.hasAttribute('data-wfx-temp-frost') || col.el.hasAttribute('data-sensor-frost') || col.el.hasAttribute('data-wfx-no-frost')) continue;
       if (col.kind === 'header' || col.kind === 'circle') continue;
+      activeSet.add(col.el);
+
       const wBucket = Math.round(col.width / 32);
       const hBucket = Math.round(col.height / 32);
       const targetKey = frostPower === 0 ? 'off' : `${baseKey}:${wBucket}x${hBucket}`;
@@ -519,6 +985,7 @@ export class SurfacePhysicsEngine {
         clearElementFrostVariation(col.el);
         col.el.removeAttribute('data-wfx-frosted');
         col.el.removeAttribute('data-wfx-pos-rel');
+        this.frostedElements.delete(col.el);
       } else {
         applyElementFrostVariation(col.el, col.state.seed ?? i + 1, frostPower, dark, windDeg, globalSeed, col.width, col.height);
 
@@ -531,6 +998,13 @@ export class SurfacePhysicsEngine {
           col.el.classList.contains('card-raised') ||
           col.el.classList.contains('jb-frost-bar');
 
+        const autoSurfaceEligible =
+          this.autoDiscover &&
+          col.el.tagName !== 'IMG' &&
+          col.el.tagName !== 'CANVAS' &&
+          ((col.kind === 'rect' && col.width >= 100 && col.height >= 44) ||
+            (col.kind === 'pill' && col.width >= 80 && col.height >= 28));
+
         if (!hasExplicitSurface && col.width >= 64 && col.height >= 26) {
           const isStyledSiteTarget =
             col.el.classList.contains('bg-brand-dark-surface') ||
@@ -540,19 +1014,35 @@ export class SurfacePhysicsEngine {
             col.el.classList.contains('wxpill') ||
             col.el.classList.contains('btn-primary') ||
             col.el.classList.contains('btn-secondary') ||
-            col.el.classList.contains('btn-call');
+            col.el.classList.contains('btn-call') ||
+            autoSurfaceEligible;
 
-          // Skip bare <button> elements unless explicitly styled as a frost target
+          // Skip bare <button> or plain text wrappers unless explicitly styled or qualifying auto-discovered surface
           if (isStyledSiteTarget) {
             const cs = getComputedStyle(col.el);
             const afterContent = getComputedStyle(col.el, '::after').content;
             if (afterContent === 'none' || afterContent === '') {
               col.el.setAttribute('data-wfx-frosted', col.kind === 'pill' ? 'pill' : 'surface');
+              this.frostedElements.add(col.el);
               if (cs.position === 'static') {
                 col.el.setAttribute('data-wfx-pos-rel', '1');
               }
             }
           }
+        }
+      }
+    }
+
+    // Clear stale frost metadata from elements that became hidden or left the active viewport
+    if (this.frostedElements.size > 0) {
+      for (const el of Array.from(this.frostedElements)) {
+        if (!el.isConnected || !activeSet.has(el)) {
+          clearElementFrostVariation(el);
+          el.removeAttribute('data-wfx-frosted');
+          el.removeAttribute('data-wfx-pos-rel');
+          const st = this.states.get(el);
+          if (st) st.frostKey = '';
+          this.frostedElements.delete(el);
         }
       }
     }
@@ -574,6 +1064,7 @@ export class SurfacePhysicsEngine {
       col.cx = col.left + col.width * 0.5;
       col.cy = col.top + col.height * 0.5;
     }
+    computeTopClearances(this.colliders);
   }
 
   /** Discover visible DOM elements that participate in precipitation collisions. */
@@ -584,47 +1075,133 @@ export class SurfacePhysicsEngine {
     }
     this.lastScanAt = now;
 
-    const nodes = document.querySelectorAll(this.selector);
-    const next: ActiveCollider[] = [];
-    for (let i = 0; i < nodes.length; i++) {
-      const el = nodes[i]!;
+    const candidateMap = new Map<Element, boolean>();
+    const selectorNodes = document.querySelectorAll(this.selector);
+    for (let i = 0; i < selectorNodes.length; i++) {
+      const el = selectorNodes[i]!;
+      candidateMap.set(el, this.customSelector || isExplicitColliderAttr(el));
+    }
+
+    if (this.autoDiscover) {
+      const autoNodes = document.querySelectorAll(AUTO_DISCOVER_SELECTOR);
+      const limit = Math.min(autoNodes.length, 260);
+      for (let i = 0; i < limit; i++) {
+        const el = autoNodes[i]!;
+        if (!candidateMap.has(el)) {
+          candidateMap.set(el, isExplicitColliderAttr(el));
+        }
+      }
+      if (candidateMap.size < 260) {
+        const containers = document.querySelectorAll('main div, section div, .main div, .screen div');
+        const cLimit = Math.min(containers.length, 60);
+        for (let i = 0; i < cLimit && candidateMap.size < 260; i++) {
+          const box = containers[i]!;
+          if (isWfxUiChrome(box)) continue;
+          const bcs = getComputedStyle(box);
+          if (bcs.display !== 'flex' && bcs.display !== 'grid' && bcs.display !== 'inline-flex') continue;
+          const bRect = box.getBoundingClientRect();
+          if (bRect.bottom < -120 || bRect.top > H + 120) continue;
+          const kids = box.children;
+          for (let k = 0; k < kids.length && candidateMap.size < 260; k++) {
+            const child = kids[k]!;
+            if (!candidateMap.has(child)) {
+              candidateMap.set(child, isExplicitColliderAttr(child));
+            }
+          }
+        }
+      }
+    }
+
+    const visCache = new Map<Element, { hidden: boolean; clip: ClipBounds | null }>();
+    interface CandidateEntry {
+      el: Element;
+      explicit: boolean;
+      kind: ColliderKind;
+      fixed: boolean;
+      borderRadius: number;
+      borderBottomRadius: number;
+      ringOutset: number;
+      left: number;
+      top: number;
+      width: number;
+      height: number;
+      right: number;
+      bottom: number;
+      area: number;
+    }
+    const candidates: CandidateEntry[] = [];
+
+    for (const [el, explicit] of candidateMap) {
       if (this.excludeAncestor && el.closest(this.excludeAncestor)) continue;
-      if (el.hasAttribute('data-wfx-ignore')) continue;
+      if (el.hasAttribute('data-wfx-ignore') || isWfxUiChrome(el)) continue;
+      if (!explicit && SKIP_AUTO_TAGS.has(el.tagName)) continue;
+
       const rect = el.getBoundingClientRect();
       if (rect.width < 32 || rect.height < 12) continue;
       if (rect.bottom < -360 || rect.top > H + 360) continue;
       if (rect.right < 0 || rect.left > W) continue;
 
-      const kind = this.classify(el);
+      const cs = getComputedStyle(el);
+      const fixed = isFixedOrSticky(el);
+      const tl = parseCssBorderRadiusPx(cs.borderTopLeftRadius, rect.width, rect.height);
+      const tr = parseCssBorderRadiusPx(cs.borderTopRightRadius, rect.width, rect.height) || tl;
+      const bl = parseCssBorderRadiusPx(cs.borderBottomLeftRadius, rect.width, rect.height) || tl;
+      const br = parseCssBorderRadiusPx(cs.borderBottomRightRadius, rect.width, rect.height) || tr;
+
+      const kind: ColliderKind = this.customClassify
+        ? this.classify(el)
+        : classifyElementGeometry({
+            tagName: el.tagName,
+            width: rect.width,
+            height: rect.height,
+            top: rect.top,
+            viewportWidth: W,
+            fixed,
+            borderTopLeftRadius: tl,
+            borderTopRightRadius: tr,
+            borderBottomLeftRadius: bl,
+            borderBottomRightRadius: br,
+            role: el.getAttribute('role'),
+            explicitKind: getExplicitColliderKind(el),
+          });
+
+      // Skip full-viewport page containers / backgrounds
+      if (kind !== 'header' && rect.width >= W * 0.92 && rect.height >= H * 0.65) continue;
+
+      if (!explicit) {
+        const naturalWidth = el instanceof HTMLImageElement ? el.naturalWidth : undefined;
+        const styleOk = hasVisualSurfaceStyle({
+          tagName: el.tagName,
+          backgroundColor: cs.backgroundColor,
+          backgroundImage: cs.backgroundImage,
+          borderTopWidth: cs.borderTopWidth,
+          borderTopStyle: cs.borderTopStyle,
+          borderTopColor: cs.borderTopColor,
+          boxShadow: cs.boxShadow,
+          backdropFilter: cs.backdropFilter,
+          webkitBackdropFilter: (cs as unknown as { webkitBackdropFilter?: string }).webkitBackdropFilter,
+          zIndex: cs.zIndex,
+          naturalWidth,
+        });
+        if (!styleOk) continue;
+      }
+
+      if (!isElementVisibleAndUnclipped(el, rect, W, H, kind, visCache)) continue;
+      if (kind !== 'header' && !isTopEdgeExposed(el, rect, cs, W, H)) continue;
+
       const customOutset = el.getAttribute('data-wfx-ring-outset');
       const ringOutset =
         customOutset !== null ? Number.parseFloat(customOutset) || 0 : kind === 'circle' ? this.circleRingOutset : 0;
       const effW = rect.width + ringOutset * 2;
       const effH = rect.height + ringOutset * 2;
+      const borderRadius = Math.min(effH * 0.5, effW * 0.5, tl);
+      const borderBottomRadius = Math.min(effH * 0.5, effW * 0.5, bl);
 
-      let state = this.states.get(el);
-      if (!state) {
-        state = createColliderState(effW, this.nextElId++);
-        this.states.set(el, state);
-      } else if (Math.abs(state.lastWidth - effW) > 6) {
-        const needed = Math.max(4, Math.ceil(effW / BIN_WIDTH));
-        const resized = new Float32Array(needed);
-        const limit = Math.min(needed, state.snowBins.length);
-        for (let k = 0; k < limit; k++) resized[k] = state.snowBins[k]!;
-        state.snowBins = resized;
-        state.lastWidth = effW;
-      }
-
-      const cs = getComputedStyle(el);
-      const rawRadius = Number.parseFloat(cs.borderTopLeftRadius) || 0;
-      const borderRadius = Math.min(effH * 0.5, effW * 0.5, rawRadius);
-      const rawBottomRadius = Number.parseFloat(cs.borderBottomLeftRadius) || rawRadius;
-      const borderBottomRadius = Math.min(effH * 0.5, effW * 0.5, rawBottomRadius);
-
-      next.push({
+      candidates.push({
         el,
+        explicit,
         kind,
-        fixed: isFixedOrSticky(el),
+        fixed,
         borderRadius,
         borderBottomRadius,
         ringOutset,
@@ -634,12 +1211,104 @@ export class SurfacePhysicsEngine {
         height: effH,
         right: rect.right + ringOutset,
         bottom: rect.bottom + ringOutset,
-        radius: Math.min(effW, effH) * 0.5,
-        cx: rect.left - ringOutset + effW * 0.5,
-        cy: rect.top - ringOutset + effH * 0.5,
+        area: effW * effH,
+      });
+    }
+
+    // Prune nested / shadowed duplicates among discovered candidates
+    const headers = candidates.filter((c) => c.kind === 'header');
+    const rectCards = candidates.filter((c) => c.kind === 'rect');
+    const kept: CandidateEntry[] = [];
+
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i]!;
+      let drop = false;
+
+      if (!c.explicit && c.kind !== 'header') {
+        for (let h = 0; h < headers.length; h++) {
+          if (headers[h]!.el.contains(c.el)) {
+            drop = true;
+            break;
+          }
+        }
+        if (!drop) {
+          for (let r = 0; r < rectCards.length; r++) {
+            const rc = rectCards[r]!;
+            if (rc.el !== c.el && rc.el.contains(c.el) && (c.height < 48 || c.width < rc.width * 0.85)) {
+              drop = true;
+              break;
+            }
+          }
+        }
+      }
+      if (drop) continue;
+
+      // Resolve near-identical container/child pairs that share the same top catching edge
+      for (let j = 0; j < candidates.length; j++) {
+        if (i === j) continue;
+        const o = candidates[j]!;
+        if (o.kind === 'header' || c.kind === 'header') continue;
+        if (!o.el.contains(c.el)) continue;
+        const overlapX = Math.min(c.right, o.right) - Math.max(c.left, o.left);
+        const minW = Math.min(c.width, o.width);
+        if (overlapX > minW * 0.72 && Math.abs(c.top - o.top) <= 10) {
+          // Keep explicit over implicit, keep circle over wrapper, otherwise keep outer surface
+          const preferInner = (c.explicit && !o.explicit) || (c.kind === 'circle' && o.kind !== 'circle');
+          if (!preferInner) {
+            drop = true;
+            break;
+          }
+        }
+      }
+      if (!drop) kept.push(c);
+    }
+
+    if (kept.length > this.maxColliders) {
+      kept.sort((a, b) => {
+        const aScore = (a.explicit ? 1_000_000 : 0) + (a.kind === 'header' ? 500_000 : a.kind === 'circle' ? 250_000 : 0) + a.area;
+        const bScore = (b.explicit ? 1_000_000 : 0) + (b.kind === 'header' ? 500_000 : b.kind === 'circle' ? 250_000 : 0) + b.area;
+        return bScore - aScore;
+      });
+      kept.length = this.maxColliders;
+    }
+
+    const next: ActiveCollider[] = [];
+    for (let i = 0; i < kept.length; i++) {
+      const c = kept[i]!;
+      let state = this.states.get(c.el);
+      if (!state) {
+        state = createColliderState(c.width, this.nextElId++);
+        this.states.set(c.el, state);
+      } else if (Math.abs(state.lastWidth - c.width) > 6) {
+        const needed = Math.max(4, Math.ceil(c.width / BIN_WIDTH));
+        const resized = new Float32Array(needed);
+        const limit = Math.min(needed, state.snowBins.length);
+        for (let k = 0; k < limit; k++) resized[k] = state.snowBins[k]!;
+        state.snowBins = resized;
+        state.lastWidth = c.width;
+      }
+
+      next.push({
+        el: c.el,
+        kind: c.kind,
+        fixed: c.fixed,
+        borderRadius: c.borderRadius,
+        borderBottomRadius: c.borderBottomRadius,
+        ringOutset: c.ringOutset,
+        left: c.left,
+        top: c.top,
+        width: c.width,
+        height: c.height,
+        right: c.right,
+        bottom: c.bottom,
+        radius: Math.min(c.width, c.height) * 0.5,
+        cx: c.left + c.width * 0.5,
+        cy: c.top + c.height * 0.5,
         state,
       });
     }
+
+    computeTopClearances(next);
     this.colliders = next;
   }
 

@@ -27,6 +27,11 @@ import {
   getSensorFrostStyle,
   colliderTopYAt,
   colliderBottomYAt,
+  maxSnowDepthAtBin,
+  parseCssAlpha,
+  parseCssBorderRadiusPx,
+  hasVisualSurfaceStyle,
+  classifyElementGeometry,
   fft1d,
   generateSpectralField2D,
   generateTurbulenceSeries1D,
@@ -1139,5 +1144,177 @@ describe('realistic atmospheric thermodynamics, ephemeris, optics, and basin cou
     assert.equal(describeWmoCode(0, true).kind, 'clear_day');
     assert.equal(describeWmoCode(0, false).kind, 'clear_night');
     assert.equal(describeWmoCode(73, true).label, 'Snow');
+  });
+
+  it('auto-discovers visual surfaces, classifies shapes from geometry, and clamps snow depth by vertical clearance', () => {
+    assert.equal(parseCssAlpha('transparent'), 0);
+    assert.equal(parseCssAlpha('rgba(0, 0, 0, 0)'), 0);
+    assert.equal(parseCssAlpha('rgba(20, 20, 32, 0.55)'), 0.55);
+    assert.equal(parseCssAlpha('rgb(255 0 0 / 50%)'), 0.5);
+    assert.equal(parseCssAlpha('#12345680') > 0.49 && parseCssAlpha('#12345680') < 0.51, true);
+
+    assert.equal(parseCssBorderRadiusPx('50%', 520, 520), 260);
+    assert.equal(parseCssBorderRadiusPx('50%', 130, 130), 65);
+    assert.equal(parseCssBorderRadiusPx('12px', 200, 48), 12);
+
+    // Reject transparent layout wrappers & negative z-index banners; accept cards, gradient pills, canvases, and visible images
+    assert.equal(
+      hasVisualSurfaceStyle({
+        tagName: 'DIV',
+        backgroundColor: 'rgba(0, 0, 0, 0)',
+        backgroundImage: 'none',
+        borderTopWidth: '0px',
+        borderTopStyle: 'none',
+        boxShadow: 'none',
+      }),
+      false,
+    );
+    assert.equal(
+      hasVisualSurfaceStyle({
+        tagName: 'DIV',
+        backgroundColor: 'rgba(20, 20, 32, 0.9)',
+        zIndex: '-1',
+      }),
+      false,
+    );
+    assert.equal(
+      hasVisualSurfaceStyle({
+        tagName: 'DIV',
+        backgroundColor: 'rgba(20, 20, 32, 0.55)',
+        borderTopWidth: '1px',
+        borderTopStyle: 'solid',
+        borderTopColor: 'rgb(42, 42, 62)',
+      }),
+      true,
+    );
+    assert.equal(
+      hasVisualSurfaceStyle({
+        tagName: 'BUTTON',
+        backgroundImage: 'linear-gradient(135deg, #e74c3c, #c0392b)',
+      }),
+      true,
+    );
+    assert.equal(hasVisualSurfaceStyle({ tagName: 'CANVAS' }), true);
+    assert.equal(hasVisualSurfaceStyle({ tagName: 'IMG', naturalWidth: 0 }), false);
+    assert.equal(hasVisualSurfaceStyle({ tagName: 'IMG', naturalWidth: 150 }), true);
+
+    // Classify rendered geometry cleanly without data-wfx attributes
+    assert.equal(
+      classifyElementGeometry({
+        tagName: 'IMG',
+        width: 150,
+        height: 150,
+        top: 240,
+        viewportWidth: 1280,
+        fixed: false,
+        borderTopLeftRadius: 75,
+      }),
+      'circle',
+    );
+    assert.equal(
+      classifyElementGeometry({
+        tagName: 'CANVAS',
+        width: 520,
+        height: 520,
+        top: 260,
+        viewportWidth: 1280,
+        fixed: false,
+        borderTopLeftRadius: 260,
+      }),
+      'circle',
+    );
+    assert.equal(
+      classifyElementGeometry({
+        tagName: 'DIV',
+        width: 1280,
+        height: 220,
+        top: 0,
+        viewportWidth: 1280,
+        fixed: true,
+        borderTopLeftRadius: 0,
+      }),
+      'header',
+    );
+    assert.equal(
+      classifyElementGeometry({
+        tagName: 'BUTTON',
+        width: 130,
+        height: 130,
+        top: 400,
+        viewportWidth: 1280,
+        fixed: false,
+        borderTopLeftRadius: 65,
+      }),
+      'circle',
+    );
+    assert.equal(
+      classifyElementGeometry({
+        tagName: 'BUTTON',
+        width: 240,
+        height: 52,
+        top: 450,
+        viewportWidth: 1280,
+        fixed: false,
+        borderTopLeftRadius: 12,
+      }),
+      'pill',
+    );
+    assert.equal(
+      classifyElementGeometry({
+        tagName: 'DIV',
+        width: 380,
+        height: 120,
+        top: 600,
+        viewportWidth: 1280,
+        fixed: false,
+        borderTopLeftRadius: 8,
+      }),
+      'rect',
+    );
+    assert.equal(
+      classifyElementGeometry({
+        tagName: 'DIV',
+        width: 200,
+        height: 40,
+        top: 300,
+        viewportWidth: 1280,
+        fixed: false,
+        borderTopLeftRadius: 4,
+        explicitKind: 'circle',
+      }),
+      'circle',
+    );
+
+    // maxSnowDepthAtBin clamps against tight vertical topClearance & pill proportions
+    const tightCard: ActiveCollider = {
+      el: {} as Element,
+      kind: 'rect',
+      fixed: false,
+      borderRadius: 8,
+      borderBottomRadius: 8,
+      ringOutset: 0,
+      left: 100,
+      top: 520,
+      width: 360,
+      height: 110,
+      right: 460,
+      bottom: 630,
+      radius: 55,
+      cx: 280,
+      cy: 575,
+      topClearance: 10,
+      state: {
+        binWidth: 4,
+        snowBins: new Float32Array(90),
+        drips: [],
+        icicles: [],
+        leaves: [],
+        lastWidth: 360,
+      },
+    };
+    const midBin = 45;
+    assert.equal(maxSnowDepthAtBin(tightCard, midBin, 24) <= 7, true);
+    tightCard.topClearance = 2;
+    assert.equal(maxSnowDepthAtBin(tightCard, midBin, 24), 0);
   });
 });
