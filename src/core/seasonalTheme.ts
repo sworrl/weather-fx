@@ -1,3 +1,4 @@
+import { computeSolarPosition } from './celestialOptics';
 import type { PowerLevel } from './frostGenerator';
 import type { SpecialEventInfo } from './specialEvents';
 import { surfacePowerForCondition, type WeatherCondition } from './weatherCatalog';
@@ -27,7 +28,20 @@ export function getSeason(d: Date): Season {
   return 'fall';
 }
 
-export function getTimeSlot(d: Date): TimeSlot {
+export function getTimeSlot(d: Date, lat?: number, lon?: number): TimeSlot {
+  if (typeof lat === 'number' && typeof lon === 'number' && Number.isFinite(lat) && Number.isFinite(lon)) {
+    const sol = computeSolarPosition(d, lat, lon);
+    if (sol.elevationDeg < -6) return 'night';
+    if (sol.elevationDeg < 6) {
+      // Distinguish morning/pre-dawn vs golden/dusk via azimuth (east < 180, west >= 180)
+      if (sol.azimuthDeg < 180) return sol.elevationDeg < 0 ? 'pre-dawn' : 'morning';
+      return sol.elevationDeg < 0 ? 'dusk' : 'golden';
+    }
+    if (sol.elevationDeg < 28) {
+      return sol.azimuthDeg < 180 ? 'morning' : 'golden';
+    }
+    return 'midday';
+  }
   const h = d.getHours();
   if (h < 5) return 'night';
   if (h < 7) return 'pre-dawn';

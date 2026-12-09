@@ -1,4 +1,8 @@
-import { computePsychrometrics } from './atmosphericPhysics';
+import {
+  classifyPrecipPhase,
+  computePsychrometrics,
+  computeSurfaceRadiativeCooling,
+} from './atmosphericPhysics';
 import type { PowerLevel } from './frostGenerator';
 import type { SpecialEventInfo } from './specialEvents';
 
@@ -141,6 +145,20 @@ export interface TelemetrySample {
   feelsF?: number | undefined;
   windMph?: number | undefined;
   windGustsMph?: number | undefined;
+  windDirectionDeg?: number | undefined;
+  surfacePressureHpa?: number | undefined;
+  pressureMslHpa?: number | undefined;
+  visibilityM?: number | undefined;
+  shortwaveWm2?: number | undefined;
+  uvIndex?: number | undefined;
+  vpdHpa?: number | undefined;
+  capeJKg?: number | undefined;
+  freezingLevelM?: number | undefined;
+  pm25UgM3?: number | undefined;
+  pm10UgM3?: number | undefined;
+  dustUgM3?: number | undefined;
+  usAqi?: number | undefined;
+  pollenGrainsM3?: number | undefined;
   precipMm?: number | undefined;
   snowfallCm?: number | undefined;
   rainMm?: number | undefined;
@@ -150,6 +168,26 @@ export interface TelemetrySample {
   code?: number | undefined;
   isDay?: boolean | undefined;
 }
+
+export type AerosolRegime =
+  | 'none'
+  | 'urban_haze'
+  | 'wildfire_smoke'
+  | 'blowing_dust'
+  | 'pollen';
+
+export type SecondaryHazard =
+  | 'blowing_snow'
+  | 'high_wind'
+  | 'fog_bank'
+  | 'radiation_frost'
+  | 'wildfire_smoke'
+  | 'blowing_dust'
+  | 'pollen_drift'
+  | 'heat_stress'
+  | 'sunbreaks'
+  | 'glaze_risk'
+  | 'lightning_risk';
 
 export type WeatherRarity = 'marginal' | 'moderate' | 'strong' | 'extreme';
 
@@ -182,6 +220,15 @@ export interface DerivedWeatherState {
   glazePower: 0 | PowerLevel;
   frostLevel: number;
   windMph: number;
+  windDirectionDeg: number;
+  pressureHpa: number;
+  visibilityKm: number;
+  wetBulbF: number;
+  surfaceTempF: number;
+  radiativeCoolingF: number;
+  capeJKg: number;
+  aerosolRegime: AerosolRegime;
+  secondaryHazards: SecondaryHazard[];
   tierLabel: string;
 }
 
@@ -249,6 +296,16 @@ export function deriveLiveWeatherAndPower(
   const windMph = typeof wx.windMph === 'number' && Number.isFinite(wx.windMph) ? wx.windMph : 0;
   const gustMph = typeof wx.windGustsMph === 'number' && Number.isFinite(wx.windGustsMph) ? wx.windGustsMph : windMph;
   const peakWind = Math.max(windMph, gustMph);
+  const windDirectionDeg =
+    typeof wx.windDirectionDeg === 'number' && Number.isFinite(wx.windDirectionDeg)
+      ? ((wx.windDirectionDeg % 360) + 360) % 360
+      : 285;
+  const pressureHpa =
+    typeof wx.surfacePressureHpa === 'number' && Number.isFinite(wx.surfacePressureHpa)
+      ? wx.surfacePressureHpa
+      : typeof wx.pressureMslHpa === 'number' && Number.isFinite(wx.pressureMslHpa)
+        ? wx.pressureMslHpa
+        : 1013.25;
   const code = typeof wx.code === 'number' && Number.isFinite(wx.code) ? wx.code : 0;
   const tempF = typeof wx.tempF === 'number' && Number.isFinite(wx.tempF) ? wx.tempF : 55;
   const feelsF = typeof wx.feelsF === 'number' && Number.isFinite(wx.feelsF) ? wx.feelsF : tempF;
@@ -258,6 +315,41 @@ export function deriveLiveWeatherAndPower(
   const humidity = typeof wx.humidity === 'number' && Number.isFinite(wx.humidity) ? wx.humidity : 55;
   const clouds = typeof wx.cloudCover === 'number' && Number.isFinite(wx.cloudCover) ? wx.cloudCover : 20;
   const isDay = wx.isDay !== false;
+  const capeJKg = typeof wx.capeJKg === 'number' && Number.isFinite(wx.capeJKg) ? wx.capeJKg : 0;
+  const pm25 = typeof wx.pm25UgM3 === 'number' && Number.isFinite(wx.pm25UgM3) ? wx.pm25UgM3 : 0;
+  const dust = typeof wx.dustUgM3 === 'number' && Number.isFinite(wx.dustUgM3) ? wx.dustUgM3 : 0;
+  const usAqi = typeof wx.usAqi === 'number' && Number.isFinite(wx.usAqi) ? wx.usAqi : 0;
+  const pollen = typeof wx.pollenGrainsM3 === 'number' && Number.isFinite(wx.pollenGrainsM3) ? wx.pollenGrainsM3 : 0;
+
+  const psychro = computePsychrometrics(tempF, humidity, {
+    cloudCoverPct: clouds,
+    windMph: peakWind,
+    shortwaveWm2: wx.shortwaveWm2,
+    isDay,
+  });
+  const radState = computeSurfaceRadiativeCooling({
+    tempF,
+    rhPct: humidity,
+    cloudCoverPct: clouds,
+    windMph,
+    shortwaveWm2: wx.shortwaveWm2,
+    isDay,
+  });
+  const phaseInfo = classifyPrecipPhase(tempF, humidity, wx.freezingLevelM);
+
+  // Detect aerosol regime from AQ telemetry or low non-fog visibility
+  let aerosolRegime: AerosolRegime = 'none';
+  if (wx.available) {
+    if (dust >= 80 || (dust >= 40 && peakWind >= 18)) {
+      aerosolRegime = 'blowing_dust';
+    } else if (pm25 >= 35 || usAqi >= 100) {
+      aerosolRegime = pm25 >= 55 ? 'wildfire_smoke' : 'urban_haze';
+    } else if (pollen >= 80 && precip <= 0.05) {
+      aerosolRegime = 'pollen';
+    } else if (typeof wx.visibilityM === 'number' && wx.visibilityM < 8000 && humidity < 78 && precip <= 0.05) {
+      aerosolRegime = 'urban_haze';
+    }
+  }
 
   let condition: WeatherCondition = 'clear';
   let power: PowerLevel = 1;
@@ -270,7 +362,7 @@ export function deriveLiveWeatherAndPower(
       power = intensity >= 0.84 ? 4 : intensity >= 0.56 ? 3 : intensity >= 0.28 ? 2 : 1;
     } else if (code === 95) {
       condition = 'storm';
-      intensity = clamp01(0.14 + Math.max(precip / 14, peakWind / 54) * 0.86);
+      intensity = clamp01(0.14 + Math.max(precip / 14, peakWind / 54, capeJKg / 2800) * 0.86);
       power = intensity >= 0.82 ? 4 : intensity >= 0.55 ? 3 : intensity >= 0.28 ? 2 : 1;
     } else if (code === 56 || code === 57 || code === 66 || code === 67) {
       condition = 'freezing_rain';
@@ -290,7 +382,16 @@ export function deriveLiveWeatherAndPower(
       intensity = clamp01(0.08 + snowDrive * 0.78 + (peakWind >= 30 ? 0.14 : 0));
       power = intensity >= 0.84 ? 4 : intensity >= 0.55 ? 3 : intensity >= 0.28 ? 2 : 1;
     } else if ((code >= 51 && code <= 65) || (code >= 80 && code <= 82) || precip > 0.08) {
-      condition = tempF <= 32 ? 'freezing_rain' : 'rain';
+      if (phaseInfo.phase === 'snow' && tempF <= 36 && typeof wx.code === 'number' && code >= 70) {
+        condition = 'snow';
+      } else if (tempF <= 32 || (phaseInfo.phase === 'freezing_rain' && tempF <= 33)) {
+        condition = 'freezing_rain';
+      } else if (phaseInfo.phase === 'snow' && tempF <= 35 && humidity < 65) {
+        // Evaporative wet-bulb cooling turns light rain into snow at 33-35F in dry air
+        condition = 'snow';
+      } else {
+        condition = 'rain';
+      }
       const rainDrive = Math.max(
         precip / 11,
         code === 65 || code === 82 ? 0.88 : code === 63 || code === 81 ? 0.58 : code === 53 || code === 61 ? 0.34 : 0.09,
@@ -305,11 +406,11 @@ export function deriveLiveWeatherAndPower(
       condition = tempF <= 32 ? 'freezing_fog' : 'fog';
       intensity = clamp01(0.14 + ((Math.max(76, humidity) - 76) / 24) * 0.66 + (clouds / 100) * 0.2);
       power = intensity >= 0.84 ? 4 : intensity >= 0.56 ? 3 : intensity >= 0.28 ? 2 : 1;
-    } else if (tempF <= 45) {
+    } else if (tempF <= 45 || (radState.radiationFrostRisk >= 0.22 && tempF <= 46)) {
       condition = 'frost';
-      const psychro = computePsychrometrics(Math.min(tempF, feelsF + 2), humidity);
       const coldCurve = clamp01((45 - Math.max(-5, effectiveCold)) / 50);
-      intensity = clamp01(0.05 + coldCurve * 0.55 + psychro.frostPotential * 0.4);
+      const radBoost = clouds < 45 && !isDay ? radState.radiationFrostRisk * 0.16 : 0;
+      intensity = clamp01(0.05 + coldCurve * 0.52 + psychro.frostPotential * 0.38 + radBoost);
       if (tempF <= 14 || feelsF <= 8) power = 4;
       else if (tempF <= 28 || feelsF <= 22) power = 3;
       else if (tempF <= 36 || feelsF <= 30) power = 2;
@@ -322,6 +423,11 @@ export function deriveLiveWeatherAndPower(
       condition = 'heat';
       const heatScore = Math.max(tempF, feelsF);
       intensity = clamp01(0.1 + ((Math.min(108, heatScore) - 84) / 24) * 0.9);
+      power = intensity >= 0.82 ? 4 : intensity >= 0.55 ? 3 : intensity >= 0.28 ? 2 : 1;
+    } else if (aerosolRegime === 'wildfire_smoke' || aerosolRegime === 'blowing_dust' || aerosolRegime === 'urban_haze') {
+      condition = 'haze';
+      const aqiDrive = Math.max(pm25 / 120, dust / 250, usAqi / 220, typeof wx.visibilityM === 'number' ? clamp01((10000 - wx.visibilityM) / 9000) : 0);
+      intensity = clamp01(0.18 + aqiDrive * 0.82);
       power = intensity >= 0.82 ? 4 : intensity >= 0.55 ? 3 : intensity >= 0.28 ? 2 : 1;
     } else if (code === 3 || clouds >= 70) {
       condition = 'cloudy';
@@ -352,6 +458,46 @@ export function deriveLiveWeatherAndPower(
     intensity = clamp01(0.08 + ((48 - Math.min(48, tempF)) / 30) * 0.22);
   }
 
+  const secondaryHazards: SecondaryHazard[] = [];
+  if (wx.available) {
+    if ((condition === 'snow' || condition === 'sleet') && peakWind >= 22) {
+      secondaryHazards.push('blowing_snow');
+    }
+    if (peakWind >= 18 && condition !== 'wind') {
+      secondaryHazards.push('high_wind');
+    }
+    if (humidity >= 92 && condition !== 'fog' && condition !== 'freezing_fog') {
+      secondaryHazards.push('fog_bank');
+    }
+    if (radState.radiationFrostRisk >= 0.35 && tempF <= 42 && condition !== 'frost') {
+      secondaryHazards.push('radiation_frost');
+    }
+    if (aerosolRegime === 'wildfire_smoke') secondaryHazards.push('wildfire_smoke');
+    else if (aerosolRegime === 'blowing_dust') secondaryHazards.push('blowing_dust');
+    else if (aerosolRegime === 'pollen') secondaryHazards.push('pollen_drift');
+    if (feelsF >= 90 && condition !== 'heat') secondaryHazards.push('heat_stress');
+    if ((condition === 'rain' || condition === 'storm') && clouds < 72 && isDay) {
+      secondaryHazards.push('sunbreaks');
+    }
+    if (tempF <= 33 && precip > 0.05 && condition !== 'freezing_rain') {
+      secondaryHazards.push('glaze_risk');
+    }
+    if (capeJKg >= 1000 && condition !== 'storm' && condition !== 'hail') {
+      secondaryHazards.push('lightning_risk');
+    }
+  }
+
+  const visibilityKm =
+    typeof wx.visibilityM === 'number' && Number.isFinite(wx.visibilityM)
+      ? Number(Math.max(0.05, wx.visibilityM / 1000).toFixed(2))
+      : condition === 'fog' || condition === 'freezing_fog'
+        ? Number(Math.max(0.12, 1.4 - intensity * 1.15).toFixed(2))
+        : condition === 'snow' && intensity >= 0.72
+          ? Number(Math.max(0.2, 2.2 - intensity * 1.8).toFixed(2))
+          : condition === 'haze'
+            ? Number(Math.max(0.8, 12 - intensity * 9).toFixed(2))
+            : 16;
+
   const surf = surfacePowerForCondition(condition, power, wx.available ? tempF : undefined, intensity);
   return {
     condition,
@@ -362,6 +508,15 @@ export function deriveLiveWeatherAndPower(
     glazePower: surf.glazePower,
     frostLevel: Number(surf.frostLevel.toFixed(3)),
     windMph,
+    windDirectionDeg: Math.round(windDirectionDeg),
+    pressureHpa: Number(pressureHpa.toFixed(1)),
+    visibilityKm,
+    wetBulbF: psychro.wetBulbF,
+    surfaceTempF: radState.surfaceTempF,
+    radiativeCoolingF: radState.radiativeCoolingF,
+    capeJKg: Math.round(capeJKg),
+    aerosolRegime,
+    secondaryHazards,
     tierLabel: getTierLabel(condition, power, isDay),
   };
 }

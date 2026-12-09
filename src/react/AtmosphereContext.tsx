@@ -4,13 +4,32 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
 import {
+  computeAirProperties,
   computeHumidityAtmosphere,
+  computeSurfaceRadiativeCooling,
+  computeThermalIndices,
+  computeWetBulbC,
+  celsiusToFahrenheit,
+  fahrenheitToCelsius,
+  type AirProperties,
   type HumidityAtmosphere,
+  type ThermalIndices,
 } from '../core/atmosphericPhysics';
+import {
+  computeLunarPosition,
+  computeOpticalPhenomena,
+  computePhysicalSkyPalette,
+  computeSolarPosition,
+  type LunarPosition,
+  type OpticalPhenomena,
+  type PhysicalSkyPalette,
+  type SolarPosition,
+} from '../core/celestialOptics';
 import {
   applyProceduralSurfaceAssets,
   type PowerLevel,
@@ -37,12 +56,15 @@ import {
   type SpecialEventId,
   type SpecialEventInfo,
 } from '../core/specialEvents';
+import type { BasinDepositEvent } from '../core/surfacePhysics';
 import {
   classifyRarity,
   defaultIntensityForPower,
   deriveLiveWeatherAndPower,
   getTierLabel,
   isValidWeatherCondition,
+  type AerosolRegime,
+  type SecondaryHazard,
   type WeatherCondition,
   type WeatherRarity,
 } from '../core/weatherCatalog';
@@ -52,6 +74,8 @@ import {
   type WeatherSample,
 } from '../core/weatherFetcher';
 import { useIsDark } from './useIsDark';
+
+export type OpticsOverride = 'auto' | 'none' | 'rainbow' | 'halo' | 'aurora';
 
 export interface AtmosphereContextValue {
   now: Date;
@@ -72,6 +96,26 @@ export interface AtmosphereContextValue {
   humidity: HumidityAtmosphere;
   humidityOverride: number | 'auto';
   setHumidityOverride: (next: number | 'auto') => void;
+  effectiveTempF: number;
+  wetBulbF: number;
+  surfaceTempF: number;
+  radiativeCoolingF: number;
+  visibilityKm: number;
+  windDirectionDeg: number;
+  windDirOverride: number | 'auto';
+  setWindDirOverride: (next: number | 'auto') => void;
+  aerosolRegime: AerosolRegime;
+  aerosolOverride: AerosolRegime | 'auto';
+  setAerosolOverride: (next: AerosolRegime | 'auto') => void;
+  opticsOverride: OpticsOverride;
+  setOpticsOverride: (next: OpticsOverride) => void;
+  secondaryHazards: SecondaryHazard[];
+  solar: SolarPosition;
+  lunar: LunarPosition;
+  skyPalette: PhysicalSkyPalette;
+  optics: OpticalPhenomena;
+  thermal: ThermalIndices;
+  air: AirProperties;
   specialEvent: SpecialEventInfo | null;
   activeEvents: SpecialEventInfo[];
   grad: { a: string; b: string; accent: string };
@@ -98,6 +142,8 @@ export interface AtmosphereContextValue {
   setHolidayDisplay: (next: HolidayDisplayMode | 'auto') => void;
   badgeDismissed: boolean;
   dismissBadge: () => void;
+  registerBasinSink: (sink: ((evt: BasinDepositEvent) => void) | null) => void;
+  emitBasinDeposit: (evt: BasinDepositEvent) => void;
   commercialLicenseKey?: string | undefined;
 }
 
@@ -163,17 +209,58 @@ function parseHumidityValue(raw: string | null): number | 'auto' | null {
   return Math.max(20, Math.min(100, Math.round(n)));
 }
 
+function parseWindDirValue(raw: string | null): number | 'auto' | null {
+  if (!raw) return null;
+  const s = raw.toLowerCase().trim();
+  if (s === 'auto') return 'auto';
+  const n = Number(s);
+  if (!Number.isFinite(n)) return null;
+  return ((Math.round(n) % 360) + 360) % 360;
+}
+
+function parseAerosolValue(raw: string | null): AerosolRegime | 'auto' | null {
+  if (!raw) return null;
+  const s = raw.toLowerCase().trim();
+  if (s === 'auto' || s === 'none' || s === 'urban_haze' || s === 'wildfire_smoke' || s === 'blowing_dust' || s === 'pollen') {
+    return s;
+  }
+  return null;
+}
+
+function parseOpticsValue(raw: string | null): OpticsOverride | null {
+  if (!raw) return null;
+  const s = raw.toLowerCase().trim();
+  if (s === 'auto' || s === 'none' || s === 'rainbow' || s === 'halo' || s === 'aurora') {
+    return s;
+  }
+  return null;
+}
+
 function readQueryParams(): {
   wx: WeatherOverride | null;
   power: PowerLevel | 'auto' | null;
   intensity: number | 'auto' | null;
   humidity: number | 'auto' | null;
+  windDir: number | 'auto' | null;
+  aerosol: AerosolRegime | 'auto' | null;
+  optics: OpticsOverride | null;
   event: SpecialEventId[] | 'auto' | 'none' | null;
   holidayDisplay: HolidayDisplayMode | null;
   night: number | undefined;
 } {
   if (typeof window === 'undefined') {
-    return { wx: null, power: null, intensity: null, humidity: null, event: null, holidayDisplay: null, night: undefined };
+    return {
+      wx: null,
+      power: null,
+      intensity: null,
+      humidity: null,
+      windDir: null,
+      aerosol: null,
+      optics: null,
+      event: null,
+      holidayDisplay: null,
+      night: undefined,
+    };
   }
   const sp = new URLSearchParams(window.location.search);
 
@@ -190,6 +277,9 @@ function readQueryParams(): {
   const power = parsePowerValue(sp.get('power') ?? sp.get('level'));
   const intensity = parseIntensityValue(sp.get('intensity'));
   const humidity = parseHumidityValue(sp.get('rh') ?? sp.get('humidity'));
+  const windDir = parseWindDirValue(sp.get('windDir'));
+  const aerosol = parseAerosolValue(sp.get('aerosol'));
+  const optics = parseOpticsValue(sp.get('optics'));
   const event = parseSpecialEventParam(sp.get('event'));
 
   let night: number | undefined;
@@ -204,7 +294,7 @@ function readQueryParams(): {
   const rawHolidayDisplay = sp.get('holidayDisplay')?.toLowerCase().trim() ?? sp.get('holiday')?.toLowerCase().trim();
   const holidayDisplay = isValidHolidayDisplayMode(rawHolidayDisplay) ? rawHolidayDisplay : null;
 
-  return { wx, power, intensity, humidity, event, holidayDisplay, night };
+  return { wx, power, intensity, humidity, windDir, aerosol, optics, event, holidayDisplay, night };
 }
 
 export function AtmosphereProvider({
@@ -226,6 +316,9 @@ export function AtmosphereProvider({
   const powerPreviewKey = `${storagePrefix}-atmosphere-power`;
   const intensityPreviewKey = `${storagePrefix}-atmosphere-intensity`;
   const rhPreviewKey = `${storagePrefix}-atmosphere-rh`;
+  const windDirPreviewKey = `${storagePrefix}-atmosphere-winddir`;
+  const aerosolPreviewKey = `${storagePrefix}-atmosphere-aerosol`;
+  const opticsPreviewKey = `${storagePrefix}-atmosphere-optics`;
   const eventPreviewKey = `${storagePrefix}-atmosphere-event`;
   const holidayDisplayKey = `${storagePrefix}-holiday-display`;
   const badgeDismissedKey = `${storagePrefix}-event-badge-dismissed`;
@@ -305,6 +398,46 @@ export function AtmosphereProvider({
     }
     return 'auto';
   });
+  const [windDirOverride, setWindDirOverrideState] = useState<number | 'auto'>(() => {
+    const q = readQueryParams();
+    if (q.windDir != null) return q.windDir;
+    try {
+      const saved = parseWindDirValue(sessionStorage.getItem(windDirPreviewKey));
+      if (saved != null) return saved;
+    } catch {
+      /* ignore */
+    }
+    return 'auto';
+  });
+  const [aerosolOverride, setAerosolOverrideState] = useState<AerosolRegime | 'auto'>(() => {
+    const q = readQueryParams();
+    if (q.aerosol != null) return q.aerosol;
+    try {
+      const saved = parseAerosolValue(sessionStorage.getItem(aerosolPreviewKey));
+      if (saved != null) return saved;
+    } catch {
+      /* ignore */
+    }
+    return 'auto';
+  });
+  const [opticsOverride, setOpticsOverrideState] = useState<OpticsOverride>(() => {
+    const q = readQueryParams();
+    if (q.optics != null) return q.optics;
+    try {
+      const saved = parseOpticsValue(sessionStorage.getItem(opticsPreviewKey));
+      if (saved != null) return saved;
+    } catch {
+      /* ignore */
+    }
+    return 'auto';
+  });
+  const basinSinkRef = useRef<((evt: BasinDepositEvent) => void) | null>(null);
+  const registerBasinSink = useCallback((sink: ((evt: BasinDepositEvent) => void) | null) => {
+    basinSinkRef.current = sink;
+  }, []);
+  const emitBasinDeposit = useCallback((evt: BasinDepositEvent) => {
+    basinSinkRef.current?.(evt);
+  }, []);
   const [sloughSignal, setSloughSignal] = useState(0);
   const triggerSlough = useCallback(() => {
     setSloughSignal((c) => c + 1);
@@ -472,12 +605,58 @@ export function AtmosphereProvider({
     [setMode, rhPreviewKey],
   );
 
+  const setWindDirOverride = useCallback(
+    (next: number | 'auto') => {
+      setMode('auto');
+      const val = next === 'auto' ? 'auto' : ((Math.round(next) % 360) + 360) % 360;
+      setWindDirOverrideState(val);
+      try {
+        if (val === 'auto') sessionStorage.removeItem(windDirPreviewKey);
+        else sessionStorage.setItem(windDirPreviewKey, String(val));
+      } catch {
+        /* ignore */
+      }
+    },
+    [setMode, windDirPreviewKey],
+  );
+
+  const setAerosolOverride = useCallback(
+    (next: AerosolRegime | 'auto') => {
+      setMode('auto');
+      setAerosolOverrideState(next);
+      try {
+        if (next === 'auto') sessionStorage.removeItem(aerosolPreviewKey);
+        else sessionStorage.setItem(aerosolPreviewKey, next);
+      } catch {
+        /* ignore */
+      }
+    },
+    [setMode, aerosolPreviewKey],
+  );
+
+  const setOpticsOverride = useCallback(
+    (next: OpticsOverride) => {
+      setMode('auto');
+      setOpticsOverrideState(next);
+      try {
+        if (next === 'auto') sessionStorage.removeItem(opticsPreviewKey);
+        else sessionStorage.setItem(opticsPreviewKey, next);
+      } catch {
+        /* ignore */
+      }
+    },
+    [setMode, opticsPreviewKey],
+  );
+
   const resetOverrides = useCallback(() => {
     setMode('auto');
     setWxOverrideState('auto');
     setPowerOverrideState('auto');
     setIntensityOverrideState('auto');
     setHumidityOverrideState('auto');
+    setWindDirOverrideState('auto');
+    setAerosolOverrideState('auto');
+    setOpticsOverrideState('auto');
     setEventOverridesState('auto');
     setHolidayDisplayOverride('auto');
     setBadgeDismissed(false);
@@ -486,13 +665,16 @@ export function AtmosphereProvider({
       sessionStorage.removeItem(powerPreviewKey);
       sessionStorage.removeItem(intensityPreviewKey);
       sessionStorage.removeItem(rhPreviewKey);
+      sessionStorage.removeItem(windDirPreviewKey);
+      sessionStorage.removeItem(aerosolPreviewKey);
+      sessionStorage.removeItem(opticsPreviewKey);
       sessionStorage.removeItem(eventPreviewKey);
       sessionStorage.removeItem(holidayDisplayKey);
       sessionStorage.removeItem(badgeDismissedKey);
     } catch {
       /* ignore */
     }
-  }, [setMode, wxPreviewKey, powerPreviewKey, intensityPreviewKey, rhPreviewKey, eventPreviewKey, holidayDisplayKey, badgeDismissedKey]);
+  }, [setMode, wxPreviewKey, powerPreviewKey, intensityPreviewKey, rhPreviewKey, windDirPreviewKey, aerosolPreviewKey, opticsPreviewKey, eventPreviewKey, holidayDisplayKey, badgeDismissedKey]);
 
   const setHolidayDisplay = useCallback(
     (next: HolidayDisplayMode | 'auto') => {
@@ -522,7 +704,7 @@ export function AtmosphereProvider({
 
   const enabled = mode !== 'off' && wxOverride !== 'off';
   const season = useMemo(() => getSeason(now), [now]);
-  const slot = useMemo(() => getTimeSlot(now), [now]);
+  const slot = useMemo(() => getTimeSlot(now, location.lat, location.lon), [now, location.lat, location.lon]);
 
   const activeEvents = useMemo(() => {
     if (!enabled) return [];
@@ -692,6 +874,152 @@ export function AtmosphereProvider({
     [effectiveTempF, humidityPct, frost.windMph],
   );
 
+  const windDirectionDeg = useMemo(() => {
+    if (windDirOverride !== 'auto') return windDirOverride;
+    if (wxOverride === 'auto' && weather.available && typeof weather.windDirectionDeg === 'number') {
+      return weather.windDirectionDeg;
+    }
+    return liveDerived.windDirectionDeg;
+  }, [windDirOverride, wxOverride, weather.available, weather.windDirectionDeg, liveDerived.windDirectionDeg]);
+
+  const aerosolRegime: AerosolRegime = useMemo(() => {
+    if (aerosolOverride !== 'auto') return aerosolOverride;
+    if (wxOverride === 'auto' && weather.available) return liveDerived.aerosolRegime;
+    if (condition === 'haze') return intensity >= 0.72 ? 'wildfire_smoke' : 'urban_haze';
+    return 'none';
+  }, [aerosolOverride, wxOverride, weather.available, liveDerived.aerosolRegime, condition, intensity]);
+
+  const secondaryHazards: SecondaryHazard[] = useMemo(() => {
+    const set = new Set<SecondaryHazard>(wxOverride === 'auto' && weather.available ? liveDerived.secondaryHazards : []);
+    if (aerosolRegime === 'wildfire_smoke') set.add('wildfire_smoke');
+    else if (aerosolRegime === 'blowing_dust') set.add('blowing_dust');
+    else if (aerosolRegime === 'pollen') set.add('pollen_drift');
+    if ((condition === 'snow' || condition === 'sleet') && frost.windMph >= 22) set.add('blowing_snow');
+    if (frost.windMph >= 18 && condition !== 'wind') set.add('high_wind');
+    return [...set];
+  }, [wxOverride, weather.available, liveDerived.secondaryHazards, aerosolRegime, condition, frost.windMph]);
+
+  const solar: SolarPosition = useMemo(
+    () => computeSolarPosition(now, location.lat, location.lon),
+    [now, location.lat, location.lon],
+  );
+  const lunar: LunarPosition = useMemo(
+    () => computeLunarPosition(now, location.lat, location.lon),
+    [now, location.lat, location.lon],
+  );
+
+  const cloudCoverPct = useMemo(() => {
+    if (wxOverride === 'auto' && weather.available && typeof weather.cloudCover === 'number') {
+      return weather.cloudCover;
+    }
+    if (condition === 'cloudy' || condition === 'fog' || condition === 'freezing_fog' || condition === 'storm' || condition === 'snow') {
+      return 86;
+    }
+    if (condition === 'rain' || condition === 'freezing_rain' || condition === 'hail' || condition === 'sleet') {
+      return 74;
+    }
+    return 18;
+  }, [wxOverride, weather.available, weather.cloudCover, condition]);
+
+  const shortwaveWm2 = useMemo(() => {
+    if (wxOverride === 'auto' && weather.available && typeof weather.shortwaveWm2 === 'number') {
+      return weather.shortwaveWm2;
+    }
+    if (!solar.isDay) return 0;
+    return Math.round(Math.max(0, Math.sin((Math.max(0, solar.elevationDeg) * Math.PI) / 180) * 860 * (1 - (cloudCoverPct / 100) * 0.72)));
+  }, [wxOverride, weather.available, weather.shortwaveWm2, solar.isDay, solar.elevationDeg, cloudCoverPct]);
+
+  const pressureHpa =
+    wxOverride === 'auto' && weather.available && typeof weather.surfacePressureHpa === 'number'
+      ? weather.surfacePressureHpa
+      : liveDerived.pressureHpa;
+
+  const tempC = useMemo(() => fahrenheitToCelsius(effectiveTempF), [effectiveTempF]);
+  const air: AirProperties = useMemo(
+    () => computeAirProperties(tempC, pressureHpa, humidityPct),
+    [tempC, pressureHpa, humidityPct],
+  );
+
+  const wetBulbF = useMemo(
+    () => Number(celsiusToFahrenheit(computeWetBulbC(tempC, humidityPct)).toFixed(1)),
+    [tempC, humidityPct],
+  );
+
+  const radCooling = useMemo(
+    () =>
+      computeSurfaceRadiativeCooling({
+        tempF: effectiveTempF,
+        rhPct: humidityPct,
+        cloudCoverPct,
+        windMph: frost.windMph,
+        shortwaveWm2,
+        isDay: solar.isDay,
+      }),
+    [effectiveTempF, humidityPct, cloudCoverPct, frost.windMph, shortwaveWm2, solar.isDay],
+  );
+
+  const thermal: ThermalIndices = useMemo(
+    () => computeThermalIndices(effectiveTempF, humidityPct, frost.windMph, shortwaveWm2),
+    [effectiveTempF, humidityPct, frost.windMph, shortwaveWm2],
+  );
+
+  const visibilityKm = useMemo(() => {
+    if (wxOverride === 'auto' && weather.available && typeof weather.visibilityM === 'number') {
+      return Number(Math.max(0.05, weather.visibilityM / 1000).toFixed(2));
+    }
+    if (condition === 'fog' || condition === 'freezing_fog') {
+      return Number(Math.max(0.12, 1.4 - intensity * 1.15).toFixed(2));
+    }
+    if (condition === 'snow' && intensity >= 0.72) {
+      return Number(Math.max(0.18, 2.2 - intensity * 1.8).toFixed(2));
+    }
+    if (condition === 'haze' || aerosolRegime === 'wildfire_smoke' || aerosolRegime === 'blowing_dust') {
+      return Number(Math.max(0.8, 10 - intensity * 8).toFixed(2));
+    }
+    return 16;
+  }, [wxOverride, weather.available, weather.visibilityM, condition, intensity, aerosolRegime]);
+
+  const skyPalette: PhysicalSkyPalette = useMemo(
+    () =>
+      computePhysicalSkyPalette({
+        solarElevDeg: solar.elevationDeg,
+        rhPct: humidityPct,
+        cloudCoverPct,
+        lunarIllumination: lunar.illumination,
+        isSmoke: aerosolRegime === 'wildfire_smoke',
+        isDust: aerosolRegime === 'blowing_dust',
+      }),
+    [solar.elevationDeg, humidityPct, cloudCoverPct, lunar.illumination, aerosolRegime],
+  );
+
+  const optics: OpticalPhenomena = useMemo(() => {
+    const base = computeOpticalPhenomena({
+      solarElevDeg: solar.elevationDeg,
+      lunarElevDeg: lunar.elevationDeg,
+      lunarIllumination: lunar.illumination,
+      lat: location.lat,
+      cloudCoverPct,
+      tempC,
+      isRaining: condition === 'rain' || condition === 'storm',
+      isFreezingFog: condition === 'freezing_fog',
+      isFrost: condition === 'frost' || condition === 'snow',
+      date: now,
+    });
+    if (opticsOverride === 'none') {
+      return { rainbowStrength: 0, iceHaloStrength: 0, auroraStrength: 0, crepuscularStrength: 0, meteorShower: null };
+    }
+    if (opticsOverride === 'rainbow') {
+      return { ...base, rainbowStrength: 0.9 };
+    }
+    if (opticsOverride === 'halo') {
+      return { ...base, iceHaloStrength: 0.9 };
+    }
+    if (opticsOverride === 'aurora') {
+      return { ...base, auroraStrength: 0.92 };
+    }
+    return base;
+  }, [solar.elevationDeg, lunar.elevationDeg, lunar.illumination, location.lat, cloudCoverPct, tempC, condition, now, opticsOverride]);
+
   const wxKind = useMemo(() => conditionToKind(condition), [condition]);
 
   const grad = useMemo(
@@ -814,6 +1142,26 @@ export function AtmosphereProvider({
       humidity,
       humidityOverride,
       setHumidityOverride,
+      effectiveTempF,
+      wetBulbF,
+      surfaceTempF: radCooling.surfaceTempF,
+      radiativeCoolingF: radCooling.radiativeCoolingF,
+      visibilityKm,
+      windDirectionDeg,
+      windDirOverride,
+      setWindDirOverride,
+      aerosolRegime,
+      aerosolOverride,
+      setAerosolOverride,
+      opticsOverride,
+      setOpticsOverride,
+      secondaryHazards,
+      solar,
+      lunar,
+      skyPalette,
+      optics,
+      thermal,
+      air,
       specialEvent,
       activeEvents,
       grad,
@@ -840,6 +1188,8 @@ export function AtmosphereProvider({
       setHolidayDisplay,
       badgeDismissed,
       dismissBadge,
+      registerBasinSink,
+      emitBasinDeposit,
       commercialLicenseKey,
     }),
     [
@@ -861,6 +1211,26 @@ export function AtmosphereProvider({
       humidity,
       humidityOverride,
       setHumidityOverride,
+      effectiveTempF,
+      wetBulbF,
+      radCooling.surfaceTempF,
+      radCooling.radiativeCoolingF,
+      visibilityKm,
+      windDirectionDeg,
+      windDirOverride,
+      setWindDirOverride,
+      aerosolRegime,
+      aerosolOverride,
+      setAerosolOverride,
+      opticsOverride,
+      setOpticsOverride,
+      secondaryHazards,
+      solar,
+      lunar,
+      skyPalette,
+      optics,
+      thermal,
+      air,
       specialEvent,
       activeEvents,
       grad,
@@ -887,6 +1257,8 @@ export function AtmosphereProvider({
       setHolidayDisplay,
       badgeDismissed,
       dismissBadge,
+      registerBasinSink,
+      emitBasinDeposit,
       commercialLicenseKey,
     ],
   );

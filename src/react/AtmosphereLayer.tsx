@@ -2,13 +2,17 @@ import { useEffect, useRef, useState } from 'react';
 import { useAtmosphere } from './AtmosphereContext';
 import { useIsDark } from './useIsDark';
 import {
+  computeConvectiveLightningRate,
+  computeEvaporationRate,
   computePsychrometrics,
   fahrenheitToCelsius,
   freshSnowDensityKgM3,
   hailTerminalVelocityMs,
   heymsfieldWestbrookFallSpeedMs,
   koschmiederOpticalAlpha,
+  logWindProfileFactor,
   marshallPalmerLambda,
+  raindropAxisRatio,
   raindropTerminalVelocityMs,
   sampleCrystalHabit,
   sampleRaindropDiameterMm,
@@ -27,10 +31,18 @@ import {
 } from '../core/specialEvents';
 import {
   SurfacePhysicsEngine,
+  type BasinDepositEvent,
   type EjectedLeaf,
   type SurfaceColliderOptions,
 } from '../core/surfacePhysics';
-import { WEATHER_CATALOG, type WeatherCondition, type WeatherRarity } from '../core/weatherCatalog';
+import {
+  WEATHER_CATALOG,
+  type AerosolRegime,
+  type SecondaryHazard,
+  type WeatherCondition,
+  type WeatherRarity,
+} from '../core/weatherCatalog';
+import type { OpticsOverride } from './AtmosphereContext';
 import { AttributionFooter } from './AttributionFooter';
 
 export interface AtmosphereTelemetry {
@@ -54,6 +66,18 @@ export interface AtmosphereTelemetry {
   kohlerGrowthFactor: number;
   condensationIndex: number;
   humidityRegimeLabel: string;
+  wetBulbF: number;
+  surfaceTempF: number;
+  pressureHpa: number;
+  airDensityKgM3: number;
+  visibilityKm: number;
+  solarElevationDeg: number;
+  lunarIllumination: number;
+  aerosolRegime: AerosolRegime;
+  secondaryHazards: SecondaryHazard[];
+  activeOptics: string[];
+  heatIndexF: number;
+  windChillF: number;
 }
 
 export interface AtmosphereLayerProps {
@@ -110,10 +134,24 @@ type SplashRing = {
 type LightningSegment = [number, number, number, number, number];
 
 type LightningBolt = {
+  kind: 'cg' | 'ic';
   segments: LightningSegment[];
+  cloudX: number;
+  cloudY: number;
+  cloudRadius: number;
   age: number;
   maxAge: number;
   flashStrength: number;
+};
+
+type ShootingStar = {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  len: number;
+  age: number;
+  maxAge: number;
 };
 
 type WindRibbon = {
@@ -331,9 +369,9 @@ function buildSnowSpriteAtlas(): HTMLCanvasElement[] {
   return sprites;
 }
 
-function generateLightningBolt(W: number, H: number, power: PowerLevel): LightningBolt {
+function generateLightningBolt(W: number, H: number, power: PowerLevel, forceKind?: 'cg' | 'ic', icFraction = 0.75): LightningBolt {
+  const kind: 'cg' | 'ic' = forceKind ?? (Math.random() < icFraction ? 'ic' : 'cg');
   const startX = W * (0.14 + Math.random() * 0.72);
-  const endY = H * (0.48 + Math.random() * 0.34);
   const segments: LightningSegment[] = [];
 
   const subdivide = (
@@ -369,12 +407,33 @@ function generateLightningBolt(W: number, H: number, power: PowerLevel): Lightni
     }
   };
 
+  if (kind === 'ic') {
+    const cloudY = H * (0.06 + Math.random() * 0.14);
+    const spanX = (140 + Math.random() * 220) * (Math.random() > 0.5 ? 1 : -1);
+    subdivide(startX, cloudY, startX + spanX, cloudY + (Math.random() - 0.5) * 45, 58, 4, 1.3 + power * 0.2);
+    return {
+      kind,
+      segments,
+      cloudX: startX + spanX * 0.45,
+      cloudY,
+      cloudRadius: 120 + power * 42,
+      age: 0,
+      maxAge: 0.34 + power * 0.05,
+      flashStrength: 0.09 + power * 0.04,
+    };
+  }
+
+  const endY = H * (0.48 + Math.random() * 0.34);
   subdivide(startX, -8, startX + (Math.random() - 0.5) * 180, endY, 95, 5, 1.8 + power * 0.35);
   return {
+    kind,
     segments,
+    cloudX: startX,
+    cloudY: 20,
+    cloudRadius: 95 + power * 25,
     age: 0,
-    maxAge: 0.42 + power * 0.06,
-    flashStrength: 0.12 + power * 0.055,
+    maxAge: 0.48 + power * 0.07,
+    flashStrength: 0.14 + power * 0.055,
   };
 }
 
@@ -894,6 +953,22 @@ export function AtmosphereLayer({
     humidity,
     humidityOverride,
     setHumidityOverride,
+    wetBulbF,
+    surfaceTempF,
+    radiativeCoolingF,
+    visibilityKm,
+    windDirectionDeg,
+    aerosolRegime,
+    aerosolOverride,
+    setAerosolOverride,
+    opticsOverride,
+    setOpticsOverride,
+    secondaryHazards,
+    solar,
+    lunar,
+    optics,
+    thermal,
+    air,
     activeEvents,
     enabled,
     wxOverride,
@@ -913,6 +988,7 @@ export function AtmosphereLayer({
     setHolidayDisplay,
     badgeDismissed,
     dismissBadge,
+    emitBasinDeposit,
     commercialLicenseKey,
   } = useAtmosphere();
 
@@ -922,12 +998,45 @@ export function AtmosphereLayer({
   const atlasRef = useRef<HTMLCanvasElement[] | null>(null);
   const physicsRef = useRef<SurfacePhysicsEngine | null>(null);
   const telemetryCbRef = useRef(onTelemetry);
+  const emitBasinRef = useRef(emitBasinDeposit);
+  const solarRef = useRef(solar);
+  const lunarRef = useRef(lunar);
+  const opticsRef = useRef(optics);
+  const thermalRef = useRef(thermal);
+  const airRef = useRef(air);
+  const wetBulbRef = useRef(wetBulbF);
+  const surfaceTempRef = useRef(surfaceTempF);
+  const visibilityRef = useRef(visibilityKm);
+  const secondaryHazardsRef = useRef(secondaryHazards);
   const [menuOpen, setMenuOpen] = useState(false);
   const [holidayFilter, setHolidayFilter] = useState<'all' | HolidayCategory>('all');
 
   useEffect(() => {
     telemetryCbRef.current = onTelemetry;
   }, [onTelemetry]);
+  useEffect(() => {
+    emitBasinRef.current = emitBasinDeposit;
+    solarRef.current = solar;
+    lunarRef.current = lunar;
+    opticsRef.current = optics;
+    thermalRef.current = thermal;
+    airRef.current = air;
+    wetBulbRef.current = wetBulbF;
+    surfaceTempRef.current = surfaceTempF;
+    visibilityRef.current = visibilityKm;
+    secondaryHazardsRef.current = secondaryHazards;
+  }, [
+    emitBasinDeposit,
+    solar,
+    lunar,
+    optics,
+    thermal,
+    air,
+    wetBulbF,
+    surfaceTempF,
+    visibilityKm,
+    secondaryHazards,
+  ]);
 
   const isDay = weather.available
     ? weather.isDay !== false
@@ -1023,7 +1132,8 @@ export function AtmosphereLayer({
     };
 
     const baseWindMph = frost.windMph || weather.windMph || 5;
-    const windAngleDeg = (spectralSeed % 50) - 10;
+    // Meteorological windDirectionDeg: 270=West blowing East (screen 0 deg), 0=North blowing South (90 deg)
+    const windAngleDeg = ((windDirectionDeg - 270 + 540) % 360) - 180;
     const windField = new CurlWindField(spectralSeed, windAngleDeg);
 
     const drawSurfaceFrame = () => {
@@ -1082,7 +1192,16 @@ export function AtmosphereLayer({
               : 54;
     const liveRh = humidityPct;
     const tempC = fahrenheitToCelsius(liveTempF);
-    const psychro = computePsychrometrics(liveTempF, liveRh);
+    const cloudPct = weather.available && typeof weather.cloudCover === 'number' ? weather.cloudCover : 25;
+    const shortwave = weather.available && typeof weather.shortwaveWm2 === 'number' ? weather.shortwaveWm2 : (isDay ? 220 : 0);
+    const pressureHpa = airRef.current.pressureHpa;
+    const psychro = computePsychrometrics(liveTempF, liveRh, {
+      cloudCoverPct: cloudPct,
+      windMph: baseWindMph,
+      shortwaveWm2: shortwave,
+      isDay,
+    });
+    const evap = computeEvaporationRate(tempC, liveRh, baseWindMph, shortwave);
     const habitProfile = selectCrystalHabitWeights(tempC, liveRh);
     const snowRho = freshSnowDensityKgM3(tempC);
     const rainRateMmH =
@@ -1094,6 +1213,8 @@ export function AtmosphereLayer({
             ? 0.4 + expCurve * 9
             : 0.2 + expCurve * 24;
     const { medianDropMm } = marshallPalmerLambda(rainRateMmH);
+    const capeVal = weather.available && typeof weather.capeJKg === 'number' ? weather.capeJKg : 0;
+    const lightningProfile = computeConvectiveLightningRate(capeVal, rainRateMmH, effInt);
 
     // Physical Heymsfield-Westbrook properties per snow crystal habit
     const habitAreaRatio = [0.28, 0.56, 0.72, 0.34, 0.82, 0.24] as const;
@@ -1117,7 +1238,7 @@ export function AtmosphereLayer({
       const ar = habitAreaRatio[variant]!;
       const mMg = habitMassMg[variant]! * (0.65 + depth * 0.75);
       const dMm = habitDiamMm[variant]! * (0.7 + depth * 0.6);
-      const vtMs = heymsfieldWestbrookFallSpeedMs(dMm, ar, mMg);
+      const vtMs = heymsfieldWestbrookFallSpeedMs(dMm, ar, mMg, tempC, pressureHpa, liveRh);
       const fallSpeedPx = isDiamondDust ? 10 + vtMs * 16 * (0.45 + effInt * 0.6) : 14 + vtMs * 34 * (0.55 + effInt * 0.65);
       return {
         x: Math.random() * W,
@@ -1147,10 +1268,8 @@ export function AtmosphereLayer({
     }
 
     const isSolidPellet = condition === 'hail' || condition === 'sleet';
-    const rainSkew =
-      condition === 'storm' || condition === 'hail'
-        ? 0.14 + Math.min(0.34, baseWindMph * 0.012)
-        : 0.08 + Math.min(0.26, baseWindMph * 0.011);
+    const windRadScreen = (windAngleDeg * Math.PI) / 180;
+    const rainSkewBase = Math.cos(windRadScreen) * Math.min(0.42, (baseWindMph / 45) * 0.34 + (condition === 'storm' || condition === 'hail' ? 0.08 : 0.03));
 
     const drops: PrecipDrop[] = Array.from({ length: targetDrops }, () => {
       const depth = 0.32 + Math.random() * 0.68;
@@ -1161,7 +1280,7 @@ export function AtmosphereLayer({
       const vtMs =
         condition === 'hail'
           ? hailTerminalVelocityMs(dMm)
-          : raindropTerminalVelocityMs(dMm);
+          : raindropTerminalVelocityMs(dMm, pressureHpa, tempC);
       const baseVy = vtMs * (condition === 'hail' ? 38 : 74) * (0.55 + depth * 0.55);
       const r =
         condition === 'hail'
@@ -1173,7 +1292,7 @@ export function AtmosphereLayer({
         x: Math.random() * (W + 160) - 80,
         y: Math.random() * H,
         vy: baseVy,
-        vx: baseVy * rainSkew,
+        vx: baseVy * rainSkewBase,
         baseVy,
         diameterMm: dMm,
         len: 7 + (vtMs / 9.2) * (10 + depth * (10 + effInt * 14)),
@@ -1208,18 +1327,39 @@ export function AtmosphereLayer({
     }
     const hasFireworksEvent =
       holidayDisplay !== 'off' && activeEvents.some((ev) => Boolean(ev.fireworks));
+    const hasBlowingSnow = secondaryHazardsRef.current.includes('blowing_snow');
     let targetMotes = 0;
     if (condition === 'wind') targetMotes = Math.round((5 + expCurve * 58) * dScale);
     else if (condition === 'heat') targetMotes = Math.round((6 + expCurve * 56) * dScale);
     else if (condition === 'haze') targetMotes = Math.round((8 + expCurve * 64) * dScale);
     else if (condition === 'fog') targetMotes = Math.round((6 + expCurve * 48) * dScale);
+    if (aerosolRegime === 'wildfire_smoke' || aerosolRegime === 'blowing_dust' || aerosolRegime === 'pollen') {
+      targetMotes = Math.max(targetMotes, Math.round((24 + expCurve * 38) * dScale));
+    } else if (hasBlowingSnow) {
+      targetMotes = Math.max(targetMotes, Math.round(28 * dScale));
+    }
 
     const envMotes: AmbientMote[] = Array.from({ length: targetMotes }, (_, i) => ({
       x: Math.random() * W,
-      y: Math.random() * H,
-      vy: condition === 'heat' ? -(10 + Math.random() * 18) : (Math.random() - 0.5) * 14,
-      vx: condition === 'wind' ? 190 + power * 85 + Math.random() * 110 : (Math.random() - 0.5) * 12,
-      r: condition === 'wind' ? 2.6 + Math.random() * 2.4 : 1.0 + Math.random() * 1.6,
+      y: aerosolRegime === 'blowing_dust' || hasBlowingSnow ? H * (0.55 + Math.random() * 0.43) : Math.random() * H,
+      vy:
+        condition === 'heat'
+          ? -(10 + Math.random() * 18)
+          : aerosolRegime === 'wildfire_smoke'
+            ? 4 + Math.random() * 10
+            : aerosolRegime === 'pollen'
+              ? (Math.random() - 0.5) * 10
+              : (Math.random() - 0.5) * 14,
+      vx:
+        condition === 'wind' || aerosolRegime === 'blowing_dust' || hasBlowingSnow
+          ? (Math.cos(windRadScreen) || 1) * (150 + power * 65 + Math.random() * 90)
+          : (Math.random() - 0.5) * 14,
+      r:
+        condition === 'wind'
+          ? 2.6 + Math.random() * 2.4
+          : aerosolRegime === 'pollen'
+            ? 1.2 + Math.random() * 1.4
+            : 1.0 + Math.random() * 1.6,
       phase: Math.random() * Math.PI * 2,
       freq: 0.9 + Math.random() * 1.6,
       colorIdx: i % 3,
@@ -1307,10 +1447,16 @@ export function AtmosphereLayer({
 
     const bolts: LightningBolt[] = [];
     const bursts: FireworkBurst[] = [];
-    const boltIntervalMs = condition === 'storm' ? Math.max(1900, 18000 - effInt * 15500) : 999_999;
-    let nextBoltAt = condition === 'storm' ? performance.now() + 1200 : Number.POSITIVE_INFINITY;
+    const shootingStars: ShootingStar[] = [];
+    const boltIntervalMs = condition === 'storm' ? lightningProfile.meanIntervalMs : 999_999;
+    let nextBoltAt = condition === 'storm' ? performance.now() + 900 : Number.POSITIVE_INFINITY;
+    let nextMeteorAt = opticsRef.current.meteorShower ? performance.now() + 2800 : Number.POSITIVE_INFINITY;
     let flashAlpha = 0;
     let nextBurstAt = hasFireworksEvent ? performance.now() + 1800 : Number.POSITIVE_INFINITY;
+    let lastBasinDropAt = 0;
+    const emitToBasin = (evt: BasinDepositEvent) => {
+      emitBasinRef.current(evt);
+    };
 
     let rafId = 0;
     let lastT = 0;
@@ -1343,6 +1489,14 @@ export function AtmosphereLayer({
         humidity: liveRh,
         intensity: effInt,
         isDay,
+        windDirectionDeg,
+        cloudCoverPct: cloudPct,
+        shortwaveWm2: shortwave,
+        pressureHpa,
+        vpdHpa: evap.vpdHpa,
+        precipMmH: rainRateMmH,
+        aerosolRegime,
+        onBasinDeposit: emitToBasin,
       });
       for (let e = 0; e < releasedLeaves.length; e++) {
         const lf = releasedLeaves[e]!;
@@ -1376,10 +1530,11 @@ export function AtmosphereLayer({
       }
 
       if (stars.length > 0) {
+        const lunarFade = Math.max(0.35, 1 - lunarRef.current.illumination * 0.48);
         for (let i = 0; i < stars.length; i++) {
           const s = stars[i]!;
           s.phase += dt * s.freq;
-          const tw = 0.22 + 0.78 * (0.5 + 0.5 * Math.sin(s.phase));
+          const tw = (0.22 + 0.78 * (0.5 + 0.5 * Math.sin(s.phase))) * lunarFade;
           ctx.fillStyle = isDark
             ? `rgba(248, 250, 252, ${(tw * 0.68).toFixed(3)})`
             : `rgba(255, 255, 255, ${(tw * 0.55).toFixed(3)})`;
@@ -1389,15 +1544,85 @@ export function AtmosphereLayer({
         }
       }
 
+      // Real synodic moon phase disc when moon is above horizon on clear/partly cloudy nights
+      const curLunar = lunarRef.current;
+      if (!solarRef.current.isDay && curLunar.elevationDeg > 2 && cloudPct < 80) {
+        const mx = curLunar.screenX * W;
+        const my = curLunar.screenY * H;
+        const mr = isMobile ? 11 : 14;
+        const visAlpha = Math.max(0.18, (1 - cloudPct / 95) * (0.35 + curLunar.illumination * 0.55));
+        const glow = ctx.createRadialGradient(mx, my, mr * 0.4, mx, my, mr * 3.4);
+        glow.addColorStop(0, `rgba(224, 242, 254, ${(visAlpha * 0.35).toFixed(3)})`);
+        glow.addColorStop(1, 'rgba(224, 242, 254, 0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(mx, my, mr * 3.4, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(mx, my, mr, 0, Math.PI * 2);
+        ctx.clip();
+        ctx.fillStyle = `rgba(241, 245, 249, ${visAlpha.toFixed(3)})`;
+        ctx.fillRect(mx - mr, my - mr, mr * 2, mr * 2);
+        // Phase shadow offset
+        const shadowOffset = (curLunar.phaseFrac - 0.5) * mr * 3.2;
+        if (curLunar.illumination < 0.94) {
+          ctx.fillStyle = isDark ? 'rgba(9, 15, 28, 0.88)' : 'rgba(30, 41, 59, 0.82)';
+          ctx.beginPath();
+          ctx.arc(mx + shadowOffset, my, mr * 1.05, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // Meteor shower shooting stars during active astronomical windows
+      if (opticsRef.current.meteorShower && now >= nextMeteorAt) {
+        shootingStars.push({
+          x: W * (0.15 + Math.random() * 0.7),
+          y: H * (0.04 + Math.random() * 0.2),
+          vx: (Math.random() > 0.5 ? 1 : -1) * (340 + Math.random() * 240),
+          vy: 160 + Math.random() * 140,
+          len: 42 + Math.random() * 44,
+          age: 0,
+          maxAge: 0.48 + Math.random() * 0.25,
+        });
+        nextMeteorAt = now + 2600 + Math.random() * 4500;
+      }
+      for (let m = shootingStars.length - 1; m >= 0; m--) {
+        const ms = shootingStars[m]!;
+        ms.age += dt;
+        if (ms.age >= ms.maxAge) {
+          shootingStars.splice(m, 1);
+          continue;
+        }
+        ms.x += ms.vx * dt;
+        ms.y += ms.vy * dt;
+        const a = Math.sin((ms.age / ms.maxAge) * Math.PI) * 0.85;
+        const mag = Math.max(1, Math.hypot(ms.vx, ms.vy));
+        const tx = ms.x - (ms.vx / mag) * ms.len;
+        const ty = ms.y - (ms.vy / mag) * ms.len;
+        const g = ctx.createLinearGradient(tx, ty, ms.x, ms.y);
+        g.addColorStop(0, 'rgba(255,255,255,0)');
+        g.addColorStop(1, `rgba(248,250,252,${a.toFixed(3)})`);
+        ctx.strokeStyle = g;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(tx, ty);
+        ctx.lineTo(ms.x, ms.y);
+        ctx.stroke();
+      }
+
       if (flakes.length > 0) {
         for (let i = 0; i < flakes.length; i++) {
           const f = flakes[i]!;
           f.phase += dt * f.swayFreq;
           f.rot += f.rotSpeed * dt;
           const curl = windField.sample(f.x, f.y, timeSec, baseWindMph, power);
+          const ablFactor = logWindProfileFactor(Math.max(0.04, 1 - f.y / Math.max(1, H)));
           const force = physics.applyAirForce(f, dt, 1.0);
-          f.y += (f.fallSpeedPx * (0.75 + f.depth * 0.45) + curl.vy * 0.22 * f.depth + force.dvy * 12) * dt;
-          f.x += (Math.sin(f.phase) * f.swayAmp * 0.55 + curl.vx * f.depth) * dt + force.dvx * dt * 16;
+          f.y += (f.fallSpeedPx * (0.75 + f.depth * 0.45) + curl.vy * 0.22 * f.depth * ablFactor + force.dvy * 12) * dt;
+          f.x += (Math.sin(f.phase) * f.swayAmp * 0.55 + curl.vx * f.depth * ablFactor) * dt + force.dvx * dt * 16;
 
           if (isSnowing && physics.tryDepositSnowflake(f.x, f.y, f.r, power, f.iceBlue)) {
             f.y = -10 - Math.random() * 24;
@@ -1405,6 +1630,16 @@ export function AtmosphereLayer({
           }
 
           if (f.y > H + 12) {
+            if (isSnowing && now - lastBasinDropAt > 48 && Math.random() < 0.22) {
+              lastBasinDropAt = now;
+              emitToBasin({
+                kind: 'snow',
+                xNorm: Math.max(0.01, Math.min(0.99, f.x / Math.max(1, W))),
+                mass: 0.45 + f.depth * 0.4,
+                velocityY: f.fallSpeedPx,
+                radius: f.r,
+              });
+            }
             f.y = -10;
             f.x = Math.random() * W;
           }
@@ -1456,12 +1691,21 @@ export function AtmosphereLayer({
         for (let i = 0; i < drops.length; i++) {
           const d = drops[i]!;
           const prevY = d.y;
+          const ablFactor = logWindProfileFactor(Math.max(0.04, 1 - d.y / Math.max(1, H)));
+          const curl = windField.sample(d.x, d.y, timeSec, baseWindMph, power);
           if (isSolidPellet) d.vy += 980 * dt;
           const force = physics.applyAirForce(d, dt, 0.32);
-          d.vx += force.dvx * 2.5;
+          const targetVx = d.baseVy * rainSkewBase + curl.vx * (0.45 + d.depth * 0.55) * ablFactor;
+          d.vx = d.vx * 0.88 + targetVx * 0.12 + force.dvx * 2.5;
           d.y += d.vy * dt;
           d.x += d.vx * dt;
           d.spin += dt * 4.5;
+
+          const curSkew = d.vx / Math.max(40, d.vy);
+          const inShadow = !isSolidPellet && physics.isInPrecipShadow(d.x, d.y, curSkew);
+          const virgaScale = !isSolidPellet && evap.virgaEvapFactor > 0.2
+            ? Math.max(0.28, 1 - (d.y / Math.max(1, H)) * evap.virgaEvapFactor * 0.72)
+            : 1.0;
 
           const surfaceHit = d.vy > 0 ? physics.tryCollideDrop(d.x, d.y, prevY, isFreezing) : null;
           if (surfaceHit) {
@@ -1481,7 +1725,7 @@ export function AtmosphereLayer({
             d.y = -25 - Math.random() * 50;
             d.x = Math.random() * (W + 160) - 80;
             d.vy = d.baseVy;
-            d.vx = d.vy * rainSkew;
+            d.vx = d.vy * rainSkewBase;
             d.bounces = 0;
             continue;
           }
@@ -1497,17 +1741,29 @@ export function AtmosphereLayer({
               }
               continue;
             }
+            if (now - lastBasinDropAt > 42 && Math.random() < 0.3) {
+              lastBasinDropAt = now;
+              emitToBasin({
+                kind: condition === 'hail' ? 'hail' : 'rain',
+                xNorm: Math.max(0.01, Math.min(0.99, d.x / Math.max(1, W))),
+                mass: condition === 'hail' ? 0.7 + d.depth * 0.6 : 0.3 + d.diameterMm * 0.14,
+                velocityY: d.vy,
+                radius: d.r,
+              });
+            }
             if (!isSolidPellet && Math.random() < 0.25 && splashes.length < 42) {
               splashes.push({ x: d.x, y: H - 2, age: 0, maxAge: 0.24, maxR: 5 + power * 1.4 });
             }
             d.y = -25 - Math.random() * 50;
             d.x = Math.random() * (W + 160) - 80;
             d.vy = d.baseVy;
-            d.vx = d.vy * rainSkew;
+            d.vx = d.vy * rainSkewBase;
             d.bounces = 0;
           }
           if (d.x > W + 90) d.x = -60;
           else if (d.x < -90) d.x = W + 60;
+
+          if (inShadow) continue;
 
           if (condition === 'hail') {
             ctx.save();
@@ -1536,16 +1792,19 @@ export function AtmosphereLayer({
             ctx.fillStyle = `rgba(224,242,254,${Math.min(0.88, d.alpha + 0.35).toFixed(3)})`;
             ctx.fill();
           } else {
+            const oblateW = 1 / Math.max(0.6, raindropAxisRatio(d.diameterMm));
+            const effLen = d.len * virgaScale;
+            const effAlpha = d.alpha * virgaScale;
             ctx.beginPath();
             ctx.moveTo(d.x, d.y);
-            ctx.lineTo(d.x - d.len * rainSkew, d.y - d.len);
-            ctx.lineWidth = 0.7 + d.depth * (0.65 + power * 0.12);
+            ctx.lineTo(d.x - effLen * curSkew, d.y - effLen);
+            ctx.lineWidth = (0.7 + d.depth * (0.65 + power * 0.12)) * Math.min(1.35, oblateW);
             ctx.strokeStyle =
               condition === 'freezing_rain'
-                ? `rgba(224,242,254,${Math.min(0.7, d.alpha + 0.14).toFixed(3)})`
+                ? `rgba(224,242,254,${Math.min(0.7, effAlpha + 0.14).toFixed(3)})`
                 : isDark
-                  ? `rgba(186,230,253,${d.alpha.toFixed(3)})`
-                  : `rgba(14,116,144,${(d.alpha * 0.88).toFixed(3)})`;
+                  ? `rgba(186,230,253,${effAlpha.toFixed(3)})`
+                  : `rgba(14,116,144,${(effAlpha * 0.88).toFixed(3)})`;
             ctx.stroke();
           }
         }
@@ -1570,7 +1829,7 @@ export function AtmosphereLayer({
 
       if (condition === 'storm') {
         if (now >= nextBoltAt) {
-          const bolt = generateLightningBolt(W, H, power);
+          const bolt = generateLightningBolt(W, H, power, undefined, lightningProfile.icFraction);
           bolts.push(bolt);
           flashAlpha = bolt.flashStrength;
           nextBoltAt = now + boltIntervalMs * (0.55 + Math.random() * 0.9);
@@ -1596,20 +1855,38 @@ export function AtmosphereLayer({
           const flicker = p < 0.22 ? 1 : p < 0.36 ? 0.25 : p < 0.5 ? 0.85 : Math.max(0, 1 - (p - 0.5) * 2);
           if (flicker <= 0.02) continue;
 
+          if (bolt.kind === 'ic') {
+            // Intracloud sheet illumination bloom inside upper cloud deck
+            const cg = ctx.createRadialGradient(bolt.cloudX, bolt.cloudY, 8, bolt.cloudX, bolt.cloudY, bolt.cloudRadius);
+            cg.addColorStop(0, `rgba(224,231,255,${(flicker * 0.38).toFixed(3)})`);
+            cg.addColorStop(0.55, `rgba(165,180,252,${(flicker * 0.16).toFixed(3)})`);
+            cg.addColorStop(1, 'rgba(165,180,252,0)');
+            ctx.fillStyle = cg;
+            ctx.beginPath();
+            ctx.arc(bolt.cloudX, bolt.cloudY, bolt.cloudRadius, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          // Stepped-leader progressive reveal on CG strikes
+          const visibleCount =
+            bolt.kind === 'cg' && p < 0.14
+              ? Math.max(1, Math.ceil((p / 0.14) * bolt.segments.length))
+              : bolt.segments.length;
+
           ctx.lineCap = 'round';
           ctx.lineJoin = 'round';
-          ctx.strokeStyle = `rgba(165,180,252,${(flicker * 0.42).toFixed(3)})`;
+          ctx.strokeStyle = `rgba(165,180,252,${(flicker * (bolt.kind === 'ic' ? 0.28 : 0.42)).toFixed(3)})`;
           ctx.beginPath();
-          for (let s = 0; s < bolt.segments.length; s++) {
+          for (let s = 0; s < visibleCount; s++) {
             const seg = bolt.segments[s]!;
             ctx.moveTo(seg[0], seg[1]);
             ctx.lineTo(seg[2], seg[3]);
           }
-          ctx.lineWidth = 6 + power;
+          ctx.lineWidth = bolt.kind === 'ic' ? 4 + power * 0.8 : 6 + power;
           ctx.stroke();
 
-          ctx.strokeStyle = `rgba(255,255,255,${(flicker * 0.95).toFixed(3)})`;
-          for (let s = 0; s < bolt.segments.length; s++) {
+          ctx.strokeStyle = `rgba(255,255,255,${(flicker * (bolt.kind === 'ic' ? 0.65 : 0.95)).toFixed(3)})`;
+          for (let s = 0; s < visibleCount; s++) {
             const seg = bolt.segments[s]!;
             ctx.beginPath();
             ctx.moveTo(seg[0], seg[1]);
@@ -1689,11 +1966,23 @@ export function AtmosphereLayer({
             ctx.restore();
           } else {
             const col =
-              condition === 'heat'
-                ? '253,224,71'
-                : condition === 'haze'
-                  ? '217,119,6'
-                  : '226,232,240';
+              aerosolRegime === 'wildfire_smoke'
+                ? m.colorIdx === 0
+                  ? '226,232,240'
+                  : m.colorIdx === 1
+                    ? '251,146,60'
+                    : '148,163,184'
+                : aerosolRegime === 'blowing_dust'
+                  ? '214,168,104'
+                  : aerosolRegime === 'pollen'
+                    ? '250,204,21'
+                    : hasBlowingSnow
+                      ? '241,245,249'
+                      : condition === 'heat'
+                        ? '253,224,71'
+                        : condition === 'haze'
+                          ? '217,119,6'
+                          : '226,232,240';
             const a = (0.18 + 0.35 * (0.5 + 0.5 * Math.sin(m.phase))) * (0.55 + power * 0.12);
             ctx.beginPath();
             ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
@@ -1861,6 +2150,11 @@ export function AtmosphereLayer({
 
       if (telemetryCbRef.current && now - lastTelemetryAt >= 240) {
         lastTelemetryAt = now;
+        const optLabels: string[] = [];
+        if (opticsRef.current.rainbowStrength >= 0.08) optLabels.push('Rainbow');
+        if (opticsRef.current.iceHaloStrength >= 0.08) optLabels.push('22° Halo');
+        if (opticsRef.current.auroraStrength >= 0.08) optLabels.push('Aurora');
+        if (opticsRef.current.meteorShower) optLabels.push(opticsRef.current.meteorShower.name);
         telemetryCbRef.current({
           fps: Math.round(fpsEma),
           windMph: Math.round(Math.hypot(centerWind.vx, centerWind.vy) * 0.42),
@@ -1888,6 +2182,18 @@ export function AtmosphereLayer({
           kohlerGrowthFactor: humidity.kohlerGrowthFactor,
           condensationIndex: humidity.condensationIndex,
           humidityRegimeLabel: humidity.regimeLabel,
+          wetBulbF: wetBulbRef.current,
+          surfaceTempF: surfaceTempRef.current,
+          pressureHpa: airRef.current.pressureHpa,
+          airDensityKgM3: airRef.current.densityKgM3,
+          visibilityKm: visibilityRef.current,
+          solarElevationDeg: solarRef.current.elevationDeg,
+          lunarIllumination: lunarRef.current.illumination,
+          aerosolRegime,
+          secondaryHazards: secondaryHazardsRef.current,
+          activeOptics: optLabels,
+          heatIndexF: thermalRef.current.heatIndexF,
+          windChillF: thermalRef.current.windChillF,
         });
       }
 
@@ -1918,7 +2224,7 @@ export function AtmosphereLayer({
       window.removeEventListener('scroll', onScroll);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [enabled, condition, power, intensity, rarity, frostPower, spectralSeed, isDay, season, frost.windMph, humidityPct, humidity.condensationIndex, humidity.vaporDensity, humidity.dewPointF, humidity.dewDepressionF, humidity.kohlerGrowthFactor, humidity.regimeLabel, humidity.rhPct, wxOverride, weather.available, weather.tempF, weather.humidity, weather.windMph, activeEvents, holidayDisplay, isDarkTheme, colliderOptions]);
+  }, [enabled, condition, power, intensity, rarity, frostPower, spectralSeed, isDay, season, frost.windMph, windDirectionDeg, aerosolRegime, humidityPct, humidity.condensationIndex, humidity.vaporDensity, humidity.dewPointF, humidity.dewDepressionF, humidity.kohlerGrowthFactor, humidity.regimeLabel, humidity.rhPct, wxOverride, weather.available, weather.tempF, weather.humidity, weather.windMph, weather.cloudCover, weather.shortwaveWm2, weather.capeJKg, activeEvents, holidayDisplay, isDarkTheme, colliderOptions]);
 
   const showEphemeralAura = Boolean(
     enabled && activeEvents.length > 0 && (holidayDisplay === 'ephemeral' || holidayDisplay === 'both'),
@@ -1969,7 +2275,7 @@ export function AtmosphereLayer({
                 {tierLabel} · {humidity.rhPct}% RH ({humidity.regimeLabel})
               </p>
               <p className="wfx-studio-meta" style={{ fontSize: 10, opacity: 0.72, marginTop: 2 }}>
-                Td {humidity.dewPointF}°F · Spread {humidity.dewDepressionF}°F · Kohler gf {humidity.kohlerGrowthFactor}x
+                Td {humidity.dewPointF}°F · Tw {wetBulbF}°F · Sfc {surfaceTempF}°F ({radiativeCoolingF > 0 ? `-${radiativeCoolingF}°F rad` : 'day'}) · {air.pressureHpa} hPa
               </p>
 
               <p className="wfx-studio-section">
@@ -2078,6 +2384,45 @@ export function AtmosphereLayer({
                     </button>
                   );
                 })}
+              </div>
+
+              <p className="wfx-studio-section">Aerosol &amp; Sky Optics</p>
+              <div className="wfx-studio-grid">
+                {(
+                  [
+                    { id: 'auto' as const, label: 'Auto' },
+                    { id: 'wildfire_smoke' as const, label: 'Smoke' },
+                    { id: 'blowing_dust' as const, label: 'Dust' },
+                    { id: 'pollen' as const, label: 'Pollen' },
+                  ] as const
+                ).map((a) => (
+                  <button
+                    key={a.id}
+                    type="button"
+                    data-wfx-ignore
+                    onClick={() => setAerosolOverride(a.id)}
+                    className={`wfx-studio-chip ${aerosolOverride === a.id ? 'wfx-studio-chip--active' : ''}`}
+                  >
+                    {a.label}
+                  </button>
+                ))}
+                {(
+                  [
+                    { id: 'rainbow' as OpticsOverride, label: 'Rainbow' },
+                    { id: 'halo' as OpticsOverride, label: 'Halo' },
+                    { id: 'aurora' as OpticsOverride, label: 'Aurora' },
+                  ] as const
+                ).map((op) => (
+                  <button
+                    key={op.id}
+                    type="button"
+                    data-wfx-ignore
+                    onClick={() => setOpticsOverride(opticsOverride === op.id ? 'auto' : op.id)}
+                    className={`wfx-studio-chip ${opticsOverride === op.id ? 'wfx-studio-chip--active' : ''}`}
+                  >
+                    {op.label}
+                  </button>
+                ))}
               </div>
 
               <p className="wfx-studio-section">Special Events (Stackable · 60 Holidays)</p>

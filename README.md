@@ -6,11 +6,13 @@ Standalone client-side weather physics, coastal humidity condensation, inverse F
 
 What is included:
 
-- **14 weather conditions x 4 power tiers (P1 to P4)**: `clear`, `frost`, `cloudy`, `fog`, `freezing_fog`, `rain`, `freezing_rain`, `sleet`, `snow`, `storm`, `hail`, `wind`, `heat`, and `haze`.
-- **Coastal humidity and dropwise glass condensation ([atmosphericPhysics.ts](src/core/atmosphericPhysics.ts), [AtmosphereWebGL.tsx](src/react/AtmosphereWebGL.tsx))**: computes Petters-Kreidenweis kappa-Kohler marine aerosol swelling (`gf`), Beysens breath-figure dropwise nucleation from dewpoint depression (`T - Td`), and Mie forward-scattering bloom. High coastal humidity (such as `95% RH` at `57F`) renders coastal vapor wisps, coalescing card-edge dew beads, and wipeable WebGL lens condensation with zero fake frost.
-- **1D/2D radix-2 FFT spectral turbulence engine ([spectralNoise.ts](src/core/spectralNoise.ts))**: synthesizes Kolmogorov `1D` gust/drift envelopes (`generateTurbulenceSeries1D`), anisotropic `64x64` Hermitian `2D` moisture/nucleation fields (`generateSpectralField2D`), and a divergence-free `CurlWindField` driving wind eddies across snowflakes, rain angles, leaves, and droplets.
-- **Non-uniform per-element frost ([frostGenerator.ts](src/core/frostGenerator.ts))**: builds a 6-variant FFT texture pool per power level and calls `applyElementFrostVariation` on each collider so adjacent cards receive independent corner variants, windward reach scaling, shifted top-edge phases, and varying frost opacity instead of cloned stamps.
-- **Dual-canvas scroll-locked DOM surface physics ([surfacePhysics.ts](src/core/surfacePhysics.ts))**: 6 distinct hexagonal crystal habits fall onto cards, buttons, pills (`[data-wfx-pill]`), and circular dials (`[data-wfx-circle]`) using per-element `1D` FFT snow-drift profiles. Pointer swipes carve snow, brush droplets, scatter leaves, and snap hanging icicles into bouncing ice shards.
+- **14 weather conditions x 4 power tiers (P1 to P4) + compound hazards**: `clear`, `frost`, `cloudy`, `fog`, `freezing_fog`, `rain`, `freezing_rain`, `sleet`, `snow`, `storm`, `hail`, `wind`, `heat`, and `haze`, plus live `aerosolRegime` (`urban_haze`, `wildfire_smoke`, `blowing_dust`, `pollen`) and `secondaryHazards` (`blowing_snow`, `high_wind`, `fog_bank`, `radiation_frost`, `sunbreaks`, `glaze_risk`, `lightning_risk`).
+- **Astronomical ephemeris & sky optics ([celestialOptics.ts](src/core/celestialOptics.ts), [AtmosphereWebGL.tsx](src/react/AtmosphereWebGL.tsx))**: computes Meeus/NOAA solar elevation/azimuth and twilight phases, synodic moon phase and disk illumination, Kasten-Young airmass + Rayleigh/Mie/ozone sky palettes, 42-deg/51-deg rainbow arcs, 22-deg ice halos with sundogs, geomagnetic aurora curtains, and meteor shower windows (Quadrantids, Lyrids, Eta Aquariids, Perseids, Orionids, Leonids, Geminids).
+- **Thermodynamics, air properties & energy balance ([atmosphericPhysics.ts](src/core/atmosphericPhysics.ts))**: computes moist-air density and Sutherland dynamic viscosity from barometric pressure, Stull wet-bulb phase transitions, Brunt clear-sky longwave radiative cooling (`surfaceTempF` and radiation frost), Penman/Dalton surface drying and virga evaporation, sub-freezing snowpack persistence/crust refreezing (`stepSnowpackEnergy`), NOAA Heat Index / NWS Wind Chill / WBGT / convective shimmer (`C_n^2`), and Romps `CAPE * precip` intracloud vs cloud-to-ground lightning partitioning.
+- **Coastal humidity and dropwise glass condensation ([atmosphericPhysics.ts](src/core/atmosphericPhysics.ts), [AtmosphereWebGL.tsx](src/react/AtmosphereWebGL.tsx))**: computes Petters-Kreidenweis kappa-Kohler marine aerosol swelling (`gf`), Beysens breath-figure dropwise nucleation from dewpoint depression (`T - Td`), Furmidge stick-slip glass droplet surges, and Mie forward-scattering bloom. High coastal humidity (such as `95% RH` at `57F`) renders coastal vapor wisps, coalescing card-edge dew beads, and wipeable WebGL lens condensation with zero fake frost.
+- **1D/2D radix-2 FFT spectral turbulence engine ([spectralNoise.ts](src/core/spectralNoise.ts))**: synthesizes Kolmogorov `1D` gust/drift envelopes (`generateTurbulenceSeries1D`), anisotropic `64x64` Hermitian `2D` moisture/nucleation fields (`generateSpectralField2D`), and a divergence-free `CurlWindField` with logarithmic boundary-layer shear driving wind eddies across snowflakes, rain sheets, leaves, and droplets.
+- **Non-uniform per-element frost ([frostGenerator.ts](src/core/frostGenerator.ts))**: builds a 6-variant FFT texture pool per power level and calls `applyElementFrostVariation` on each collider so adjacent cards receive independent corner variants, windward reach scaling from real `windDirectionDeg`, shifted top-edge phases, and varying frost opacity instead of cloned stamps.
+- **Dual-canvas scroll-locked DOM surface physics ([surfacePhysics.ts](src/core/surfacePhysics.ts))**: 6 distinct hexagonal crystal habits fall onto cards, buttons, pills (`[data-wfx-pill]`), and circular dials (`[data-wfx-circle]`) using per-element `1D` FFT snow-drift profiles, DOM leeward precipitation shadows, directional windward rime feathers, and Penman wetness hysteresis. Pointer swipes carve snow, brush droplets, scatter leaves, and snap hanging icicles into bouncing ice shards that feed directly into `FooterBasinEngine`.
 - **WebGL refraction and condensation shaders ([AtmosphereWebGL.tsx](src/react/AtmosphereWebGL.tsx))**: `drops` (refraction raindrops with cursor wiper clearing), `mist` (domain-warped fBm valley fog/haze with humid lens beads), `humid` (Beysens perimeter condensation film with cursor wiping), `frostglass` (`P3`/`P4` viewport-edge crystal frost melted by cursor proximity), and `solar` shaders. Skips allocating WebGL contexts on conditions that do not use one.
 - **60-holiday calendar ([holidayDataset.ts](src/core/holidayDataset.ts), [specialEvents.ts](src/core/specialEvents.ts))**: covers 12 U.S. Federal, 20 Cultural & Seasonal, 18 World Religious & Cultural, and 10 International/National holidays with fixed, floating nth-weekday, quadrennial, Meeus equinox/solstice, Gregorian Easter Computus, Hebrew, Hijri, Hindu/Buddhist, and Chinese lunisolar calculators plus historical origins. Supports stacking overlapping holidays and four display modes (`ephemeral` ambient motifs by default, `pill`, `both`, or `off`).
 - **Bespoke 3-size brand icon set and enforced footer attribution ([brandMark.ts](src/core/brandMark.ts), [AttributionFooter.tsx](src/react/AttributionFooter.tsx))**: progressive complexity across `sm` (20px geometric wing emblem), `md` (40px graduated barometric crest), and `lg` (88px compass/FFT instrument crest). `<AttributionFooter />` mounts automatically inside a closed Shadow DOM with integrity checks for AGPL-3.0 Section 7(b) notice preservation (configurable via Falcon Technix commercial license keys).
@@ -146,26 +148,29 @@ Core equations in [atmosphericPhysics.ts](src/core/atmosphericPhysics.ts) and [s
 
 | Domain | Reference | Mechanism Modeled |
 | :--- | :--- | :--- |
-| Psychrometrics | Alduchov & Eskridge (1996) | Frost point, dewpoint depression, saturation over water/ice |
-| Hygroscopic Growth & Dew | Petters & Kreidenweis (2007); Beysens (1995, 2006) | Kappa-Kohler aerosol growth, dropwise breath-figure nucleation, Mie bloom |
-| Snow Density | Hedstrom & Pomeroy (1998) | Temperature-dependent snowfall bulk density (`65-280 kg/m3`) |
-| Snow Sloughing | Mellor (1975); Reiweger et al. (2015); Bobillier et al. (2020) | Mohr-Coulomb shear stability, LWC weakening, wet slush & slab fracture |
+| Psychrometrics | Alduchov & Eskridge (1996); Stull (2011) | Dew point, frost point, wet-bulb temperature, VPD, saturation over water/ice |
+| Radiative Cooling & Drying | Brunt (1932); Penman / Dalton | Clear-sky longwave cooling (`surfaceTempF`), radiation frost risk, surface drying, virga shrinkage |
+| Air & Fluid Mechanics | Ideal Gas + Sutherland; Foote & du Toit (1969); Beard & Chuang (1987) | Variable air density/viscosity, density-scaled fall speeds, drop oblateness, log boundary layer shear |
+| Hygroscopic Growth & Dew | Petters & Kreidenweis (2007); Beysens (1995, 2006); Furmidge (1962) | Kappa-Kohler aerosol growth, dropwise breath-figure nucleation, stick-slip droplet surge, Mie bloom |
+| Snow Density & Energy | Hedstrom & Pomeroy (1998); Anderson (1976) | Temperature-dependent snowfall density (`65-280 kg/m3`), sub-freezing persistence, melt-freeze crust |
+| Snow Sloughing | Mellor (1975); Reiweger et al. (2015); Bobillier et al. (2020) | Mohr-Coulomb shear stability, LWC weakening, ice crust reinforcement, wet slush & slab fracture |
 | Spindrift Scour | Li & Pomeroy (1997) | Density/LWC wind saltation threshold |
-| Crystal Habit & Speed | Nakaya (1954); Libbrecht (2005); Heymsfield & Westbrook (2010) | Temperature-regime crystal sampling & Best-number terminal fall speed |
-| Drop Spectrum & Fall | Marshall & Palmer (1948); Atlas et al. (1973); Beard (1976) | Rain-rate `D0` sampling & terminal velocity `v_t(D)` |
-| Glaze & Optics | Makkonen (2000); Koschmieder (1924) | Freezing fraction, basal icicle detachment, optical whiteout extinction |
+| Crystal Habit & Speed | Nakaya (1954); Libbrecht (2005); Heymsfield & Westbrook (2010) | Temperature-regime crystal sampling & pressure-aware Best-number terminal fall speed |
+| Drop Spectrum & Lightning | Marshall & Palmer (1948); Atlas et al. (1973); Romps et al. (2014) | Rain-rate `D0` sampling, `v_t(D)`, `CAPE * precip` intracloud vs cloud-to-ground flash rates |
+| Glaze & Optics | Makkonen (2000); Koschmieder (1924); Kasten & Young (1989) | Freezing fraction, basal icicle detachment, Rayleigh/Mie/ozone sky palette, rainbows, 22-deg halos, aurora |
 
-All math, spectral synthesis, physics, holiday calculators, brand icons, and basin simulation code can be imported from `@falcontechnix/weather-fx/core`:
+All math, spectral synthesis, ephemeris, physics, holiday calculators, brand icons, and basin simulation code can be imported from `@falcontechnix/weather-fx/core`:
 
 - `fft1d`, `generateTurbulenceSeries1D`, `generateSpectralField2D`, `CurlWindField`, `hashSeed`
-- `computePsychrometrics`, `computeHumidityAtmosphere`, `evaluateMohrCoulombSlough`, `freshSnowDensityKgM3`, `selectCrystalHabitWeights`, `heymsfieldWestbrookFallSpeedMs`, `marshallPalmerLambda`, `raindropTerminalVelocityMs`, `makkonenFreezingFraction`, `koschmiederOpticalAlpha`
-- `SurfacePhysicsEngine` and `colliderTopYAt` / `colliderBottomYAt`
-- `FooterBasinEngine` and `mapConditionToBasinMode`
+- `computeSolarPosition`, `computeLunarPosition`, `computePhysicalSkyPalette`, `detectMeteorShower`, `computeOpticalPhenomena`
+- `computeAirProperties`, `computeWetBulbC`, `classifyPrecipPhase`, `computeSurfaceRadiativeCooling`, `computePsychrometrics`, `computeHumidityAtmosphere`, `computeEvaporationRate`, `stepSnowpackEnergy`, `evaluateMohrCoulombSlough`, `freshSnowDensityKgM3`, `selectCrystalHabitWeights`, `heymsfieldWestbrookFallSpeedMs`, `marshallPalmerLambda`, `raindropTerminalVelocityMs`, `raindropAxisRatio`, `furmidgeCriticalRadiusMm`, `computeThermalIndices`, `computeConvectiveLightningRate`, `logWindProfileFactor`, `makkonenFreezingFraction`, `koschmiederOpticalAlpha`
+- `SurfacePhysicsEngine` (`isInPrecipShadow`, `averageWetness`) and `colliderTopYAt` / `colliderBottomYAt`
+- `FooterBasinEngine` (`receiveDeposit`) and `mapConditionToBasinMode`
 - `applyProceduralSurfaceAssets`, `applyElementFrostVariation`, `clearElementFrostVariation`, `getSensorFrostStyle`, `sensorFrostPower`
 - `WEATHER_CATALOG`, `deriveLiveWeatherAndPower`, `getTierLabel`
 - `HOLIDAY_DATASET`, `EVENT_CATALOG`, `detectSpecialEvents`, `parseSpecialEventParam`, `getHolidaysForYear`, `computeGregorianEaster`, `computeAstronomicalSeasonDates`, `computeInaugurationDate`, `nthWeekdayOfMonth`, `lastWeekdayOfMonth`
 - `getBrandIconSvg`, `verifyCommercialLicenseKey`, `WFX_BRAND_FULL`
-- `fetchLiveWeather` (polls an optional `proxyUrl` first, then Open-Meteo directly)
+- `fetchLiveWeather` (polls an optional `proxyUrl` first, then Open-Meteo Forecast + fail-soft Air Quality APIs)
 - `getSeason`, `getTimeSlot`, `brandGradient`, `tintGradientForHour`
 
 ## URL Query Preview Parameters
@@ -174,6 +179,9 @@ During testing or QA, append query parameters to preview any state immediately:
 
 - `?wx=snow&power=4` (any of the 14 conditions + `auto` or `off`, power `1` to `4`)
 - `?rh=95` (relative humidity override from `20` to `100`, or `auto`)
+- `?windDir=285` (meteorological wind direction in degrees `0-359`, or `auto`)
+- `?aerosol=wildfire_smoke` (`auto`, `none`, `urban_haze`, `wildfire_smoke`, `blowing_dust`, `pollen`)
+- `?optics=rainbow` (`auto`, `none`, `rainbow`, `halo`, `aurora`)
 - `?event=hanukkah,christmas&night=5` (any of the 60 holiday IDs comma-separated, `auto`, or `none`; `night` sets Hanukkah candles `1` to `8`)
 - `?holidayDisplay=ephemeral` (`ephemeral`, `pill`, `both`, or `off`; defaults to `ephemeral`)
 

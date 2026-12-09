@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 export * from './spectralNoise';
+export * from './celestialOptics';
 export * from './atmosphericPhysics';
 export * from './weatherCatalog';
 export * from './holidayDataset';

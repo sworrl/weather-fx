@@ -1,6 +1,8 @@
+import { computeEvaporationRate, fahrenheitToCelsius } from './atmosphericPhysics';
 import type { PowerLevel } from './frostGenerator';
 import type { Season } from './seasonalTheme';
 import { generateTurbulenceSeries1D } from './spectralNoise';
+import type { BasinDepositEvent } from './surfacePhysics';
 import type { WeatherCondition } from './weatherCatalog';
 
 /**
@@ -137,6 +139,8 @@ export class FooterBasinEngine {
   private power: PowerLevel = 2;
   private season: Season = 'winter';
   private windMph = 8;
+  private tempF = 55;
+  private humidityPct = 65;
   private enabled = true;
   private manualOverrideMode: BasinMode | null = null;
   private brand: Required<Omit<BasinBrandConfig, 'clearButtonLabels'>> & {
@@ -219,6 +223,8 @@ export class FooterBasinEngine {
     power: PowerLevel,
     season: Season,
     windMph: number,
+    tempF = 55,
+    humidityPct = 65,
   ): void {
     const prevBase = mapConditionToBasinMode(this.condition);
     const nextBase = mapConditionToBasinMode(condition);
@@ -227,6 +233,8 @@ export class FooterBasinEngine {
     this.power = power;
     this.season = season;
     this.windMph = windMph;
+    this.tempF = tempF;
+    this.humidityPct = humidityPct;
 
     if (prevBase !== nextBase) {
       this.manualOverrideMode = null;
@@ -237,6 +245,92 @@ export class FooterBasinEngine {
       this.seedInitialFill(nextBase, power);
     }
     this.emitHud(true);
+  }
+
+  /**
+   * Inject falling atmospheric mass/momentum (rain, snow, slough slabs, hail, ice shards, leaves)
+   * directly into the footer basin simulation.
+   */
+  public receiveDeposit(evt: BasinDepositEvent): void {
+    if (!this.enabled || this.clearing) return;
+    const x = Math.max(4, Math.min(this.width - 4, evt.xNorm * this.width));
+    const bin = Math.min(this.binsCount - 1, Math.max(0, Math.floor(x / BIN_W)));
+    const H = this.height;
+
+    if (evt.kind === 'rain') {
+      const add = Math.min(0.6, evt.mass * 0.18);
+      for (let k = Math.max(0, bin - 1); k <= Math.min(this.binsCount - 1, bin + 1); k++) {
+        const w = k === bin ? 0.5 : 0.25;
+        this.waterH[k] = Math.min(36, (this.waterH[k] ?? 0) + add * w);
+      }
+      const depthHere = this.waterH[bin] ?? 0;
+      if (depthHere > 3) {
+        const imp = Math.min(14, depthHere * 1.4);
+        this.waterV[bin] = Math.max(-24, (this.waterV[bin] ?? 0) - imp);
+      }
+      if (this.splashes.length < 44 && Math.random() < 0.45) {
+        this.splashes.push({
+          x,
+          y: H - (this.waterH[bin] ?? 0),
+          age: 0,
+          maxAge: 0.28,
+          maxR: 5 + Math.min(7, (evt.radius ?? 1.5) * 2),
+        });
+      }
+    } else if (evt.kind === 'snow' || evt.kind === 'slough') {
+      const span = evt.kind === 'slough' ? 3 : 1;
+      const gain = evt.kind === 'slough' ? Math.min(4.2, evt.mass * 0.9) : Math.min(0.45, evt.mass * 0.14);
+      for (let k = Math.max(0, bin - span); k <= Math.min(this.binsCount - 1, bin + span); k++) {
+        const w = 1 - Math.abs(k - bin) / (span + 1);
+        this.snowBins[k] = Math.min(48, (this.snowBins[k] ?? 0) + gain * w);
+      }
+      if (evt.kind === 'slough' && this.particles.length < 240) {
+        for (let p = 0; p < 4; p++) {
+          this.particles.push({
+            x: x + (Math.random() - 0.5) * 14,
+            y: H - (this.snowBins[bin] ?? 6),
+            vx: (Math.random() - 0.5) * 90,
+            vy: -35 - Math.random() * 55,
+            r: 1.4 + Math.random() * 1.4,
+            age: 0,
+            maxAge: 0.45,
+            kind: 'snow',
+            rot: 0,
+            rotSpeed: 0,
+            iceBlue: false,
+          });
+        }
+      }
+    } else if (evt.kind === 'hail' || evt.kind === 'shard') {
+      this.iceBins[bin] = Math.min(28, (this.iceBins[bin] ?? 0) + Math.min(1.6, evt.mass * 0.4));
+      if (this.iceStones.length < 44 && (evt.kind === 'hail' || Math.random() < 0.35)) {
+        this.iceStones.push({
+          x,
+          y: H - (this.iceBins[bin] ?? 4) - 2,
+          r: Math.max(1.8, Math.min(4.6, evt.radius ?? 2.4)),
+          rot: Math.random() * Math.PI * 2,
+        });
+      }
+      if (evt.velocityY > 180 && Math.random() < 0.25) {
+        this.addCrackAt(x, H - 6);
+      }
+    } else if (evt.kind === 'leaf') {
+      if (this.leaves.length < 96) {
+        this.leaves.push({
+          x,
+          y: H - 4 - Math.random() * 8,
+          vx: 0,
+          vy: 0,
+          r: Math.max(2.6, Math.min(5.2, evt.radius ?? 3.6)),
+          rot: (Math.random() - 0.5) * 1.6,
+          rotSpeed: 0,
+          colorIdx: evt.colorIdx ?? 0,
+          isPetal: Boolean(evt.isPetal),
+          settled: true,
+        });
+      }
+    }
+    this.emitHud(false);
   }
 
   private effectiveMode(): BasinMode {
@@ -621,6 +715,28 @@ export class FooterBasinEngine {
             isPetal: this.season === 'spring',
             settled: false,
           });
+        }
+      } else if (mode === 'dry') {
+        const tempC = fahrenheitToCelsius(this.tempF);
+        const evap = computeEvaporationRate(tempC, this.humidityPct, this.windMph, tempC > 12 ? 320 : 60);
+        const waterLoss = evap.dryingRatePerSec * dt * 14;
+        if (waterLoss > 0) {
+          for (let i = 0; i < this.binsCount; i++) {
+            if ((this.waterH[i] ?? 0) > 0) {
+              this.waterH[i] = Math.max(0, (this.waterH[i] ?? 0) - waterLoss);
+            }
+          }
+        }
+        if (tempC > 0) {
+          const meltLoss = tempC * dt * 0.45;
+          for (let i = 0; i < this.binsCount; i++) {
+            if ((this.snowBins[i] ?? 0) > 0) {
+              this.snowBins[i] = Math.max(0, (this.snowBins[i] ?? 0) - meltLoss);
+            }
+            if ((this.iceBins[i] ?? 0) > 0) {
+              this.iceBins[i] = Math.max(0, (this.iceBins[i] ?? 0) - meltLoss * 0.65);
+            }
+          }
         }
       }
     }

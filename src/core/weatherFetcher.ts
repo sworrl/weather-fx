@@ -11,6 +11,8 @@ export interface WeatherFetchOptions extends WeatherLocationConfig {
   /** Optional server-side proxy URL receiving POST { action: 'weather', lat, lon }. */
   proxyUrl?: string | undefined;
   timeoutMs?: number | undefined;
+  /** Disable fail-soft Air Quality & Pollen lookup. Default: false. */
+  disableAirQuality?: boolean | undefined;
 }
 
 type RawWeatherPayload = {
@@ -20,6 +22,13 @@ type RawWeatherPayload = {
     relative_humidity_2m?: number;
     wind_speed_10m?: number;
     wind_gusts_10m?: number;
+    wind_direction_10m?: number;
+    surface_pressure?: number;
+    pressure_msl?: number;
+    visibility?: number;
+    shortwave_radiation?: number;
+    uv_index?: number;
+    vapour_pressure_deficit?: number;
     apparent_temperature?: number;
     cloud_cover?: number;
     precipitation?: number;
@@ -28,6 +37,23 @@ type RawWeatherPayload = {
     snowfall?: number;
     is_day?: number;
   };
+  hourly?: {
+    cape?: (number | null)[];
+    freezing_level_height?: (number | null)[];
+  };
+};
+
+type RawAirQualityPayload = {
+  current?: {
+    pm2_5?: number;
+    pm10?: number;
+    dust?: number;
+    us_aqi?: number;
+    alder_pollen?: number;
+    birch_pollen?: number;
+    grass_pollen?: number;
+    ragweed_pollen?: number;
+  };
 };
 
 export interface WeatherSample extends TelemetrySample {
@@ -35,7 +61,8 @@ export interface WeatherSample extends TelemetrySample {
 }
 
 /**
- * Fetch live weather telemetry from optional server proxy or Open-Meteo directly.
+ * Fetch live weather telemetry (and fail-soft Air Quality / Pollen) from optional
+ * server proxy or Open-Meteo directly.
  */
 export async function fetchLiveWeather(opts: WeatherFetchOptions): Promise<WeatherSample | null> {
   const timeout = opts.timeoutMs ?? 8000;
@@ -61,16 +88,40 @@ export async function fetchLiveWeather(opts: WeatherFetchOptions): Promise<Weath
     }
   }
 
+  const aqPromise: Promise<RawAirQualityPayload | null> = !opts.disableAirQuality
+    ? (async () => {
+        try {
+          const ctl = new AbortController();
+          const timer = globalThis.setTimeout(() => ctl.abort(), Math.min(timeout, 5000));
+          const aqUrl =
+            `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${opts.lat}&longitude=${opts.lon}` +
+            `&current=pm2_5,pm10,dust,us_aqi,alder_pollen,birch_pollen,grass_pollen,ragweed_pollen`;
+          const r = await fetch(aqUrl, { signal: ctl.signal });
+          globalThis.clearTimeout(timer);
+          if (r.ok) {
+            const j = (await r.json()) as RawAirQualityPayload;
+            if (j.current) return j;
+          }
+        } catch {
+          /* fail-soft: air quality is optional */
+        }
+        return null;
+      })()
+    : Promise.resolve(null);
+
+  let aqPayload: RawAirQualityPayload | null;
   if (!payload) {
     try {
       const ctl = new AbortController();
       const timer = globalThis.setTimeout(() => ctl.abort(), timeout);
       const url =
         `https://api.open-meteo.com/v1/forecast?latitude=${opts.lat}&longitude=${opts.lon}` +
-        `&current=temperature_2m,weather_code,relative_humidity_2m,wind_speed_10m,wind_gusts_10m,apparent_temperature,cloud_cover,precipitation,rain,showers,snowfall,is_day` +
+        `&current=temperature_2m,weather_code,relative_humidity_2m,wind_speed_10m,wind_gusts_10m,wind_direction_10m,surface_pressure,pressure_msl,visibility,shortwave_radiation,uv_index,vapour_pressure_deficit,apparent_temperature,cloud_cover,precipitation,rain,showers,snowfall,is_day` +
+        `&hourly=cape,freezing_level_height&forecast_hours=1` +
         `&temperature_unit=fahrenheit&wind_speed_unit=mph`;
-      const r = await fetch(url, { signal: ctl.signal });
+      const [r, aqRes] = await Promise.all([fetch(url, { signal: ctl.signal }), aqPromise]);
       globalThis.clearTimeout(timer);
+      aqPayload = aqRes;
       if (r.ok) {
         const j = (await r.json()) as RawWeatherPayload;
         if (j.current) payload = j;
@@ -78,16 +129,43 @@ export async function fetchLiveWeather(opts: WeatherFetchOptions): Promise<Weath
     } catch {
       return null;
     }
+  } else {
+    aqPayload = await aqPromise;
   }
 
   if (!payload?.current) return null;
   const c = payload.current;
+  const h = payload.hourly;
+  const aq = aqPayload?.current;
+
+  const cape0 = h?.cape?.[0];
+  const fl0 = h?.freezing_level_height?.[0];
+  const pollenSum =
+    (typeof aq?.alder_pollen === 'number' ? aq.alder_pollen : 0) +
+    (typeof aq?.birch_pollen === 'number' ? aq.birch_pollen : 0) +
+    (typeof aq?.grass_pollen === 'number' ? aq.grass_pollen : 0) +
+    (typeof aq?.ragweed_pollen === 'number' ? aq.ragweed_pollen : 0);
+
   return {
     available: typeof c.temperature_2m === 'number',
     tempF: typeof c.temperature_2m === 'number' ? Math.round(c.temperature_2m) : undefined,
     feelsF: typeof c.apparent_temperature === 'number' ? Math.round(c.apparent_temperature) : undefined,
     windMph: typeof c.wind_speed_10m === 'number' ? Math.round(c.wind_speed_10m) : undefined,
     windGustsMph: typeof c.wind_gusts_10m === 'number' ? Math.round(c.wind_gusts_10m) : undefined,
+    windDirectionDeg: typeof c.wind_direction_10m === 'number' ? Math.round(c.wind_direction_10m) : undefined,
+    surfacePressureHpa: typeof c.surface_pressure === 'number' ? c.surface_pressure : undefined,
+    pressureMslHpa: typeof c.pressure_msl === 'number' ? c.pressure_msl : undefined,
+    visibilityM: typeof c.visibility === 'number' ? c.visibility : undefined,
+    shortwaveWm2: typeof c.shortwave_radiation === 'number' ? c.shortwave_radiation : undefined,
+    uvIndex: typeof c.uv_index === 'number' ? c.uv_index : undefined,
+    vpdHpa: typeof c.vapour_pressure_deficit === 'number' ? c.vapour_pressure_deficit * 10 : undefined,
+    capeJKg: typeof cape0 === 'number' ? cape0 : undefined,
+    freezingLevelM: typeof fl0 === 'number' ? fl0 : undefined,
+    pm25UgM3: typeof aq?.pm2_5 === 'number' ? aq.pm2_5 : undefined,
+    pm10UgM3: typeof aq?.pm10 === 'number' ? aq.pm10 : undefined,
+    dustUgM3: typeof aq?.dust === 'number' ? aq.dust : undefined,
+    usAqi: typeof aq?.us_aqi === 'number' ? aq.us_aqi : undefined,
+    pollenGrainsM3: pollenSum > 0 ? Math.round(pollenSum) : undefined,
     precipMm: typeof c.precipitation === 'number' ? c.precipitation : undefined,
     rainMm: typeof c.rain === 'number' ? c.rain : undefined,
     showersMm: typeof c.showers === 'number' ? c.showers : undefined,

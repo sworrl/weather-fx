@@ -652,14 +652,14 @@ export function applyElementFrostVariation(
   const vBl = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
   const vBr = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
 
-  // Windward vector: wind coming from upper-left emphasizes TL + TR top edges slightly over leeward BR
+  // Windward vector: wind coming from windDeg emphasizes exposed corners over leeward corners
   const rad = (windDeg * Math.PI) / 180;
-  const wx = Math.cos(rad);
-  const wy = Math.sin(rad);
+  const wx = Math.sin(rad);
+  const wy = -Math.cos(rad);
 
   const cornerSize = (dirX: number, dirY: number, minScale: number): [number, number] => {
-    const alignment = (dirX * wx + dirY * wy) * 0.22;
-    const scale = Math.max(minScale, Math.min(1.42, 0.72 + rng() * 0.56 + alignment));
+    const alignment = (dirX * wx + dirY * wy) * 0.34;
+    const scale = Math.max(minScale, Math.min(1.48, 0.72 + rng() * 0.54 + alignment));
     const skipOnLight = power <= 2 && rng() < 0.22;
     if (skipOnLight) return [0, 0];
     return [Math.round(142 * scale), Math.round(98 * scale)];

@@ -14,15 +14,103 @@
  *      Koschmieder (1924) & Stoelinga & Warner (1999, J. Appl. Meteorol. 38:385).
  */
 
+export interface AirProperties {
+  pressureHpa: number;
+  densityKgM3: number;
+  viscosityPaS: number;
+  virtualTempC: number;
+}
+
+export interface PsychrometricOptions {
+  cloudCoverPct?: number | undefined;
+  windMph?: number | undefined;
+  shortwaveWm2?: number | undefined;
+  isDay?: boolean | undefined;
+}
+
 export interface Psychrometrics {
   tempC: number;
   dewPointF: number;
   frostPointF: number;
+  wetBulbF: number;
+  vpdHpa: number;
+  surfaceTempF: number;
+  radiativeCoolingF: number;
   satVaporWaterHpa: number;
   satVaporIceHpa: number;
   vaporPressureHpa: number;
   iceSupersaturation: number;
   frostPotential: number;
+}
+
+export type PrecipPhase = 'snow' | 'sleet' | 'freezing_rain' | 'rain' | 'mixed';
+
+export interface PrecipPhaseResult {
+  wetBulbC: number;
+  wetBulbF: number;
+  phase: PrecipPhase;
+}
+
+export interface RadiativeSurfaceInput {
+  tempF: number;
+  rhPct: number;
+  cloudCoverPct?: number | undefined;
+  windMph?: number | undefined;
+  shortwaveWm2?: number | undefined;
+  isDay?: boolean | undefined;
+  albedo?: number | undefined;
+}
+
+export interface RadiativeSurfaceState {
+  skyEmissivity: number;
+  netLongwaveWm2: number;
+  surfaceTempF: number;
+  radiativeCoolingF: number;
+  radiationFrostRisk: number;
+}
+
+export interface EvaporationState {
+  vpdHpa: number;
+  dryingRatePerSec: number;
+  sublimationRatePerSec: number;
+  virgaEvapFactor: number;
+}
+
+export interface SnowpackEnergyInput {
+  depthPx: number;
+  lwc: number;
+  densityKgM3: number;
+  crustStrength: number;
+  albedo: number;
+  tempC: number;
+  rhPct: number;
+  windMph: number;
+  shortwaveWm2?: number | undefined;
+  rainMmH?: number | undefined;
+  isSnowing?: boolean | undefined;
+  dt: number;
+}
+
+export interface SnowpackEnergyResult {
+  meltPx: number;
+  sublimationPx: number;
+  nextLwc: number;
+  nextDensityKgM3: number;
+  nextCrustStrength: number;
+  nextAlbedo: number;
+}
+
+export interface ThermalIndices {
+  heatIndexF: number;
+  windChillF: number;
+  wbgtEstimateF: number;
+  shimmerIndex: number;
+}
+
+export interface ConvectiveLightningProfile {
+  flashRatePerMin: number;
+  icFraction: number;
+  meanIntervalMs: number;
 }
 
 export type SloughMode = 'none' | 'dry_spindrift' | 'slab_fracture' | 'wet_slush';
@@ -35,6 +123,7 @@ export interface MohrCoulombInput {
   sinterAgeSec: number;
   windMph: number;
   isOverhang: boolean;
+  crustStrength?: number | undefined;
 }
 
 export interface MohrCoulombResult {
@@ -85,10 +174,146 @@ export function celsiusToFahrenheit(tempC: number): number {
 }
 
 /**
- * Alduchov & Eskridge (1996) Magnus-Tetens saturation vapor pressure over liquid water (hPa)
- * and ice (hPa), returning dew point, frost point, and ice supersaturation / frost potential.
+ * Moist-air density (ideal gas + virtual temperature) and Sutherland dynamic viscosity.
  */
-export function computePsychrometrics(tempF: number, rhPct = 70): Psychrometrics {
+export function computeAirProperties(
+  tempC: number,
+  pressureHpa = 1013.25,
+  rhPct = 60,
+): AirProperties {
+  const tC = clamp(tempC, -65, 60);
+  const tK = tC + 273.15;
+  const pHpa = clamp(pressureHpa, 400, 1085);
+  const rh = clamp(rhPct, 1, 100);
+
+  const esHpa = 6.1094 * Math.exp((17.625 * tC) / (tC + 243.04));
+  const eHpa = esHpa * (rh / 100);
+  const qRatio = 0.622 * (eHpa / Math.max(100, pHpa - 0.378 * eHpa));
+  const virtualTempK = tK * (1 + 0.61 * qRatio);
+
+  const rDry = 287.058;
+  const densityKgM3 = (pHpa * 100) / (rDry * virtualTempK);
+
+  // Sutherland's law for air dynamic viscosity (T0 = 273.15 K, mu0 = 1.716e-5 Pa*s, S = 110.4 K)
+  const mu0 = 1.716e-5;
+  const t0 = 273.15;
+  const suth = 110.4;
+  const viscosityPaS = mu0 * Math.pow(tK / t0, 1.5) * ((t0 + suth) / (tK + suth));
+
+  return {
+    pressureHpa: Number(pHpa.toFixed(2)),
+    densityKgM3: Number(densityKgM3.toFixed(4)),
+    viscosityPaS: Number(viscosityPaS.toExponential(4)),
+    virtualTempC: Number((virtualTempK - 273.15).toFixed(2)),
+  };
+}
+
+/**
+ * Stull (2011, J. Appl. Meteorol. Climatol. 50:2267) closed-form wet-bulb temperature (C).
+ */
+export function computeWetBulbC(tempC: number, rhPct: number): number {
+  const t = clamp(tempC, -40, 50);
+  const rh = clamp(rhPct, 5, 100);
+  const tw =
+    t * Math.atan(0.151977 * Math.sqrt(rh + 8.313659)) +
+    Math.atan(t + rh) -
+    Math.atan(rh - 1.676331) +
+    0.00391838 * Math.pow(rh, 1.5) * Math.atan(0.023101 * rh) -
+    4.686035;
+  return Math.min(t, tw);
+}
+
+/**
+ * Classify hydrometeor phase using wet-bulb temperature (Stull 2011) and freezing level.
+ */
+export function classifyPrecipPhase(
+  tempF: number,
+  rhPct: number,
+  freezingLevelM?: number,
+): PrecipPhaseResult {
+  const tempC = fahrenheitToCelsius(tempF);
+  const wetBulbC = computeWetBulbC(tempC, rhPct);
+  const wetBulbF = celsiusToFahrenheit(wetBulbC);
+
+  let phase: PrecipPhase = 'rain';
+  if (wetBulbC <= -0.2 && tempC <= 2.8) {
+    phase = tempC > 0.4 && freezingLevelM !== undefined && freezingLevelM > 350 ? 'mixed' : 'snow';
+  } else if (tempC <= 0.2 && wetBulbC > 0.2) {
+    phase = 'freezing_rain';
+  } else if (wetBulbC <= 0.6 && tempC <= 1.5) {
+    phase = 'sleet';
+  } else if (tempC <= 0.0) {
+    phase = 'freezing_rain';
+  } else if (wetBulbC <= 1.2) {
+    phase = 'mixed';
+  }
+
+  return {
+    wetBulbC: Number(wetBulbC.toFixed(2)),
+    wetBulbF: Number(wetBulbF.toFixed(1)),
+    phase,
+  };
+}
+
+/**
+ * Brunt (1932) clear-sky longwave emissivity with cloud cover correction and
+ * convective/radiative surface energy balance for true clear-sky radiation frost.
+ */
+export function computeSurfaceRadiativeCooling(input: RadiativeSurfaceInput): RadiativeSurfaceState {
+  const tempC = fahrenheitToCelsius(input.tempF);
+  const tK = tempC + 273.15;
+  const rh = clamp(input.rhPct, 5, 100);
+  const cloudFrac = clamp((input.cloudCoverPct ?? 25) / 100, 0, 1);
+  const windMs = Math.max(0, input.windMph ?? 6) * 0.44704;
+  const albedo = clamp(input.albedo ?? 0.24, 0.05, 0.92);
+  const sw = Math.max(0, input.shortwaveWm2 ?? (input.isDay ? 220 * (1 - 0.72 * cloudFrac) : 0));
+
+  const esHpa = 6.1094 * Math.exp((17.625 * tempC) / (tempC + 243.04));
+  const eHpa = esHpa * (rh / 100);
+
+  // Brunt clear-sky emissivity + quadratic cloud base downwelling boost
+  const clearEps = clamp(0.52 + 0.065 * Math.sqrt(Math.max(0.2, eHpa)), 0.54, 0.92);
+  const skyEmissivity = clamp(clearEps * (1 + 0.22 * cloudFrac * cloudFrac), clearEps, 0.985);
+
+  const sigma = 5.670374e-8;
+  const lwOut = 0.97 * sigma * Math.pow(tK, 4);
+  const lwIn = skyEmissivity * sigma * Math.pow(tK, 4);
+  const netLongwaveWm2 = lwOut - lwIn;
+
+  // Convective heat transfer coefficient (Jurgens / Watmuff): h_c = 5.7 + 3.8 * U
+  const hc = 5.7 + 3.8 * Math.min(20, windMs);
+  const netSwGain = sw * (1 - albedo);
+  const deltaTC = clamp((netSwGain - netLongwaveWm2) / (hc + 4.5), -7.5, 14.0);
+  const surfaceTempC = tempC + deltaTC;
+  const surfaceTempF = celsiusToFahrenheit(surfaceTempC);
+  const radiativeCoolingF = Math.max(0, Number((input.tempF - surfaceTempF).toFixed(1)));
+
+  let radiationFrostRisk = 0;
+  if (surfaceTempF <= 34 && cloudFrac < 0.75) {
+    const freezeDepth = clamp((34 - surfaceTempF) / 14, 0, 1);
+    const clearCalm = (1 - cloudFrac * 0.8) * clamp(1 - windMs / 9, 0.15, 1);
+    radiationFrostRisk = clamp(freezeDepth * clearCalm, 0, 1);
+  }
+
+  return {
+    skyEmissivity: Number(skyEmissivity.toFixed(3)),
+    netLongwaveWm2: Number(netLongwaveWm2.toFixed(1)),
+    surfaceTempF: Number(surfaceTempF.toFixed(1)),
+    radiativeCoolingF,
+    radiationFrostRisk: Number(radiationFrostRisk.toFixed(3)),
+  };
+}
+
+/**
+ * Alduchov & Eskridge (1996) Magnus-Tetens saturation vapor pressure over liquid water (hPa)
+ * and ice (hPa), returning dew point, frost point, Stull wet-bulb, VPD, surface radiative
+ * cooling, and ice supersaturation / frost potential.
+ */
+export function computePsychrometrics(
+  tempF: number,
+  rhPct = 70,
+  opts?: PsychrometricOptions,
+): Psychrometrics {
   const tempC = fahrenheitToCelsius(tempF);
   const rh = clamp(rhPct, 5, 100);
 
@@ -100,6 +325,7 @@ export function computePsychrometrics(tempF: number, rhPct = 70): Psychrometrics
       : satVaporWaterHpa;
 
   const vaporPressureHpa = satVaporWaterHpa * (rh / 100);
+  const vpdHpa = Math.max(0, satVaporWaterHpa - vaporPressureHpa);
 
   const lw = Math.log(Math.max(1e-4, vaporPressureHpa / 6.1094));
   const dewPointC = (243.04 * lw) / (17.625 - lw);
@@ -110,22 +336,38 @@ export function computePsychrometrics(tempF: number, rhPct = 70): Psychrometrics
       ? (273.86 * li) / (22.587 - li)
       : dewPointC;
 
+  const wetBulbC = computeWetBulbC(tempC, rh);
+  const rad = computeSurfaceRadiativeCooling({
+    tempF,
+    rhPct: rh,
+    cloudCoverPct: opts?.cloudCoverPct,
+    windMph: opts?.windMph,
+    shortwaveWm2: opts?.shortwaveWm2,
+    isDay: opts?.isDay,
+  });
+
   const iceSupersaturation = satVaporIceHpa > 0 ? vaporPressureHpa / satVaporIceHpa : 0;
 
   // Real radiative/surface frost nucleates below ~44F air when humid enough or <= frost point
   let frostPotential = 0;
-  if (tempF <= 45) {
-    const tempDrive = clamp((45 - tempF) / 45, 0, 1);
+  const effTempF = opts ? Math.min(tempF, rad.surfaceTempF + 1.5) : tempF;
+  if (effTempF <= 45) {
+    const tempDrive = clamp((45 - effTempF) / 45, 0, 1);
     const satBoost = clamp((iceSupersaturation - 0.55) / 0.55, 0.12, 1.15);
-    const dewDeficitF = Math.max(0, tempF - frostPointFOr(frostPointC));
+    const dewDeficitF = Math.max(0, effTempF - frostPointFOr(frostPointC));
     const depressionFactor = clamp(1 - dewDeficitF / 24, 0.2, 1.0);
-    frostPotential = clamp(tempDrive * 0.65 * satBoost + depressionFactor * 0.35 * tempDrive, 0.04, 1);
+    const radBoost = opts ? rad.radiationFrostRisk * 0.22 : 0;
+    frostPotential = clamp(tempDrive * 0.65 * satBoost + depressionFactor * 0.35 * tempDrive + radBoost, 0.04, 1);
   }
 
   return {
     tempC: Number(tempC.toFixed(2)),
     dewPointF: Number(celsiusToFahrenheit(dewPointC).toFixed(1)),
     frostPointF: Number(celsiusToFahrenheit(frostPointC).toFixed(1)),
+    wetBulbF: Number(celsiusToFahrenheit(wetBulbC).toFixed(1)),
+    vpdHpa: Number(vpdHpa.toFixed(2)),
+    surfaceTempF: rad.surfaceTempF,
+    radiativeCoolingF: rad.radiativeCoolingF,
     satVaporWaterHpa: Number(satVaporWaterHpa.toFixed(2)),
     satVaporIceHpa: Number(satVaporIceHpa.toFixed(2)),
     vaporPressureHpa: Number(vaporPressureHpa.toFixed(2)),
@@ -204,9 +446,10 @@ export function evaluateMohrCoulombSlough(input: MohrCoulombInput): MohrCoulombR
   const tauGrav = rho * g * hM * Math.sin(slope) * overhangFactor;
   const tauDrive = Math.max(1e-3, tauGrav + tauWind);
 
-  // Cohesive strength grows with density & sintering time, degrades sharply as LWC rises
+  // Cohesive strength grows with density, sintering time, and melt-freeze ice crust; degrades sharply as LWC rises
   const sinterFactor = 0.45 + 0.75 * clamp(input.sinterAgeSec / 28, 0, 1);
-  const cDry = 12 + Math.pow(rho / 100, 2.2) * 34 * sinterFactor;
+  const crustBoost = 1 + clamp(input.crustStrength ?? 0, 0, 1) * 2.4;
+  const cDry = (12 + Math.pow(rho / 100, 2.2) * 34 * sinterFactor) * crustBoost;
   const cohesion = cDry * Math.exp(-18 * clamp(input.lwc, 0, 0.14));
 
   // Internal friction angle weakens when saturated with liquid meltwater
@@ -330,18 +573,23 @@ export function sampleCrystalHabit(weights: CrystalHabitWeights, u: number): 0 |
 
 /**
  * Heymsfield & Westbrook (2010, J. Atmos. Sci. 67) modified Best-number X -> Re -> terminal
- * velocity (m/s) incorporating particle mass (mg), diameter (mm), and projected area ratio Ar.
+ * velocity (m/s) incorporating particle mass (mg), diameter (mm), projected area ratio Ar,
+ * and pressure/temperature-dependent moist-air properties.
  */
 export function heymsfieldWestbrookFallSpeedMs(
   diameterMm: number,
   areaRatio: number,
   massMg: number,
+  tempC = -5,
+  pressureHpa = 1013.25,
+  rhPct = 75,
 ): number {
   const D = Math.max(0.2, diameterMm) * 1e-3;
   const Ar = clamp(areaRatio, 0.12, 0.98);
   const m = Math.max(0.002, massMg) * 1e-6;
-  const rhoAir = 1.29;
-  const eta = 1.72e-5;
+  const air = computeAirProperties(tempC, pressureHpa, rhPct);
+  const rhoAir = air.densityKgM3;
+  const eta = air.viscosityPaS;
   const g = 9.81;
 
   const X = (rhoAir / (eta * eta)) * ((8 * m * g) / (Math.PI * Math.sqrt(Ar)));
@@ -350,7 +598,7 @@ export function heymsfieldWestbrookFallSpeedMs(
   const inner = 1 + (4 * Math.sqrt(Math.max(0, X))) / (delta0 * delta0 * Math.sqrt(c0));
   const Re = (delta0 * delta0 * 0.25) * Math.pow(Math.sqrt(inner) - 1, 2);
   const vt = (Re * eta) / (rhoAir * D);
-  return clamp(vt, 0.22, 4.8);
+  return clamp(vt, 0.22, 5.2);
 }
 
 /**
@@ -373,12 +621,48 @@ export function sampleRaindropDiameterMm(rainRateMmH: number, u: number): number
 
 /**
  * Atlas, Srivastava & Sekhon (1973) exponential fit to Gunn-Kinzer / Beard (1976) drop
- * terminal velocity (m/s) for raindrops of equivalent diameter D (mm).
+ * terminal velocity (m/s) with Foote & du Toit (1969) air-density scaling.
  */
-export function raindropTerminalVelocityMs(diameterMm: number): number {
+export function raindropTerminalVelocityMs(
+  diameterMm: number,
+  pressureHpa = 1013.25,
+  tempC = 15,
+): number {
   const d = clamp(diameterMm, 0.2, 6.0);
-  const vt = 9.65 - 10.3 * Math.exp(-0.6 * d);
-  return clamp(vt, 0.75, 9.4);
+  const air = computeAirProperties(tempC, pressureHpa, 80);
+  const densityScale = Math.pow(1.225 / Math.max(0.45, air.densityKgM3), 0.4);
+  const vt = (9.65 - 10.3 * Math.exp(-0.6 * d)) * densityScale;
+  return clamp(vt, 0.75, 11.2);
+}
+
+/**
+ * Beard & Chuang (1987) equilibrium raindrop axis ratio b/a (1.0 = sphere, < 1 = oblate).
+ */
+export function raindropAxisRatio(diameterMm: number): number {
+  const d = clamp(diameterMm, 0.2, 6.0);
+  if (d <= 1.0) return 1.0;
+  const ratio = 1.0048 + 0.00057 * d - 0.02628 * d * d + 0.003682 * d * d * d - 0.0001677 * Math.pow(d, 4);
+  return clamp(ratio, 0.56, 1.0);
+}
+
+/**
+ * Furmidge (1962) critical drop radius (mm) required to overcome contact-angle hysteresis on glass.
+ */
+export function furmidgeCriticalRadiusMm(
+  tiltRad = Math.PI / 2,
+  advancingDeg = 72,
+  recedingDeg = 42,
+): number {
+  const sigma = 0.0728; // water-air surface tension N/m
+  const rho = 998;
+  const g = 9.81;
+  const sinTilt = Math.max(0.08, Math.sin(clamp(tiltRad, 0.08, Math.PI * 0.5)));
+  const hyst = Math.max(
+    0.05,
+    Math.cos((recedingDeg * Math.PI) / 180) - Math.cos((advancingDeg * Math.PI) / 180),
+  );
+  const capRadiusM = Math.sqrt((3 * sigma * hyst) / (2 * rho * g * sinTilt));
+  return clamp(capRadiusM * 1000, 0.8, 6.5);
 }
 
 /**
@@ -489,4 +773,211 @@ export function computeHumidityAtmosphere(
     regime,
     regimeLabel,
   };
+}
+
+/**
+ * Penman/Dalton surface drying, snow sublimation, and virga sub-cloud evaporation factor.
+ */
+export function computeEvaporationRate(
+  tempC: number,
+  rhPct: number,
+  windMph: number,
+  shortwaveWm2 = 0,
+  albedo = 0.22,
+): EvaporationState {
+  const rh = clamp(rhPct, 5, 100);
+  const esHpa = 6.1094 * Math.exp((17.625 * tempC) / (tempC + 243.04));
+  const vpdHpa = Math.max(0, esHpa * (1 - rh / 100));
+  const windMs = Math.max(0, windMph) * 0.44704;
+  const netSw = Math.max(0, shortwaveWm2) * (1 - clamp(albedo, 0.05, 0.92));
+
+  // Aerodynamic + solar evaporation proxy (normalized film fraction/sec)
+  const aero = (0.012 + 0.0085 * windMs) * (vpdHpa / 12);
+  const radTerm = netSw / 18000;
+  const dryingRatePerSec = clamp(aero + radTerm, 0, 0.28);
+
+  // Ice sublimation is roughly an order of magnitude slower and gated to cold dry air
+  const iceEs = tempC <= 0 ? 6.1121 * Math.exp((22.587 * tempC) / (tempC + 273.86)) : esHpa;
+  const iceVpd = Math.max(0, iceEs * (1 - rh / 100));
+  const sublimationRatePerSec = clamp((0.0014 + 0.0012 * windMs) * (iceVpd / 6), 0, 0.02);
+
+  // Virga shrinkage factor (0 = negligible evaporation, 1 = strong sub-cloud dry-air shrinkage)
+  const virgaEvapFactor = clamp((vpdHpa - 5) / 22, 0, 1);
+
+  return {
+    vpdHpa: Number(vpdHpa.toFixed(2)),
+    dryingRatePerSec: Number(dryingRatePerSec.toFixed(5)),
+    sublimationRatePerSec: Number(sublimationRatePerSec.toFixed(5)),
+    virgaEvapFactor: Number(virgaEvapFactor.toFixed(3)),
+  };
+}
+
+/**
+ * Physical snowpack surface energy balance: separates sub-freezing persistence, compaction,
+ * sublimation, and LWC melt-freeze crust formation from positive-temperature / rain-on-snow melt.
+ */
+export function stepSnowpackEnergy(input: SnowpackEnergyInput): SnowpackEnergyResult {
+  const dt = Math.max(0, Math.min(0.25, input.dt));
+  const depth = Math.max(0, input.depthPx);
+  const tempC = input.tempC;
+  const windMs = Math.max(0, input.windMph) * 0.44704;
+  const sw = Math.max(0, input.shortwaveWm2 ?? 0);
+  const rainMmH = Math.max(0, input.rainMmH ?? 0);
+
+  let albedo = clamp(input.albedo, 0.48, 0.9);
+  if (input.isSnowing) {
+    albedo = Math.min(0.88, albedo + dt * 0.08);
+  } else if (input.lwc > 0.015 || tempC > 0) {
+    albedo = Math.max(0.52, albedo - dt * 0.006);
+  }
+
+  const evap = computeEvaporationRate(tempC, input.rhPct, input.windMph, sw, albedo);
+
+  if (depth <= 0.01) {
+    return {
+      meltPx: 0,
+      sublimationPx: 0,
+      nextLwc: 0,
+      nextDensityKgM3: clamp(input.densityKgM3, 65, 450),
+      nextCrustStrength: 0,
+      nextAlbedo: albedo,
+    };
+  }
+
+  // Anderson (1976) overburden compaction
+  const overburdenBoost = 1 + clamp(depth / 18, 0, 1.5);
+  let nextDensity = clamp(
+    input.densityKgM3 + dt * (tempC > 0 ? 2.4 : 0.75) * overburdenBoost,
+    65,
+    450,
+  );
+  let nextLwc = clamp(input.lwc, 0, 0.14);
+  let nextCrust = clamp(input.crustStrength, 0, 1);
+  let meltPx = 0;
+  let sublimationPx = 0;
+
+  if (tempC <= -0.5 && rainMmH <= 0.05) {
+    // Sub-freezing regime: zero bulk melt, slow VPD sublimation, LWC refreezes into hard crust
+    sublimationPx = Math.min(depth, evap.sublimationRatePerSec * depth * dt);
+    if (nextLwc > 0.002) {
+      const refreeze = Math.min(nextLwc, dt * (0.014 + Math.max(0, -tempC) * 0.005));
+      nextLwc = Math.max(0, nextLwc - refreeze);
+      nextCrust = clamp(nextCrust + refreeze * 6.5, 0, 1);
+      nextDensity = clamp(nextDensity + refreeze * 160, 65, 450);
+    }
+  } else {
+    // Positive energy balance: sensible + shortwave + rain-on-snow latent/sensible melt
+    const sensibleFactor = Math.max(0, tempC + 0.5) * (0.18 + 0.055 * windMs);
+    const shortwaveMelt = (sw * (1 - albedo)) / 140;
+    const rainMelt = rainMmH * Math.max(0.2, tempC + 1.5) * 0.065;
+    const meltRatePxPerSec = sensibleFactor + shortwaveMelt + rainMelt;
+    meltPx = Math.min(depth, meltRatePxPerSec * dt);
+    nextLwc = clamp(nextLwc + dt * (0.012 * meltRatePxPerSec + rainMmH * 0.008), 0, 0.14);
+    nextCrust = Math.max(0, nextCrust - dt * (0.06 + 0.08 * meltRatePxPerSec));
+  }
+
+  return {
+    meltPx,
+    sublimationPx,
+    nextLwc,
+    nextDensityKgM3: nextDensity,
+    nextCrustStrength: nextCrust,
+    nextAlbedo: albedo,
+  };
+}
+
+/**
+ * NOAA Rothfusz Heat Index, NWS Wind Chill, simplified WBGT, and convective heat shimmer index.
+ */
+export function computeThermalIndices(
+  tempF: number,
+  rhPct: number,
+  windMph: number,
+  shortwaveWm2 = 0,
+): ThermalIndices {
+  const rh = clamp(rhPct, 5, 100);
+  const w = Math.max(0, windMph);
+
+  // NOAA Rothfusz Heat Index (valid >= 80F; Steadman below)
+  let heatIndexF: number;
+  if (tempF >= 80) {
+    const t = tempF;
+    let hi =
+      -42.379 +
+      2.04901523 * t +
+      10.14333127 * rh -
+      0.22475541 * t * rh -
+      0.00683783 * t * t -
+      0.05481717 * rh * rh +
+      0.00122874 * t * t * rh +
+      0.00085282 * t * rh * rh -
+      0.00000199 * t * t * rh * rh;
+    if (rh < 13 && t >= 80 && t <= 112) {
+      hi -= ((13 - rh) / 4) * Math.sqrt((17 - Math.abs(t - 95)) / 17);
+    } else if (rh > 85 && t >= 80 && t <= 87) {
+      hi += ((rh - 85) / 10) * ((87 - t) / 5);
+    }
+    heatIndexF = hi;
+  } else {
+    const steadman = 0.5 * (tempF + 61.0 + (tempF - 68.0) * 1.2 + rh * 0.094);
+    heatIndexF = steadman > 80 ? steadman : tempF;
+  }
+
+  // NWS Wind Chill (valid <= 50F and wind >= 3 mph)
+  const windChillF =
+    tempF <= 50 && w >= 3
+      ? 35.74 + 0.6215 * tempF - 35.75 * Math.pow(w, 0.16) + 0.4275 * tempF * Math.pow(w, 0.16)
+      : tempF;
+
+  // Approximate outdoor WBGT from wet-bulb + solar-adjusted globe
+  const twF = celsiusToFahrenheit(computeWetBulbC(fahrenheitToCelsius(tempF), rh));
+  const globeDeltaF = clamp(shortwaveWm2 / 95, 0, 14) * clamp(1 - w / 35, 0.45, 1);
+  const wbgtEstimateF = 0.7 * twF + 0.2 * (tempF + globeDeltaF) + 0.1 * tempF;
+
+  // Convective refractive-index turbulence (C_n^2 proxy) shimmer strongest in hot, sunny, light-wind conditions
+  const heatExcess = clamp((tempF - 76) / 30, 0, 1);
+  const solarTerm = clamp(shortwaveWm2 / 750, 0.2, 1.15);
+  const calmFactor = clamp(1 - w / 28, 0.25, 1);
+  const shimmerIndex = clamp(heatExcess * solarTerm * calmFactor, 0, 1);
+
+  return {
+    heatIndexF: Number(heatIndexF.toFixed(1)),
+    windChillF: Number(windChillF.toFixed(1)),
+    wbgtEstimateF: Number(wbgtEstimateF.toFixed(1)),
+    shimmerIndex: Number(shimmerIndex.toFixed(3)),
+  };
+}
+
+/**
+ * Romps et al. (2014, Science 346) convective lightning flash-rate proxy (CAPE * precip),
+ * splitting flashes into realistic intracloud (~75%) and cloud-to-ground (~25%) fractions.
+ */
+export function computeConvectiveLightningRate(
+  capeJKg: number,
+  precipMmH: number,
+  intensity: number,
+): ConvectiveLightningProfile {
+  const cape = Math.max(0, capeJKg);
+  const precip = Math.max(0.2, precipMmH);
+  const capeProxy = cape > 0 ? cape : 400 + intensity * 2400;
+  const energyProduct = (capeProxy / 1200) * (precip / 8);
+  const flashRatePerMin = clamp(1.8 + energyProduct * 9.5 + intensity * 7.5, 1.2, 34);
+  const icFraction = clamp(0.72 + (capeProxy > 1800 ? 0.08 : 0), 0.68, 0.85);
+  const meanIntervalMs = Math.round(clamp(60000 / flashRatePerMin, 1600, 22000));
+  return {
+    flashRatePerMin: Number(flashRatePerMin.toFixed(1)),
+    icFraction: Number(icFraction.toFixed(2)),
+    meanIntervalMs,
+  };
+}
+
+/**
+ * Logarithmic atmospheric boundary-layer wind shear profile u(z)/u_ref in [0.18, 1].
+ */
+export function logWindProfileFactor(heightNorm: number, roughnessZ0 = 0.04): number {
+  const z = clamp(heightNorm, 0.02, 1.0);
+  const z0 = clamp(roughnessZ0, 0.002, 0.2);
+  const num = Math.log((z + z0) / z0);
+  const den = Math.log((1 + z0) / z0);
+  return clamp(num / Math.max(1e-4, den), 0.18, 1.0);
 }

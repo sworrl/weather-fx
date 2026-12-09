@@ -116,6 +116,16 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
     humidityPct,
     humidity,
     humidityOverride,
+    wetBulbF,
+    surfaceTempF,
+    solar,
+    lunar,
+    aerosolRegime,
+    aerosolOverride,
+    setAerosolOverride,
+    opticsOverride,
+    setOpticsOverride,
+    air,
     eventOverrides,
     spectralSeed,
     holidayDisplay,
@@ -296,6 +306,45 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
               </button>
             </div>
 
+            <p className="lab-section-label lab-mono">Aerosols &amp; Sky Optics</p>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginBottom: 14 }}>
+              {(
+                [
+                  { id: 'auto' as const, label: 'Auto' },
+                  { id: 'wildfire_smoke' as const, label: 'Smoke' },
+                  { id: 'blowing_dust' as const, label: 'Dust' },
+                  { id: 'pollen' as const, label: 'Pollen' },
+                ] as const
+              ).map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  data-wfx-ignore
+                  onClick={() => setAerosolOverride(a.id)}
+                  className={`lab-chip ${aerosolOverride === a.id ? 'lab-chip--on' : ''}`}
+                >
+                  {a.label}
+                </button>
+              ))}
+              {(
+                [
+                  { id: 'rainbow' as const, label: 'Rainbow' },
+                  { id: 'halo' as const, label: '22° Halo' },
+                  { id: 'aurora' as const, label: 'Aurora' },
+                ] as const
+              ).map((op) => (
+                <button
+                  key={op.id}
+                  type="button"
+                  data-wfx-ignore
+                  onClick={() => setOpticsOverride(opticsOverride === op.id ? 'auto' : op.id)}
+                  className={`lab-chip ${opticsOverride === op.id ? 'lab-chip--on' : ''}`}
+                >
+                  {op.label}
+                </button>
+              ))}
+            </div>
+
             <p className="lab-section-label lab-mono">Stackable Events (60 Holidays)</p>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 6 }}>
               {(
@@ -455,8 +504,12 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
               >
                 <span>Habit: {telemetry.dominantHabit}</span>
                 <span>Frost Pt: {telemetry.frostPointF}&deg;F</span>
+                <span>Wet-Bulb: {wetBulbF}&deg;F &middot; Sfc {surfaceTempF}&deg;F</span>
                 <span>Dew Pt: {humidity.dewPointF}&deg;F (Spread {humidity.dewDepressionF}&deg;F)</span>
-                <span>Kohler gf: {humidity.kohlerGrowthFactor}x</span>
+                <span>Air: {air.pressureHpa} hPa &middot; {air.densityKgM3} kg/m&sup3;</span>
+                <span>Sun: {solar.elevationDeg}&deg; ({solar.twilightPhase}) &middot; Moon {Math.round(lunar.illumination * 100)}%</span>
+                {aerosolRegime !== 'none' && <span>Aerosol: {aerosolRegime}</span>}
+                {telemetry.activeOptics.length > 0 && <span>Optics: {telemetry.activeOptics.join(', ')}</span>}
                 <span>Drop D0: {telemetry.medianDropMm} mm</span>
               </div>
               <div
@@ -636,6 +689,18 @@ export function DemoApp() {
     kohlerGrowthFactor: 1.38,
     condensationIndex: 0.45,
     humidityRegimeLabel: 'Marine Layer Dew',
+    wetBulbF: 25.4,
+    surfaceTempF: 23.1,
+    pressureHpa: 1013.2,
+    airDensityKgM3: 1.292,
+    visibilityKm: 16,
+    solarElevationDeg: 18,
+    lunarIllumination: 0.45,
+    aerosolRegime: 'none',
+    secondaryHazards: [],
+    activeOptics: [],
+    heatIndexF: 27,
+    windChillF: 20,
   });
 
   return (

@@ -235,6 +235,7 @@ html[data-wfx-humidity] [data-wfx-header] {
 /* Per-sensor and cold-room temperature-reactive frost overlays */
 .wfx-temp-frost {
   position: relative;
+  overflow: hidden;
 }
 
 .wfx-temp-frost[data-wfx-temp-frost]::before {
@@ -253,10 +254,10 @@ html[data-wfx-humidity] [data-wfx-header] {
   background-repeat: no-repeat, no-repeat, no-repeat, repeat-x;
   background-position: top left, top right, bottom left, var(--wfx-s-top-x, 0px) top;
   background-size:
-    var(--wfx-s-tl-w, 100px) var(--wfx-s-tl-h, 72px),
-    var(--wfx-s-tr-w, 132px) var(--wfx-s-tr-h, 92px),
-    var(--wfx-s-bl-w, 132px) var(--wfx-s-bl-h, 92px),
-    300px 38px;
+    min(var(--wfx-s-tl-w, 100px), 54%) min(var(--wfx-s-tl-h, 72px), 66%),
+    min(var(--wfx-s-tr-w, 132px), 58%) min(var(--wfx-s-tr-h, 92px), 70%),
+    min(var(--wfx-s-bl-w, 132px), 58%) min(var(--wfx-s-bl-h, 92px), 70%),
+    min(300px, 100%) min(38px, 38%);
 }
 
 .wfx-temp-frost[data-wfx-temp-frost='3'],

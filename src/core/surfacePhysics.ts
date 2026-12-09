@@ -1,9 +1,11 @@
 import {
+  computeEvaporationRate,
   estimateLiquidWaterContent,
   evaluateMohrCoulombSlough,
   fahrenheitToCelsius,
   freshSnowDensityKgM3,
   makkonenFreezingFraction,
+  stepSnowpackEnergy,
   type SloughMode,
 } from './atmosphericPhysics';
 import {
@@ -13,7 +15,7 @@ import {
 } from './frostGenerator';
 import type { Season } from './seasonalTheme';
 import { createSeededRng, generateTurbulenceSeries1D, hashSeed } from './spectralNoise';
-import type { WeatherCondition } from './weatherCatalog';
+import type { AerosolRegime, WeatherCondition } from './weatherCatalog';
 
 /**
  * DOM-aware physical accumulation, collision, pendant drips, freezing-rain icicles,
@@ -109,11 +111,37 @@ export interface SnowSloughChunk {
   sourceEl: Element;
 }
 
+export interface BasinDepositEvent {
+  kind: 'snow' | 'rain' | 'hail' | 'slough' | 'shard' | 'leaf';
+  xNorm: number;
+  mass: number;
+  velocityY: number;
+  radius?: number | undefined;
+  colorIdx?: number | undefined;
+  isPetal?: boolean | undefined;
+}
+
+export interface RimeNeedle {
+  relY: number;
+  length: number;
+  targetLength: number;
+  width: number;
+  side: -1 | 1;
+}
+
 export interface SurfaceStepEnv {
   tempF?: number | undefined;
   humidity?: number | undefined;
   intensity?: number | undefined;
   isDay?: boolean | undefined;
+  windDirectionDeg?: number | undefined;
+  cloudCoverPct?: number | undefined;
+  shortwaveWm2?: number | undefined;
+  pressureHpa?: number | undefined;
+  vpdHpa?: number | undefined;
+  precipMmH?: number | undefined;
+  aerosolRegime?: AerosolRegime | undefined;
+  onBasinDeposit?: ((evt: BasinDepositEvent) => void) | undefined;
 }
 
 export interface ColliderState {
@@ -131,6 +159,11 @@ export interface ColliderState {
   sinterAgeSec?: number | undefined;
   snowDensityKgM3?: number | undefined;
   lwc?: number | undefined;
+  crustStrength?: number | undefined;
+  albedo?: number | undefined;
+  wetness?: number | undefined;
+  pollenDust?: number | undefined;
+  rimeNeedles?: RimeNeedle[] | undefined;
   sloughCooldown?: number | undefined;
 }
 
@@ -195,6 +228,14 @@ export const DEFAULT_COLLIDER_SELECTOR = [
 export function defaultClassifyElement(el: Element): ColliderKind {
   if (el.hasAttribute('data-wfx-circle') || el.classList.contains('wfx-circle')) return 'circle';
   if (el.hasAttribute('data-wfx-header') || el.classList.contains('wfx-header')) return 'header';
+  if (
+    el.hasAttribute('data-wfx-temp-frost') ||
+    el.classList.contains('wfx-temp-frost') ||
+    el.hasAttribute('data-wfx-surface') ||
+    el.classList.contains('wfx-surface')
+  ) {
+    return 'rect';
+  }
   if (el.hasAttribute('data-wfx-pill') || el.classList.contains('wfx-pill') || el.tagName === 'BUTTON') {
     return 'pill';
   }
@@ -220,6 +261,11 @@ function createColliderState(width: number, elKey: number): ColliderState {
     sinterAgeSec: 2,
     snowDensityKgM3: 110,
     lwc: 0,
+    crustStrength: 0,
+    albedo: 0.84,
+    wetness: 0,
+    pollenDust: 0,
+    rimeNeedles: [],
     sloughCooldown: 0,
   };
 }
@@ -368,7 +414,12 @@ export class SurfacePhysicsEngine {
   public puffs: DislodgedPuff[] = [];
   public totalSloughEvents = 0;
   public currentSnowDensityKgM3 = 110;
+  private _averageWetness = 0;
   private thermalThawPulse = 0;
+
+  public get averageWetness(): number {
+    return this._averageWetness;
+  }
   public pointer: PointerWakeState = {
     active: false,
     x: -9999,
@@ -701,6 +752,24 @@ export class SurfacePhysicsEngine {
   }
 
   /**
+   * Check whether a falling particle at (x, y) is in the precipitation shadow cast by an
+   * overhead DOM collider given wind slant dx/dy.
+   */
+  public isInPrecipShadow(x: number, y: number, slantDxPerDy: number): boolean {
+    for (let i = 0; i < this.colliders.length; i++) {
+      const col = this.colliders[i]!;
+      if (col.kind === 'header' || col.kind === 'circle') continue;
+      if (y <= col.bottom || y > col.bottom + 92) continue;
+      const dy = y - col.bottom;
+      const projX = x - dy * slantDxPerDy;
+      if (projX >= col.left + 8 && projX <= col.right - 8) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Advance surface accumulation relaxation, melting, underside drips, icicle growth,
    * and mouse carving / leaf-scattering interactions. Populates `releasedLeavesOut`.
    */
@@ -728,12 +797,20 @@ export class SurfacePhysicsEngine {
 
     const tempF = env.tempF ?? (condition === 'frost' ? 24 : condition === 'snow' ? 27 : condition === 'freezing_rain' ? 29 : 48);
     const tempC = fahrenheitToCelsius(tempF);
+    const rhPct = env.humidity ?? 70;
     const intensity = Math.max(0.05, Math.min(1, env.intensity ?? power * 0.25));
     const isSnowing = condition === 'snow' || condition === 'sleet';
     const isIcy = condition === 'freezing_rain' || condition === 'sleet' || (condition === 'frost' && power >= 3);
     const isWet = condition === 'rain' || condition === 'freezing_rain' || condition === 'storm';
     const rainOnSnow = condition === 'rain' || condition === 'storm' || condition === 'freezing_rain';
     const globalMax = 4 + intensity * 20;
+    const shortwave = env.shortwaveWm2 ?? (env.isDay ? 220 * (1 - (env.cloudCoverPct ?? 30) / 140) : 0);
+    const precipMmH = env.precipMmH ?? (rainOnSnow ? 2.5 + intensity * 10 : 0);
+    const windDirRad = ((env.windDirectionDeg ?? 285) * Math.PI) / 180;
+    // Windward edge side (-1 = left edge exposed to wind, +1 = right edge exposed)
+    const windwardSide: -1 | 1 = Math.sin(windDirRad) >= 0 ? 1 : -1;
+    const isRimeCondition =
+      condition === 'freezing_fog' || (condition === 'frost' && tempC <= -2 && windMph >= 8);
 
     if (this.thermalThawPulse > 0) {
       this.thermalThawPulse = Math.max(0, this.thermalThawPulse - dt);
@@ -741,7 +818,13 @@ export class SurfacePhysicsEngine {
     const baseRho = freshSnowDensityKgM3(tempC);
     const envLwc = estimateLiquidWaterContent(tempC, rainOnSnow, env.isDay ? 0.45 : 0);
     const makkonen = makkonenFreezingFraction(tempC, windMph, rainOnSnow ? 2.5 + intensity * 6 : 0.8);
+    const evap = computeEvaporationRate(tempC, rhPct, windMph, shortwave, 0.24);
     this.currentSnowDensityKgM3 = baseRho;
+
+    const vw = typeof window !== 'undefined' ? Math.max(1, window.innerWidth) : 1280;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
+    let wetnessSum = 0;
+    let wetnessCount = 0;
 
     for (let c = 0; c < this.colliders.length; c++) {
       const col = this.colliders[c]!;
@@ -751,11 +834,60 @@ export class SurfacePhysicsEngine {
         st.sloughCooldown = Math.max(0, (st.sloughCooldown ?? 0) - dt);
       }
 
+      // Surface wetness hysteresis (wets under precipitation/heavy condensation, dries via Penman/Dalton)
+      let wet = st.wetness ?? 0;
+      if (isWet) {
+        wet = Math.min(1, wet + dt * (0.14 + intensity * 0.22));
+      } else if (rhPct >= 90 && tempF > 36) {
+        wet = Math.min(0.65, wet + dt * 0.03);
+      } else if (wet > 0) {
+        wet = Math.max(0, wet - evap.dryingRatePerSec * dt * 1.4);
+      }
+      st.wetness = wet;
+      wetnessSum += wet;
+      wetnessCount++;
+
+      // Pollen surface dusting hysteresis
+      let pollen = st.pollenDust ?? 0;
+      if (env.aerosolRegime === 'pollen') {
+        pollen = Math.min(1, pollen + dt * (0.04 + intensity * 0.06));
+      } else if (isWet) {
+        pollen = Math.max(0, pollen - dt * 0.35);
+      } else if (pollen > 0) {
+        pollen = Math.max(0, pollen - dt * (0.02 + windMph * 0.004));
+      }
+      st.pollenDust = pollen;
+
       const prevRho = st.snowDensityKgM3 ?? baseRho;
-      st.snowDensityKgM3 = isSnowing ? prevRho * 0.96 + baseRho * 0.04 : Math.min(420, prevRho + dt * 1.4);
+      st.snowDensityKgM3 = isSnowing ? prevRho * 0.96 + baseRho * 0.04 : prevRho;
       const targetLwc = Math.min(0.14, envLwc + (this.thermalThawPulse > 0 ? 0.065 : 0));
       st.lwc = (st.lwc ?? 0) * 0.92 + targetLwc * 0.08;
       st.sinterAgeSec = isSnowing ? Math.min(45, (st.sinterAgeSec ?? 2) + dt * 0.6) : (st.sinterAgeSec ?? 2) + dt;
+
+      let totalDepth = 0;
+      for (let i = 0; i < bins.length; i++) totalDepth += bins[i] ?? 0;
+      const avgDepth = bins.length > 0 ? totalDepth / bins.length : 0;
+
+      const energy = stepSnowpackEnergy({
+        depthPx: avgDepth,
+        lwc: st.lwc ?? 0,
+        densityKgM3: st.snowDensityKgM3 ?? baseRho,
+        crustStrength: st.crustStrength ?? 0,
+        albedo: st.albedo ?? 0.84,
+        tempC,
+        rhPct,
+        windMph,
+        shortwaveWm2: shortwave,
+        rainMmH: precipMmH,
+        isSnowing,
+        dt,
+      });
+      st.snowDensityKgM3 = energy.nextDensityKgM3;
+      st.crustStrength = energy.nextCrustStrength;
+      st.albedo = energy.nextAlbedo;
+      if (!isSnowing) {
+        st.lwc = energy.nextLwc;
+      }
 
       if (isSnowing && col.kind !== 'header') {
         const rate = dt * (condition === 'snow' ? 0.18 + intensity * 2.1 : 0.1 + intensity * 0.95);
@@ -766,9 +898,41 @@ export class SurfacePhysicsEngine {
           }
         }
       } else {
-        const meltRate = condition === 'heat' ? dt * 6.0 : rainOnSnow ? dt * 4.5 : dt * 2.8;
-        for (let i = 0; i < bins.length; i++) {
-          if ((bins[i] ?? 0) > 0) bins[i] = Math.max(0, (bins[i] ?? 0) - meltRate);
+        const lossPx =
+          condition === 'heat'
+            ? Math.max(energy.meltPx, dt * 4.5)
+            : energy.meltPx + energy.sublimationPx;
+        if (lossPx > 0) {
+          for (let i = 0; i < bins.length; i++) {
+            if ((bins[i] ?? 0) > 0) bins[i] = Math.max(0, (bins[i] ?? 0) - lossPx);
+          }
+        }
+      }
+
+      // Directional windward rime needles during freezing fog or cold windy frost
+      if (!st.rimeNeedles) st.rimeNeedles = [];
+      if (isRimeCondition && col.kind !== 'header' && col.kind !== 'circle') {
+        const maxRime = Math.min(10, Math.floor(col.height / 14));
+        if (st.rimeNeedles.length < maxRime && Math.random() < dt * (0.8 + intensity * 1.4)) {
+          st.rimeNeedles.push({
+            relY: 0.12 + Math.random() * 0.76,
+            length: 1.5,
+            targetLength: 5 + Math.random() * (6 + power * 2.8),
+            width: 1.4 + Math.random() * 1.3,
+            side: windwardSide,
+          });
+        }
+        for (let r = 0; r < st.rimeNeedles.length; r++) {
+          const rn = st.rimeNeedles[r]!;
+          if (rn.length < rn.targetLength) {
+            rn.length = Math.min(rn.targetLength, rn.length + dt * (1.8 + intensity * 2.4));
+          }
+        }
+      } else if (st.rimeNeedles.length > 0) {
+        const rimeDecay = tempC > 0 ? dt * 3.2 : dt * 0.35;
+        for (let r = st.rimeNeedles.length - 1; r >= 0; r--) {
+          st.rimeNeedles[r]!.length -= rimeDecay;
+          if (st.rimeNeedles[r]!.length <= 0.4) st.rimeNeedles.splice(r, 1);
         }
       }
 
@@ -818,6 +982,7 @@ export class SurfacePhysicsEngine {
             sinterAgeSec: st.sinterAgeSec ?? 4,
             windMph,
             isOverhang,
+            crustStrength: st.crustStrength ?? 0,
           });
 
           if (res.shouldSlough) {
@@ -1092,6 +1257,8 @@ export class SurfacePhysicsEngine {
       }
     }
 
+    this._averageWetness = wetnessCount > 0 ? Number((wetnessSum / wetnessCount).toFixed(3)) : 0;
+
     for (let i = this.fallingDrops.length - 1; i >= 0; i--) {
       const f = this.fallingDrops[i]!;
       const prevY = f.y;
@@ -1115,7 +1282,16 @@ export class SurfacePhysicsEngine {
         this.fallingDrops.splice(i, 1);
         continue;
       }
-      if (f.alpha <= 0.05 || f.y > window.innerHeight + 20) {
+      if (f.y > vh + 12) {
+        env.onBasinDeposit?.({
+          kind: 'rain',
+          xNorm: Math.max(0.01, Math.min(0.99, f.x / vw)),
+          mass: 0.35,
+          velocityY: f.vy,
+          radius: f.r,
+        });
+        this.fallingDrops.splice(i, 1);
+      } else if (f.alpha <= 0.05) {
         this.fallingDrops.splice(i, 1);
       }
     }
@@ -1137,7 +1313,16 @@ export class SurfacePhysicsEngine {
           continue;
         }
       }
-      if (sh.alpha <= 0.05 || sh.y > window.innerHeight + 30) {
+      if (sh.y > vh + 24) {
+        env.onBasinDeposit?.({
+          kind: 'shard',
+          xNorm: Math.max(0.01, Math.min(0.99, sh.x / vw)),
+          mass: 0.85,
+          velocityY: sh.vy,
+          radius: Math.max(1.8, sh.width * 0.75),
+        });
+        this.iceShards.splice(i, 1);
+      } else if (sh.alpha <= 0.05) {
         this.iceShards.splice(i, 1);
       }
     }
@@ -1198,7 +1383,16 @@ export class SurfacePhysicsEngine {
           break;
         }
       }
-      if (landed || ch.y > window.innerHeight + 35) {
+      if (!landed && ch.y > vh + 24) {
+        env.onBasinDeposit?.({
+          kind: 'slough',
+          xNorm: Math.max(0.01, Math.min(0.99, ch.x / vw)),
+          mass: Math.max(0.8, (ch.width * ch.height) / 40),
+          velocityY: ch.vy,
+          radius: Math.max(2, ch.height * 0.4),
+        });
+        this.sloughChunks.splice(i, 1);
+      } else if (landed) {
         this.sloughChunks.splice(i, 1);
       }
     }
@@ -1342,6 +1536,27 @@ export class SurfacePhysicsEngine {
           ctx.fill();
           ctx.restore();
         }
+      }
+
+      if (st.rimeNeedles && st.rimeNeedles.length > 0) {
+        for (let r = 0; r < st.rimeNeedles.length; r++) {
+          const rn = st.rimeNeedles[r]!;
+          const rx = rn.side === -1 ? col.left : col.right;
+          const ry = col.top + col.height * rn.relY;
+          const tipX = rx + rn.side * rn.length;
+          ctx.beginPath();
+          ctx.moveTo(rx, ry - rn.width * 0.55);
+          ctx.lineTo(tipX, ry - 0.5);
+          ctx.lineTo(rx, ry + rn.width * 0.55);
+          ctx.closePath();
+          ctx.fillStyle = isDark ? 'rgba(240, 249, 255, 0.78)' : 'rgba(255, 255, 255, 0.88)';
+          ctx.fill();
+        }
+      }
+
+      if ((st.pollenDust ?? 0) > 0.04 && col.kind !== 'header' && col.kind !== 'circle') {
+        ctx.fillStyle = `rgba(250, 204, 21, ${Math.min(0.42, (st.pollenDust ?? 0) * 0.36).toFixed(3)})`;
+        ctx.fillRect(col.left + Math.max(4, col.borderRadius), col.top, Math.max(8, col.width - Math.max(8, col.borderRadius * 2)), 1.6);
       }
     }
 

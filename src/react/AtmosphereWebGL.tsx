@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useAtmosphere } from './AtmosphereContext';
 import { useIsDark } from './useIsDark';
-import type { WeatherCondition } from '../core/weatherCatalog';
+import type { AerosolRegime, WeatherCondition } from '../core/weatherCatalog';
 
 type ShaderKind = 'drops' | 'mist' | 'solar' | 'frostglass' | 'humid' | 'none';
 
@@ -10,7 +10,11 @@ function resolveShaderKind(
   frostLevel: number,
   isDay: boolean,
   condensationIndex: number,
+  aerosolRegime: AerosolRegime,
+  hasOptics: boolean,
+  forceSolarOptics: boolean,
 ): ShaderKind {
+  if (forceSolarOptics) return 'solar';
   switch (condition) {
     case 'rain':
     case 'freezing_rain':
@@ -21,21 +25,26 @@ function resolveShaderKind(
     case 'freezing_fog':
     case 'haze':
     case 'cloudy':
+      if (aerosolRegime === 'wildfire_smoke' || aerosolRegime === 'blowing_dust') {
+        return 'mist';
+      }
       if ((condition === 'cloudy' || condition === 'haze') && condensationIndex >= 0.42 && frostLevel === 0) {
         return 'humid';
       }
       return 'mist';
     case 'frost':
     case 'snow':
-      return frostLevel >= 0.45 ? 'frostglass' : 'none';
+      if (frostLevel >= 0.45) return 'frostglass';
+      return hasOptics ? 'solar' : 'none';
     case 'heat':
       return condensationIndex >= 0.35 ? 'humid' : 'solar';
     case 'clear':
     case 'wind':
+      if (aerosolRegime === 'wildfire_smoke' || aerosolRegime === 'blowing_dust') return 'mist';
       if (frostLevel === 0 && condensationIndex >= 0.18) return 'humid';
-      return condition === 'clear' && isDay ? 'solar' : 'none';
+      return (condition === 'clear' && isDay) || hasOptics ? 'solar' : 'none';
     default:
-      return 'none';
+      return hasOptics ? 'solar' : 'none';
   }
 }
 
@@ -49,6 +58,9 @@ uniform float u_power;
 uniform float u_icy;
 uniform float u_storm;
 uniform float u_dark;
+uniform vec2 u_wind_vec;
+uniform vec2 u_sun_pos;
+uniform float u_rainbow;
 uniform vec2 u_mouse;
 uniform float u_mouse_power;
 
@@ -63,40 +75,51 @@ float hash21(vec2 p) {
   return fract(p.x * p.y);
 }
 
-vec3 dropLayer(vec2 uv, float scale, float speed, float t) {
-  vec2 st = uv * vec2(scale, scale * 0.42);
+vec3 dropLayer(vec2 uv, float scale, float speed, float t, float windSkew) {
+  vec2 skewed = vec2(uv.x - uv.y * windSkew * 0.25, uv.y);
+  vec2 st = skewed * vec2(scale, scale * 0.42);
   float colShift = hash21(vec2(floor(st.x), 7.0));
   st.y += t * speed + colShift * 5.0;
   vec2 id = floor(st);
   vec2 gv = fract(st) - 0.5;
 
   vec2 n = hash22(id);
-  float activeCell = step(n.x, mix(0.28, 0.72, u_power));
+  float activeCell = step(n.x, mix(0.28, 0.74, u_power));
 
-  float cy = fract(t * (0.25 + n.y * 0.45) + n.x * 6.28);
+  // Furmidge stick-slip motion: drops pause while coalescing, then surge downward
+  float rawPhase = fract(t * (0.22 + n.y * 0.42) + n.x * 6.28);
+  float stickSlip = smoothstep(0.0, 0.35, rawPhase) * 0.22 + smoothstep(0.35, 1.0, rawPhase) * 0.78;
   float wiggle = sin(st.y * 1.4 + sin(st.y * 0.5) * 2.0 + n.y * 6.28) * 0.12;
-  vec2 dropPos = vec2((n.x - 0.5) * 0.48 + wiggle, (cy - 0.5) * 0.62);
+  vec2 dropPos = vec2((n.x - 0.5) * 0.48 + wiggle, (stickSlip - 0.5) * 0.64);
 
   vec2 d = gv - dropPos;
   d.x *= 1.35;
-  float r = mix(0.11, 0.19, n.y);
+  float r = mix(0.11, 0.20, n.y);
   float dist = length(d);
-  float mask = smoothstep(r, r * 0.42, dist) * activeCell;
+  float mask = smoothstep(r, r * 0.40, dist) * activeCell;
 
+  // Coalescing trail beads left behind sliding drop
   float trailX = abs(gv.x - dropPos.x);
-  float trailMask = smoothstep(r * 0.48, 0.0, trailX) *
-    smoothstep(dropPos.y - 0.05, dropPos.y + 0.35, gv.y) *
-    smoothstep(0.55, 0.05, gv.y - dropPos.y);
-  float trailBeads = smoothstep(0.3, 0.85, sin(gv.y * 28.0 + n.y * 12.0));
-  float trail = trailMask * (0.26 + 0.42 * trailBeads) * activeCell;
+  float trailMask = smoothstep(r * 0.50, 0.0, trailX) *
+    smoothstep(dropPos.y - 0.05, dropPos.y + 0.38, gv.y) *
+    smoothstep(0.56, 0.05, gv.y - dropPos.y);
+  float trailBeads = smoothstep(0.28, 0.86, sin(gv.y * 30.0 + n.y * 12.0));
+  float trail = trailMask * (0.28 + 0.44 * trailBeads) * activeCell;
 
   vec2 normal = dist < r ? (d / max(0.001, r)) * activeCell : vec2(0.0);
   return vec3(normal * mask, max(mask, trail * 0.65));
 }
 
+vec3 spectrumColor(float t) {
+  vec3 c = clamp(abs(mod(t * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+  return c * c * (3.0 - 2.0 * c);
+}
+
 void main() {
   vec2 uv = gl_FragCoord.xy / u_res.y;
+  vec2 screenUv = gl_FragCoord.xy / u_res.xy;
   float t = u_time;
+  float windSkew = clamp(u_wind_vec.x * 0.65, -0.55, 0.55);
 
   vec2 st0 = uv * mix(20.0, 28.0, u_power);
   vec2 id0 = floor(st0);
@@ -108,8 +131,8 @@ void main() {
   float bead = smoothstep(bRad, bRad * 0.32, bDist) * bActive;
   vec2 bNorm = bDist < bRad ? ((gv0 - (r0 - 0.5) * 0.52) / max(0.001, bRad)) * bActive : vec2(0.0);
 
-  vec3 l1 = dropLayer(uv, 7.5, mix(0.32, 0.72, u_power), t);
-  vec3 l2 = dropLayer(uv + vec2(0.37, 0.11), 12.5, mix(0.22, 0.55, u_power), t * 1.15);
+  vec3 l1 = dropLayer(uv, 7.5, mix(0.32, 0.72, u_power), t, windSkew);
+  vec3 l2 = dropLayer(uv + vec2(0.37, 0.11), 12.5, mix(0.22, 0.55, u_power), t * 1.15, windSkew);
 
   vec2 norm = l1.xy + l2.xy * 0.75 + bNorm * 0.42;
   float wipeDist = length((gl_FragCoord.xy - u_mouse * u_res.xy) / max(1.0, u_res.y));
@@ -122,13 +145,30 @@ void main() {
   vec3 icyCol = mix(vec3(0.76, 0.92, 1.0), vec3(0.88, 0.96, 1.0), u_icy);
   vec3 shadeCol = mix(vec3(0.08, 0.22, 0.34), vec3(0.03, 0.08, 0.14), u_dark);
 
-  float anvil = u_storm * smoothstep(0.55, 1.0, gl_FragCoord.y / u_res.y) * (0.14 + 0.16 * u_power);
+  float anvil = u_storm * smoothstep(0.55, 1.0, screenUv.y) * (0.14 + 0.16 * u_power);
   vec3 anvilCol = vec3(0.04, 0.07, 0.11) * anvil;
-  float edgeCond = smoothstep(0.38, 1.0, length((gl_FragCoord.xy / u_res.xy - 0.5) * vec2(1.15, 1.35))) * wipeMask * 0.08 * (0.25 + u_power);
+  float edgeCond = smoothstep(0.38, 1.0, length((screenUv - 0.5) * vec2(1.15, 1.35))) * wipeMask * 0.08 * (0.25 + u_power);
   vec3 dropCol = mix(shadeCol, icyCol, clamp(spec * 1.35 + rim * 0.45, 0.0, 1.0));
   float dropA = clamp(alphaMask * (0.06 + 0.24 * u_power) + spec * (0.12 + 0.24 * u_power) + edgeCond, 0.0, 0.52);
-  vec3 premul = dropCol * dropA + anvilCol;
-  float outA = clamp(dropA + anvil * (1.0 - dropA), 0.0, 0.55);
+
+  // Primary 42-deg rainbow arc during rain + sunbreaks
+  vec3 rainbowCol = vec3(0.0);
+  float rainbowA = 0.0;
+  if (u_rainbow > 0.04) {
+    vec2 antiSun = vec2(1.0 - u_sun_pos.x, max(0.05, 0.32 - (u_sun_pos.y - 0.5) * 0.35));
+    vec2 asp = vec2(u_res.x / max(1.0, u_res.y), 1.0);
+    float rDist = length((screenUv - antiSun) * asp);
+    float band1 = exp(-pow((rDist - 0.58) / 0.052, 2.0));
+    float band2 = exp(-pow((rDist - 0.71) / 0.038, 2.0)) * 0.42;
+    float specT1 = clamp((rDist - 0.52) / 0.12, 0.0, 1.0);
+    float specT2 = clamp(1.0 - (rDist - 0.67) / 0.08, 0.0, 1.0);
+    float arcVis = smoothstep(0.10, 0.32, screenUv.y) * u_rainbow;
+    rainbowCol = spectrumColor(specT1) * band1 + spectrumColor(specT2) * band2;
+    rainbowA = clamp((band1 + band2) * arcVis * 0.20, 0.0, 0.22);
+  }
+
+  vec3 premul = dropCol * dropA + anvilCol + rainbowCol * rainbowA;
+  float outA = clamp(dropA + anvil * (1.0 - dropA) + rainbowA * (1.0 - dropA), 0.0, 0.58);
 
   gl_FragColor = vec4(premul, outA);
 }
@@ -189,6 +229,9 @@ uniform float u_power;
 uniform float u_kind;
 uniform float u_dark;
 uniform float u_humidity;
+uniform vec2 u_wind_vec;
+uniform float u_aerosol_kind;
+uniform float u_vis_alpha;
 uniform vec2 u_mouse;
 uniform float u_mouse_power;
 
@@ -206,25 +249,43 @@ void main() {
   vec2 uv = gl_FragCoord.xy / u_res.xy;
   vec2 p = vec2(uv.x * (u_res.x / max(1.0, u_res.y)), uv.y);
   float t = u_time * 0.045;
+  vec2 advect = u_wind_vec * t * 1.4;
 
-  vec2 q = vec2(fbm(p * 1.7 + vec2(t, 0.0)), fbm(p * 1.7 + vec2(3.1, -t * 0.5)));
-  float n = fbm(p * 2.3 + q * 1.3 + vec2(-t * 0.6, t * 0.25));
-  float fine = fbm(p * 5.2 - vec2(t * 1.4, 0.0));
+  vec2 q = vec2(fbm(p * 1.7 + advect + vec2(t, 0.0)), fbm(p * 1.7 + advect + vec2(3.1, -t * 0.5)));
+  float n = fbm(p * 2.3 + q * 1.3 - advect * 0.8 + vec2(-t * 0.6, t * 0.25));
+  float fine = fbm(p * 5.2 - advect * 1.4);
   float mist = smoothstep(0.24 - u_power * 0.08, 0.85, n * 0.72 + fine * 0.28);
 
   vec3 fogCol = u_dark > 0.5 ? vec3(0.76, 0.84, 0.91) : vec3(0.92, 0.96, 0.98);
   vec3 rimeCol = vec3(0.84, 0.94, 1.0);
   vec3 hazeCol = vec3(0.89, 0.68, 0.36);
+  vec3 smokeCol = vec3(0.74, 0.36, 0.16);
+  vec3 dustCol = vec3(0.82, 0.64, 0.38);
   vec3 cloudCol = u_dark > 0.5 ? vec3(0.18, 0.24, 0.31) : vec3(0.45, 0.53, 0.60);
 
   vec3 col = fogCol;
   float mask = mist;
   float baseAlpha = 0.0;
 
-  if (u_kind < 0.5) {
-    float edgeWeight = mix(0.38, 1.0, smoothstep(0.72, 0.05, uv.y) * 0.58 + abs(uv.x - 0.5) * 0.85);
+  if (u_aerosol_kind > 1.5 && u_aerosol_kind < 2.5) {
+    // Wildfire smoke: deep warm-reddish Mie scattering + upper inversion band
+    float band = mix(0.65, 1.0, smoothstep(0.12, 0.88, uv.y));
+    col = smokeCol;
+    baseAlpha = mask * band * max(0.08 + u_power * 0.22, u_vis_alpha * 0.55);
+  } else if (u_aerosol_kind >= 2.5) {
+    // Blowing dust / haboob saltation denser near ground
+    float groundBias = mix(1.0, 0.42, smoothstep(0.0, 0.82, uv.y));
+    col = dustCol;
+    baseAlpha = mask * groundBias * max(0.08 + u_power * 0.22, u_vis_alpha * 0.55);
+  } else if (u_kind < 0.5) {
+    // Stratification: calm conditions pool radiation fog near ground; windy advection rolls across frame
+    float windSpeed = length(u_wind_vec);
+    float calmWeight = clamp(1.0 - windSpeed * 0.7, 0.0, 1.0);
+    float radGroundPool = smoothstep(0.66, 0.04, uv.y);
+    float advectSheet = mix(0.42, 1.0, smoothstep(0.74, 0.08, uv.y) * 0.55 + abs(uv.x - 0.5) * 0.85);
+    float edgeWeight = mix(advectSheet, radGroundPool, calmWeight * 0.65);
     col = fogCol;
-    baseAlpha = mask * edgeWeight * (0.05 + u_power * 0.28);
+    baseAlpha = mask * edgeWeight * max(0.05 + u_power * 0.28, u_vis_alpha * 0.62);
 
     // Subtle Beysens coastal lens beads along viewport margins during humid fog-bank states
     vec2 centered = (uv - 0.5) * vec2(1.12, 1.32);
@@ -254,7 +315,7 @@ void main() {
     baseAlpha = mask * topBand * (0.06 + u_power * 0.25);
   }
 
-  float outA = clamp(baseAlpha, 0.0, 0.50);
+  float outA = clamp(baseAlpha, 0.0, 0.52);
   gl_FragColor = vec4(col * outA, outA);
 }
 `;
@@ -316,7 +377,6 @@ void main() {
   float n = fbm(aspect * 3.1 + vec2(u_time * 0.02, -u_time * 0.012));
   float breathZone = smoothstep(0.42 - u_humidity * 0.16, 1.04, rimDist + (n - 0.5) * 0.24);
 
-  // Two-scale Beysens dropwise condensation spectrum (coarse primary droplets + interstitial satellites)
   vec3 coarse = cellBeads(aspect, 18.0, 0.24 + u_humidity * 0.52);
   vec3 fine = cellBeads(aspect + vec2(0.41, 0.19), 34.0, 0.35 + u_humidity * 0.55);
 
@@ -327,7 +387,6 @@ void main() {
   float dropMask = clamp((coarse.z * 0.72 + fine.z * 0.45) * breathZone * wipeMask, 0.0, 1.0);
   float spec = pow(clamp(dot(normalize(vec3(-norm.x, -norm.y, 0.72)), normalize(vec3(-0.5, 0.76, 0.62))), 0.0, 1.0), 7.0) * dropMask;
 
-  // Mie forward-scattering vapor veil
   float mieVeil = n * (0.04 + u_mie * 0.14) * mix(0.45, 1.0, breathZone) * wipeMask;
   float filmAlpha = breathZone * (0.03 + u_humidity * 0.14) * wipeMask;
   float alpha = clamp(filmAlpha + dropMask * (0.06 + u_humidity * 0.20) + spec * 0.22 + mieVeil, 0.0, 0.42);
@@ -344,39 +403,125 @@ uniform float u_time;
 uniform vec2 u_res;
 uniform float u_power;
 uniform float u_heat;
+uniform vec2 u_sun_pos;
+uniform float u_sun_elev;
+uniform float u_shimmer;
+uniform float u_rainbow;
+uniform float u_halo;
+uniform float u_aurora;
 
 float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
 float noise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
   return mix(mix(hash(i),hash(i+vec2(1,0)),f.x), mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x), f.y); }
 
+vec3 spectrumColor(float t) {
+  vec3 c = clamp(abs(mod(t * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+  return c * c * (3.0 - 2.0 * c);
+}
+
 void main() {
   vec2 uv = gl_FragCoord.xy / u_res.xy;
-  vec2 src = vec2(0.88, 1.08);
-  vec2 d = uv - src;
+  vec2 asp = vec2(u_res.x / max(1.0, u_res.y), 1.0);
+  vec2 src = vec2(clamp(u_sun_pos.x, 0.06, 0.94), clamp(u_sun_pos.y, 0.12, 0.96));
+  vec2 d = (uv - src) * asp;
   float dist = length(d);
   float ang = atan(d.y, d.x);
 
+  float dayMask = smoothstep(-4.0, 8.0, u_sun_elev);
   float rays = 0.5 + 0.5 * sin(ang * 18.0 + u_time * 0.35 + noise(vec2(ang * 4.0, u_time * 0.12)) * 2.5);
   float falloff = smoothstep(1.35, 0.05, dist);
-  float beam = pow(rays, 2.0) * falloff;
+  float beam = pow(rays, 2.0) * falloff * dayMask;
 
-  float mirage = u_heat * (0.5 + 0.5 * sin(uv.y * 45.0 - u_time * 3.2 + noise(uv * 10.0) * 3.0))
-    * smoothstep(0.45, 0.0, uv.y) * 0.08 * u_power;
+  // Convective heat-shimmer bands (C_n^2 refractive turbulence)
+  float shimmerWeight = max(u_heat, u_shimmer);
+  float mirage = shimmerWeight * (0.5 + 0.5 * sin(uv.y * 48.0 - u_time * 3.6 + noise(uv * 12.0 + u_time * 0.4) * 3.2))
+    * smoothstep(0.45, 0.0, uv.y) * 0.11 * max(0.35, u_power);
 
-  vec3 col = mix(vec3(1.0, 0.90, 0.62), vec3(1.0, 0.58, 0.24), u_heat * 0.65);
+  float lowSunWarmth = clamp(1.0 - u_sun_elev / 28.0, 0.0, 1.0);
+  vec3 col = mix(vec3(1.0, 0.91, 0.68), vec3(1.0, 0.56, 0.24), max(u_heat * 0.65, lowSunWarmth * 0.55));
   float a = clamp(beam * (0.02 + u_power * 0.09) + mirage * 0.9, 0.0, 0.28);
-  gl_FragColor = vec4(col * a, a);
+  vec3 premul = col * a;
+
+  // 42-deg primary + 51-deg secondary rainbow arcs
+  if (u_rainbow > 0.04) {
+    vec2 antiSun = vec2(1.0 - src.x, max(0.08, 0.35 - (src.y - 0.5) * 0.35));
+    float rDist = length((uv - antiSun) * asp);
+    float band1 = exp(-pow((rDist - 0.56) / 0.05, 2.0));
+    float band2 = exp(-pow((rDist - 0.70) / 0.038, 2.0)) * 0.42;
+    float specT1 = clamp((rDist - 0.50) / 0.12, 0.0, 1.0);
+    float specT2 = clamp(1.0 - (rDist - 0.66) / 0.08, 0.0, 1.0);
+    vec3 rCol = spectrumColor(specT1) * band1 + spectrumColor(specT2) * band2;
+    float rA = clamp((band1 + band2) * smoothstep(0.08, 0.32, uv.y) * u_rainbow * 0.26, 0.0, 0.26);
+    premul += rCol * rA;
+    a = clamp(a + rA, 0.0, 0.36);
+  }
+
+  // 22-deg ice crystal halo + lateral sundogs (parhelia)
+  if (u_halo > 0.04) {
+    float ring22 = exp(-pow((dist - 0.34) / 0.026, 2.0));
+    float parheliaL = exp(-pow(length((uv - (src + vec2(-0.34 / asp.x, 0.0))) * asp) / 0.055, 2.0));
+    float parheliaR = exp(-pow(length((uv - (src + vec2(0.34 / asp.x, 0.0))) * asp) / 0.055, 2.0));
+    float haloT = clamp((dist - 0.31) / 0.06, 0.0, 1.0);
+    vec3 haloCol = mix(vec3(1.0, 0.85, 0.68), vec3(0.84, 0.94, 1.0), haloT);
+    float hA = clamp((ring22 * 0.22 + (parheliaL + parheliaR) * 0.26) * u_halo, 0.0, 0.28);
+    premul += haloCol * hA;
+    a = clamp(a + hA, 0.0, 0.36);
+  }
+
+  // Geomagnetic aurora curtains across upper night sky
+  if (u_aurora > 0.04) {
+    float wave = sin(uv.x * 6.2 + u_time * 0.28 + noise(vec2(uv.x * 3.2, u_time * 0.15)) * 3.0);
+    float curtain = smoothstep(0.46, 0.96, uv.y + wave * 0.08) *
+      smoothstep(1.02, 0.72, uv.y) *
+      (0.55 + 0.45 * noise(vec2(uv.x * 9.0 - u_time * 0.22, uv.y * 2.4)));
+    float bandShift = clamp((uv.y - 0.52) * 2.2, 0.0, 1.0);
+    vec3 aurCol = mix(vec3(0.18, 0.92, 0.56), vec3(0.58, 0.36, 0.95), bandShift);
+    float auA = clamp(curtain * u_aurora * 0.34, 0.0, 0.34);
+    premul += aurCol * auA;
+    a = clamp(a + auA, 0.0, 0.40);
+  }
+
+  gl_FragColor = vec4(premul, a);
 }
 `;
 
 export function AtmosphereWebGL() {
-  const { enabled, condition, intensity, frost, humidity, weather, slot } = useAtmosphere();
+  const {
+    enabled,
+    condition,
+    intensity,
+    frost,
+    humidity,
+    weather,
+    slot,
+    solar,
+    windDirectionDeg,
+    aerosolRegime,
+    optics,
+    opticsOverride,
+    thermal,
+    visibilityKm,
+  } = useAtmosphere();
   const isDark = useIsDark();
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   const isDay = weather.available ? weather.isDay !== false : slot !== 'night' && slot !== 'pre-dawn' && slot !== 'dusk';
+  const hasOptics =
+    optics.rainbowStrength >= 0.08 ||
+    optics.iceHaloStrength >= 0.08 ||
+    optics.auroraStrength >= 0.08;
+  const forceSolarOptics =
+    opticsOverride === 'rainbow' || opticsOverride === 'halo' || opticsOverride === 'aurora';
   const shaderKind = enabled
-    ? resolveShaderKind(condition, frost.level, isDay, humidity.condensationIndex)
+    ? resolveShaderKind(
+        condition,
+        frost.level,
+        isDay,
+        humidity.condensationIndex,
+        aerosolRegime,
+        hasOptics,
+        forceSolarOptics,
+      )
     : 'none';
 
   const intensityRef = useRef(intensity);
@@ -384,13 +529,58 @@ export function AtmosphereWebGL() {
   const darkRef = useRef(isDark);
   const humidityCondRef = useRef(humidity.condensationIndex);
   const mieBloomRef = useRef(humidity.mieBloom);
+  const sunPosRef = useRef<[number, number]>([solar.screenX, 1 - solar.screenY]);
+  const sunElevRef = useRef(solar.elevationDeg);
+  const windVecRef = useRef<[number, number]>([0.2, 0]);
+  const shimmerRef = useRef(thermal.shimmerIndex);
+  const rainbowRef = useRef(optics.rainbowStrength);
+  const haloRef = useRef(optics.iceHaloStrength);
+  const auroraRef = useRef(optics.auroraStrength);
+  const aerosolKindRef = useRef(0);
+  const visAlphaRef = useRef(0);
+
   useEffect(() => {
     intensityRef.current = intensity;
     conditionRef.current = condition;
     darkRef.current = isDark;
     humidityCondRef.current = humidity.condensationIndex;
     mieBloomRef.current = humidity.mieBloom;
-  }, [intensity, condition, isDark, humidity.condensationIndex, humidity.mieBloom]);
+    sunPosRef.current = [solar.screenX, 1 - solar.screenY];
+    sunElevRef.current = solar.elevationDeg;
+    const rad = (windDirectionDeg * Math.PI) / 180;
+    const windSpeedNorm = Math.min(1.5, (frost.windMph || 4) / 25);
+    windVecRef.current = [Math.sin(rad) * windSpeedNorm, -Math.cos(rad) * windSpeedNorm * 0.4];
+    shimmerRef.current = thermal.shimmerIndex;
+    rainbowRef.current = optics.rainbowStrength;
+    haloRef.current = optics.iceHaloStrength;
+    auroraRef.current = optics.auroraStrength;
+    aerosolKindRef.current =
+      aerosolRegime === 'wildfire_smoke'
+        ? 2
+        : aerosolRegime === 'blowing_dust'
+          ? 3
+          : aerosolRegime === 'urban_haze'
+            ? 1
+            : 0;
+    visAlphaRef.current = Math.max(0, Math.min(0.85, 1 - Math.exp(-0.22 / Math.max(0.08, visibilityKm))));
+  }, [
+    intensity,
+    condition,
+    isDark,
+    humidity.condensationIndex,
+    humidity.mieBloom,
+    solar.screenX,
+    solar.screenY,
+    solar.elevationDeg,
+    windDirectionDeg,
+    frost.windMph,
+    thermal.shimmerIndex,
+    optics.rainbowStrength,
+    optics.iceHaloStrength,
+    optics.auroraStrength,
+    aerosolRegime,
+    visibilityKm,
+  ]);
 
   useEffect(() => {
     const cv = canvasRef.current;
@@ -457,6 +647,15 @@ export function AtmosphereWebGL() {
       heat: gl.getUniformLocation(prog, 'u_heat'),
       humidity: gl.getUniformLocation(prog, 'u_humidity'),
       mie: gl.getUniformLocation(prog, 'u_mie'),
+      sunPos: gl.getUniformLocation(prog, 'u_sun_pos'),
+      sunElev: gl.getUniformLocation(prog, 'u_sun_elev'),
+      windVec: gl.getUniformLocation(prog, 'u_wind_vec'),
+      shimmer: gl.getUniformLocation(prog, 'u_shimmer'),
+      rainbow: gl.getUniformLocation(prog, 'u_rainbow'),
+      halo: gl.getUniformLocation(prog, 'u_halo'),
+      aurora: gl.getUniformLocation(prog, 'u_aurora'),
+      aerosolKind: gl.getUniformLocation(prog, 'u_aerosol_kind'),
+      visAlpha: gl.getUniformLocation(prog, 'u_vis_alpha'),
       mouse: gl.getUniformLocation(prog, 'u_mouse'),
       mousePower: gl.getUniformLocation(prog, 'u_mouse_power'),
     };
@@ -511,6 +710,15 @@ export function AtmosphereWebGL() {
       if (U.heat) gl.uniform1f(U.heat, cond === 'heat' ? 1.0 : 0.0);
       if (U.humidity) gl.uniform1f(U.humidity, humidityCondRef.current);
       if (U.mie) gl.uniform1f(U.mie, mieBloomRef.current);
+      if (U.sunPos) gl.uniform2f(U.sunPos, sunPosRef.current[0], sunPosRef.current[1]);
+      if (U.sunElev) gl.uniform1f(U.sunElev, sunElevRef.current);
+      if (U.windVec) gl.uniform2f(U.windVec, windVecRef.current[0], windVecRef.current[1]);
+      if (U.shimmer) gl.uniform1f(U.shimmer, shimmerRef.current);
+      if (U.rainbow) gl.uniform1f(U.rainbow, rainbowRef.current);
+      if (U.halo) gl.uniform1f(U.halo, haloRef.current);
+      if (U.aurora) gl.uniform1f(U.aurora, auroraRef.current);
+      if (U.aerosolKind) gl.uniform1f(U.aerosolKind, aerosolKindRef.current);
+      if (U.visAlpha) gl.uniform1f(U.visAlpha, visAlphaRef.current);
       if (mouseState.power > 0.005) {
         const idleMs = performance.now() - mouseState.lastAt;
         if (idleMs > 90) mouseState.power = Math.max(0, mouseState.power - 0.032);

@@ -43,7 +43,18 @@ export function FooterBasin({
   showDemoFills = true,
   className = '',
 }: FooterBasinProps = {}) {
-  const { enabled, condition, power, season, frost, weather, commercialLicenseKey } = useAtmosphere();
+  const {
+    enabled,
+    condition,
+    power,
+    season,
+    frost,
+    weather,
+    effectiveTempF,
+    humidityPct,
+    registerBasinSink,
+    commercialLicenseKey,
+  } = useAtmosphere();
   const isDark = useIsDark();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<FooterBasinEngine | null>(null);
@@ -71,6 +82,7 @@ export function FooterBasin({
     const engine = new FooterBasinEngine(brandRef.current);
     engineRef.current = engine;
     engine.onHudChange((next) => setHud(next));
+    registerBasinSink((evt) => engine.receiveDeposit(evt));
 
     const syncSize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
@@ -143,6 +155,7 @@ export function FooterBasin({
     rafId = requestAnimationFrame(step);
 
     return () => {
+      registerBasinSink(null);
       if (rafId) cancelAnimationFrame(rafId);
       if (ro) ro.disconnect();
       window.removeEventListener('resize', syncSize);
@@ -151,12 +164,12 @@ export function FooterBasin({
       canvas.removeEventListener('pointerleave', onLeave);
       document.removeEventListener('visibilitychange', onVis);
     };
-  }, [height]);
+  }, [height, registerBasinSink]);
 
   useEffect(() => {
     const wind = frost.windMph || weather.windMph || 6;
-    engineRef.current?.setWeather(enabled, condition, power, season, wind);
-  }, [enabled, condition, power, season, frost.windMph, weather.windMph]);
+    engineRef.current?.setWeather(enabled, condition, power, season, wind, effectiveTempF, humidityPct);
+  }, [enabled, condition, power, season, frost.windMph, weather.windMph, effectiveTempF, humidityPct]);
 
   if (!enabled) return <AttributionFooter commercialLicenseKey={commercialLicenseKey} />;
 

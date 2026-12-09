@@ -30,6 +30,23 @@ import {
   CurlWindField,
   computePsychrometrics,
   computeHumidityAtmosphere,
+  computeAirProperties,
+  computeWetBulbC,
+  classifyPrecipPhase,
+  computeSurfaceRadiativeCooling,
+  computeEvaporationRate,
+  stepSnowpackEnergy,
+  raindropAxisRatio,
+  furmidgeCriticalRadiusMm,
+  computeThermalIndices,
+  computeConvectiveLightningRate,
+  logWindProfileFactor,
+  computeSolarPosition,
+  computeLunarPosition,
+  computePhysicalSkyPalette,
+  detectMeteorShower,
+  computeOpticalPhenomena,
+  FooterBasinEngine,
   evaluateMohrCoulombSlough,
   freshSnowDensityKgM3,
   heymsfieldWestbrookFallSpeedMs,
@@ -38,6 +55,7 @@ import {
   marshallPalmerLambda,
   raindropTerminalVelocityMs,
   selectCrystalHabitWeights,
+  getTimeSlot,
   getBrandIconSvg,
   computeCommercialLicenseSignature,
   verifyCommercialLicenseKey,
@@ -466,5 +484,170 @@ describe('surfacePhysics collider geometry', () => {
     const botShoulder = colliderBottomYAt(circleCol, 6);
     assert.ok(botCenter !== null && Math.abs(botCenter - 177.2) < 0.01);
     assert.equal(botShoulder, null);
+  });
+});
+
+describe('realistic atmospheric thermodynamics, ephemeris, optics, and basin coupling', () => {
+  it('computes solar/lunar ephemeris, sky scattering palette, meteor showers, and optical phenomena', () => {
+    // Solar noon in Seattle on summer solstice vs midnight
+    const noon = new Date('2026-06-21T20:15:00Z');
+    const midnight = new Date('2026-06-22T08:15:00Z');
+    const solNoon = computeSolarPosition(noon, 47.6062, -122.3321);
+    const solNight = computeSolarPosition(midnight, 47.6062, -122.3321);
+    assert.equal(solNoon.isDay, true);
+    assert.ok(solNoon.elevationDeg > 55);
+    assert.equal(solNight.isDay, false);
+    assert.ok(solNight.elevationDeg < -12);
+
+    assert.equal(getTimeSlot(noon, 47.6062, -122.3321), 'midday');
+    assert.equal(getTimeSlot(midnight, 47.6062, -122.3321), 'night');
+
+    const moon = computeLunarPosition(new Date('2026-12-08T04:00:00Z'), 47.6062, -122.3321);
+    assert.ok(moon.phaseFrac >= 0 && moon.phaseFrac < 1);
+    assert.ok(moon.illumination >= 0 && moon.illumination <= 1);
+
+    const clearDaySky = computePhysicalSkyPalette({ solarElevDeg: 45, rhPct: 45, cloudCoverPct: 10 });
+    const smokeSky = computePhysicalSkyPalette({ solarElevDeg: 25, rhPct: 35, cloudCoverPct: 15, isSmoke: true });
+    assert.ok(clearDaySky.zenithRgb[2] > clearDaySky.zenithRgb[0]);
+    assert.ok(smokeSky.horizonRgb[0] > smokeSky.horizonRgb[2]);
+
+    assert.equal(detectMeteorShower(new Date('2026-08-12T04:00:00Z'))?.id, 'perseids');
+    assert.equal(detectMeteorShower(new Date('2026-12-13T04:00:00Z'))?.id, 'geminids');
+    assert.equal(detectMeteorShower(new Date('2026-03-15T04:00:00Z')), null);
+
+    const rainbowOpt = computeOpticalPhenomena({
+      solarElevDeg: 20,
+      cloudCoverPct: 45,
+      isRaining: true,
+    });
+    assert.ok(rainbowOpt.rainbowStrength > 0.5);
+
+    const haloOpt = computeOpticalPhenomena({
+      solarElevDeg: 24,
+      cloudCoverPct: 30,
+      tempC: -15,
+      isFrost: true,
+    });
+    assert.ok(haloOpt.iceHaloStrength > 0.4);
+
+    const auroraOpt = computeOpticalPhenomena({
+      solarElevDeg: -18,
+      lat: 65,
+      cloudCoverPct: 15,
+      kpIndex: 6,
+      date: new Date('2026-12-13T06:00:00Z'),
+    });
+    assert.ok(auroraOpt.auroraStrength > 0.5);
+    assert.equal(auroraOpt.meteorShower?.id, 'geminids');
+  });
+
+  it('computes variable air density/viscosity, wet-bulb phase, Brunt radiative cooling, snowpack energy, and fluid indices', () => {
+    const seaLevel = computeAirProperties(15, 1013.25, 60);
+    const highAlt = computeAirProperties(15, 700, 60);
+    assert.ok(seaLevel.densityKgM3 > highAlt.densityKgM3);
+    assert.ok(raindropTerminalVelocityMs(3.0, 700, 15) > raindropTerminalVelocityMs(3.0, 1013.25, 15));
+
+    // Evaporative wet-bulb cooling yields snow above 32F in dry air
+    const dryCold = classifyPrecipPhase(34.5, 45);
+    assert.equal(dryCold.phase, 'snow');
+    assert.ok(computeWetBulbC(1.5, 45) < 0);
+
+    // Clear calm night radiates below air temp; overcast suppresses radiative cooling
+    const clearNight = computeSurfaceRadiativeCooling({ tempF: 38, rhPct: 78, cloudCoverPct: 5, windMph: 2, isDay: false });
+    const cloudyNight = computeSurfaceRadiativeCooling({ tempF: 38, rhPct: 78, cloudCoverPct: 95, windMph: 14, isDay: false });
+    assert.ok(clearNight.surfaceTempF < 38);
+    assert.ok(clearNight.radiativeCoolingF > cloudyNight.radiativeCoolingF);
+    assert.ok(clearNight.radiationFrostRisk > cloudyNight.radiationFrostRisk);
+
+    // Sub-freezing snowpack does not melt and refreezes LWC into crust that increases Mohr-Coulomb cohesion
+    const coldPack = stepSnowpackEnergy({
+      depthPx: 10,
+      lwc: 0.04,
+      densityKgM3: 150,
+      crustStrength: 0.1,
+      albedo: 0.84,
+      tempC: -6,
+      rhPct: 75,
+      windMph: 8,
+      dt: 0.1,
+    });
+    assert.equal(coldPack.meltPx, 0);
+    assert.ok(coldPack.nextLwc < 0.04);
+    assert.ok(coldPack.nextCrustStrength > 0.1);
+
+    const warmPack = stepSnowpackEnergy({
+      depthPx: 10,
+      lwc: 0.03,
+      densityKgM3: 180,
+      crustStrength: 0.3,
+      albedo: 0.72,
+      tempC: 6,
+      rhPct: 70,
+      windMph: 12,
+      shortwaveWm2: 500,
+      rainMmH: 4,
+      dt: 0.1,
+    });
+    assert.ok(warmPack.meltPx > 0);
+
+    const softSlab = evaluateMohrCoulombSlough({
+      depthPx: 10,
+      slopeRad: 0.5,
+      densityKgM3: 180,
+      lwc: 0.01,
+      sinterAgeSec: 6,
+      windMph: 8,
+      isOverhang: false,
+      crustStrength: 0,
+    });
+    const crustSlab = evaluateMohrCoulombSlough({
+      depthPx: 10,
+      slopeRad: 0.5,
+      densityKgM3: 180,
+      lwc: 0.01,
+      sinterAgeSec: 6,
+      windMph: 8,
+      isOverhang: false,
+      crustStrength: 0.9,
+    });
+    assert.ok(crustSlab.factorOfSafety > softSlab.factorOfSafety);
+
+    assert.ok(raindropAxisRatio(4.0) < raindropAxisRatio(0.8));
+    assert.ok(furmidgeCriticalRadiusMm(Math.PI / 2) > 1.0);
+    assert.ok(computeEvaporationRate(25, 25, 16, 650).dryingRatePerSec > computeEvaporationRate(5, 92, 2, 0).dryingRatePerSec);
+    assert.ok(computeThermalIndices(96, 65, 4, 800).heatIndexF > 105);
+    assert.ok(computeThermalIndices(15, 70, 22, 0).windChillF < 5);
+    assert.ok(computeConvectiveLightningRate(2500, 18, 0.8).flashRatePerMin > computeConvectiveLightningRate(150, 2, 0.2).flashRatePerMin);
+    assert.ok(logWindProfileFactor(0.95) > logWindProfileFactor(0.05));
+  });
+
+  it('derives live haze/smoke/dust and compound secondaryHazards and injects deposits into FooterBasinEngine', () => {
+    const smoke = deriveLiveWeatherAndPower(
+      { available: true, code: 0, tempF: 78, humidity: 32, pm25UgM3: 85, usAqi: 165, visibilityM: 3200, windMph: 10 },
+      null,
+    );
+    assert.equal(smoke.condition, 'haze');
+    assert.equal(smoke.aerosolRegime, 'wildfire_smoke');
+    assert.ok(smoke.secondaryHazards.includes('wildfire_smoke'));
+
+    const blizzard = deriveLiveWeatherAndPower(
+      { available: true, code: 75, tempF: 18, humidity: 88, snowfallCm: 2.5, windMph: 26, windGustsMph: 36, windDirectionDeg: 315 },
+      null,
+    );
+    assert.equal(blizzard.condition, 'snow');
+    assert.ok(blizzard.secondaryHazards.includes('blowing_snow'));
+    assert.ok(blizzard.secondaryHazards.includes('high_wind'));
+    assert.equal(blizzard.windDirectionDeg, 315);
+
+    const basin = new FooterBasinEngine();
+    basin.resize(600, 140);
+    basin.setWeather(true, 'rain', 2, 'spring', 8, 55, 75);
+    basin.clearInstantReducedMotion();
+    assert.equal(basin.getHudState().hasContent, false);
+    for (let i = 0; i < 360; i++) {
+      basin.receiveDeposit({ kind: 'rain', xNorm: ((i % 45) + 0.5) / 45, mass: 3.2, velocityY: 320, radius: 2 });
+    }
+    basin.step(0.05);
+    assert.equal(basin.getHudState().hasContent, true);
   });
 });
