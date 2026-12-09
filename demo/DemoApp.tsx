@@ -3,6 +3,7 @@ import {
   AtmosphereLayer,
   AtmosphereProvider,
   AtmosphereWebGL,
+  BASIN_FILL_LEVELS,
   CurlWindField,
   EVENT_CATALOG,
   FooterBasin,
@@ -133,6 +134,9 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
     setPowerOverride,
     setIntensityOverride,
     setHumidityOverride,
+    basinLevel,
+    setBasinLevel,
+    deviceMotionActive,
     setEventOverrides,
     setHolidayDisplay,
     toggleEventOverride,
@@ -271,6 +275,28 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
               >
                 Thaw Slough
               </button>
+            </div>
+
+            <p className="lab-section-label lab-mono">
+              Basin Height Before Clear{deviceMotionActive ? ' (Motion Active)' : ''}
+            </p>
+            <div style={{ display: 'flex', gap: 6, marginBottom: 14 }}>
+              {BASIN_FILL_LEVELS.map((lv) => {
+                const active = basinLevel === lv.id;
+                return (
+                  <button
+                    key={lv.id}
+                    type="button"
+                    data-wfx-ignore
+                    onClick={() => setBasinLevel(lv.id)}
+                    className={`lab-chip ${active ? 'lab-chip--on' : ''}`}
+                    style={{ flex: 1, padding: '6px 0' }}
+                    title={`${lv.label} (${lv.maxDepthPx}px)`}
+                  >
+                    {lv.shortLabel}
+                  </button>
+                );
+              })}
             </div>
 
             <p className="lab-section-label lab-mono">

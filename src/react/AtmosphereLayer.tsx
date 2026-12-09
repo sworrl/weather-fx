@@ -18,6 +18,7 @@ import {
   sampleRaindropDiameterMm,
   selectCrystalHabitWeights,
 } from '../core/atmosphericPhysics';
+import { BASIN_FILL_LEVELS } from '../core/footerBasinEngine';
 import { syncSensorFrostElements, type PowerLevel } from '../core/frostGenerator';
 import { CurlWindField } from '../core/spectralNoise';
 import {
@@ -989,6 +990,12 @@ export function AtmosphereLayer({
     badgeDismissed,
     dismissBadge,
     emitBasinDeposit,
+    basinLevel,
+    setBasinLevel,
+    getDeviceMotion,
+    deviceMotionActive,
+    deviceMotionPermission,
+    requestDeviceMotionPermission,
     commercialLicenseKey,
   } = useAtmosphere();
 
@@ -999,6 +1006,7 @@ export function AtmosphereLayer({
   const physicsRef = useRef<SurfacePhysicsEngine | null>(null);
   const telemetryCbRef = useRef(onTelemetry);
   const emitBasinRef = useRef(emitBasinDeposit);
+  const getMotionRef = useRef(getDeviceMotion);
   const solarRef = useRef(solar);
   const lunarRef = useRef(lunar);
   const opticsRef = useRef(optics);
@@ -1016,6 +1024,7 @@ export function AtmosphereLayer({
   }, [onTelemetry]);
   useEffect(() => {
     emitBasinRef.current = emitBasinDeposit;
+    getMotionRef.current = getDeviceMotion;
     solarRef.current = solar;
     lunarRef.current = lunar;
     opticsRef.current = optics;
@@ -1027,6 +1036,7 @@ export function AtmosphereLayer({
     secondaryHazardsRef.current = secondaryHazards;
   }, [
     emitBasinDeposit,
+    getDeviceMotion,
     solar,
     lunar,
     optics,
@@ -1514,6 +1524,9 @@ export function AtmosphereLayer({
       physics.syncBounds();
 
       const centerWind = windField.sample(W * 0.5, H * 0.5, timeSec, baseWindMph, power);
+      const motion = getMotionRef.current();
+      const motionActive = motion.active;
+      physics.setDeviceMotion(motion);
 
       const releasedLeaves: EjectedLeaf[] = [];
       physics.step(dt, condition, power, season, baseWindMph, releasedLeaves, {
@@ -1621,8 +1634,10 @@ export function AtmosphereLayer({
           const curl = windField.sample(f.x, f.y, timeSec, baseWindMph, power);
           const ablFactor = logWindProfileFactor(Math.max(0.04, 1 - f.y / Math.max(1, H)));
           const force = physics.applyAirForce(f, dt, 1.0);
-          f.y += (f.fallSpeedPx * (0.75 + f.depth * 0.45) + curl.vy * 0.22 * f.depth * ablFactor + force.dvy * 12) * dt;
-          f.x += (Math.sin(f.phase) * f.swayAmp * 0.55 + curl.vx * f.depth * ablFactor) * dt + force.dvx * dt * 16;
+          const motionSnowVx = motionActive ? motion.tiltX * 190 + motion.joltX * 280 : 0;
+          const motionSnowVy = motionActive ? motion.joltY * 140 : 0;
+          f.y += (f.fallSpeedPx * (0.75 + f.depth * 0.45) + curl.vy * 0.22 * f.depth * ablFactor + force.dvy * 12 + motionSnowVy) * dt;
+          f.x += (Math.sin(f.phase) * f.swayAmp * 0.55 + curl.vx * f.depth * ablFactor + motionSnowVx) * dt + force.dvx * dt * 16;
 
           if (isSnowing && physics.tryDepositSnowflake(f.x, f.y, f.r, power, f.iceBlue)) {
             f.y = -10 - Math.random() * 24;
@@ -1695,9 +1710,10 @@ export function AtmosphereLayer({
           const curl = windField.sample(d.x, d.y, timeSec, baseWindMph, power);
           if (isSolidPellet) d.vy += 980 * dt;
           const force = physics.applyAirForce(d, dt, 0.32);
-          const targetVx = d.baseVy * rainSkewBase + curl.vx * (0.45 + d.depth * 0.55) * ablFactor;
+          const motionRainVx = motionActive ? motion.tiltX * 210 + motion.joltX * 260 : 0;
+          const targetVx = d.baseVy * rainSkewBase + curl.vx * (0.45 + d.depth * 0.55) * ablFactor + motionRainVx;
           d.vx = d.vx * 0.88 + targetVx * 0.12 + force.dvx * 2.5;
-          d.y += d.vy * dt;
+          d.y += (d.vy + (motionActive ? motion.joltY * 140 : 0)) * dt;
           d.x += d.vx * dt;
           d.spin += dt * 4.5;
 
@@ -2021,8 +2037,13 @@ export function AtmosphereLayer({
           const col = physics.colliders[bd.colliderIdx % physics.colliders.length];
           if (!col || col.fixed) continue;
           bd.phase += dt * 1.4;
-          if (bd.creepSpeed > 0 && bd.r > bd.maxR * 0.85) {
-            bd.dripY += bd.creepSpeed * dt;
+          const motionRelease = motionActive && motion.shakeG > 0.6 && bd.r > bd.maxR * 0.55;
+          if ((bd.creepSpeed > 0 && bd.r > bd.maxR * 0.85) || motionRelease) {
+            const slideDown = motionActive ? Math.max(0.25, motion.tiltY) : 1;
+            bd.dripY += Math.max(14, bd.creepSpeed) * slideDown * dt;
+            if (motionActive && Math.abs(motion.tiltX) > 0.08) {
+              bd.xFrac = Math.max(0.06, Math.min(0.94, bd.xFrac + (motion.tiltX * 0.18 * dt)));
+            }
             if (bd.dripY > Math.min(36, col.height * 0.45)) {
               bd.dripY = 0;
               bd.r = bd.maxR * 0.45;
@@ -2362,6 +2383,34 @@ export function AtmosphereLayer({
                 >
                   Slough
                 </button>
+              </div>
+
+              <p className="wfx-studio-section">
+                Basin Height{deviceMotionActive ? ' · Motion Active' : ''}
+              </p>
+              <div className="wfx-studio-grid">
+                {BASIN_FILL_LEVELS.map((lv) => (
+                  <button
+                    key={lv.id}
+                    type="button"
+                    data-wfx-ignore
+                    onClick={() => setBasinLevel(lv.id)}
+                    className={`wfx-studio-chip wfx-studio-chip--power ${basinLevel === lv.id ? 'wfx-studio-chip--active' : ''}`}
+                    title={`Hold up to ${lv.maxDepthPx}px before plow/drain`}
+                  >
+                    {lv.shortLabel}
+                  </button>
+                ))}
+                {deviceMotionPermission === 'prompt' && (
+                  <button
+                    type="button"
+                    data-wfx-ignore
+                    onClick={() => void requestDeviceMotionPermission()}
+                    className="wfx-studio-chip"
+                  >
+                    Enable Motion
+                  </button>
+                )}
               </div>
 
               <p className="wfx-studio-section">Weather Condition</p>

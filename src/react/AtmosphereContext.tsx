@@ -56,6 +56,16 @@ import {
   type SpecialEventId,
   type SpecialEventInfo,
 } from '../core/specialEvents';
+import {
+  DEFAULT_MOTION_STATE,
+  DeviceMotionController,
+  type MotionPermissionState,
+  type MotionPhysicsState,
+} from '../core/deviceMotion';
+import {
+  isValidBasinFillLevel,
+  type BasinFillLevel,
+} from '../core/footerBasinEngine';
 import type { BasinDepositEvent } from '../core/surfacePhysics';
 import {
   classifyRarity,
@@ -144,6 +154,12 @@ export interface AtmosphereContextValue {
   dismissBadge: () => void;
   registerBasinSink: (sink: ((evt: BasinDepositEvent) => void) | null) => void;
   emitBasinDeposit: (evt: BasinDepositEvent) => void;
+  basinLevel: BasinFillLevel;
+  setBasinLevel: (next: BasinFillLevel) => void;
+  getDeviceMotion: () => MotionPhysicsState;
+  deviceMotionActive: boolean;
+  deviceMotionPermission: MotionPermissionState;
+  requestDeviceMotionPermission: () => Promise<MotionPermissionState>;
   demoMode: boolean;
   commercialLicenseKey?: string | undefined;
 }
@@ -164,6 +180,8 @@ export interface AtmosphereProviderProps {
   defaultPower?: PowerLevel | 'auto' | undefined;
   /** How active holidays render by default. Default: 'ephemeral'. */
   defaultHolidayDisplay?: HolidayDisplayMode | undefined;
+  /** Default footer basin fill height level before auto-clear triggers. Default: 'low'. */
+  defaultBasinLevel?: BasinFillLevel | undefined;
   /** Restrict automatic holiday calendar detection to specific categories (all enabled by default). */
   holidayCategories?: readonly HolidayCategory[] | undefined;
   /** Allow winter holidays to add trace frost when available & temp <= 48F. Default: false. */
@@ -249,6 +267,7 @@ function readQueryParams(): {
   optics: OpticsOverride | null;
   event: SpecialEventId[] | 'auto' | 'none' | null;
   holidayDisplay: HolidayDisplayMode | null;
+  basinLevel: BasinFillLevel | null;
   night: number | undefined;
   demo: boolean | null;
 } {
@@ -263,6 +282,7 @@ function readQueryParams(): {
       optics: null,
       event: null,
       holidayDisplay: null,
+      basinLevel: null,
       night: undefined,
       demo: null,
     };
@@ -299,6 +319,9 @@ function readQueryParams(): {
   const rawHolidayDisplay = sp.get('holidayDisplay')?.toLowerCase().trim() ?? sp.get('holiday')?.toLowerCase().trim();
   const holidayDisplay = isValidHolidayDisplayMode(rawHolidayDisplay) ? rawHolidayDisplay : null;
 
+  const rawBasin = (sp.get('wfxBasin') ?? sp.get('basin'))?.toLowerCase().trim();
+  const basinLevel = isValidBasinFillLevel(rawBasin) ? rawBasin : null;
+
   const rawDemo = (sp.get('wfxDemo') ?? sp.get('wfx_demo'))?.toLowerCase().trim();
   const demo = rawDemo === '1' || rawDemo === 'true'
     ? true
@@ -306,7 +329,7 @@ function readQueryParams(): {
       ? false
       : null;
 
-  return { wx, power, intensity, humidity, windDir, aerosol, optics, event, holidayDisplay, night, demo };
+  return { wx, power, intensity, humidity, windDir, aerosol, optics, event, holidayDisplay, basinLevel, night, demo };
 }
 
 export function AtmosphereProvider({
@@ -318,6 +341,7 @@ export function AtmosphereProvider({
   defaultWx = 'auto',
   defaultPower = 'auto',
   defaultHolidayDisplay = 'ephemeral',
+  defaultBasinLevel = 'low',
   holidayCategories,
   holidayWintryBoost = false,
   disableRemoteWeather = false,
@@ -334,6 +358,7 @@ export function AtmosphereProvider({
   const opticsPreviewKey = `${storagePrefix}-atmosphere-optics`;
   const eventPreviewKey = `${storagePrefix}-atmosphere-event`;
   const holidayDisplayKey = `${storagePrefix}-holiday-display`;
+  const basinLevelKey = `${storagePrefix}-basin-level`;
   const badgeDismissedKey = `${storagePrefix}-event-badge-dismissed`;
 
   const [now, setNow] = useState(() => new Date());
@@ -452,6 +477,59 @@ export function AtmosphereProvider({
   }, []);
   const emitBasinDeposit = useCallback((evt: BasinDepositEvent) => {
     basinSinkRef.current?.(evt);
+  }, []);
+  const [basinLevel, setBasinLevelState] = useState<BasinFillLevel>(() => {
+    const q = readQueryParams();
+    if (q.basinLevel) return q.basinLevel;
+    try {
+      const saved = localStorage.getItem(basinLevelKey);
+      if (isValidBasinFillLevel(saved)) return saved;
+    } catch {
+      /* ignore */
+    }
+    return isValidBasinFillLevel(defaultBasinLevel) ? defaultBasinLevel : 'low';
+  });
+  const setBasinLevel = useCallback(
+    (next: BasinFillLevel) => {
+      const clean = isValidBasinFillLevel(next) ? next : 'low';
+      setBasinLevelState(clean);
+      try {
+        localStorage.setItem(basinLevelKey, clean);
+      } catch {
+        /* ignore */
+      }
+    },
+    [basinLevelKey],
+  );
+  const motionControllerRef = useRef<DeviceMotionController | null>(null);
+  const [motionStatus, setMotionStatus] = useState<{ active: boolean; permission: MotionPermissionState }>({
+    active: DEFAULT_MOTION_STATE.active,
+    permission: DEFAULT_MOTION_STATE.permission,
+  });
+  useEffect(() => {
+    const ctrl = new DeviceMotionController();
+    motionControllerRef.current = ctrl;
+    ctrl.start();
+    const unsub = ctrl.subscribe((st) => {
+      setMotionStatus((prev) =>
+        prev.active === st.active && prev.permission === st.permission
+          ? prev
+          : { active: st.active, permission: st.permission },
+      );
+    });
+    return () => {
+      unsub();
+      ctrl.stop();
+      if (motionControllerRef.current === ctrl) {
+        motionControllerRef.current = null;
+      }
+    };
+  }, []);
+  const getDeviceMotion = useCallback((): MotionPhysicsState => {
+    return motionControllerRef.current?.getState() ?? DEFAULT_MOTION_STATE;
+  }, []);
+  const requestDeviceMotionPermission = useCallback(async (): Promise<MotionPermissionState> => {
+    return (await motionControllerRef.current?.requestPermission()) ?? 'unsupported';
   }, []);
   const [sloughSignal, setSloughSignal] = useState(0);
   const triggerSlough = useCallback(() => {
@@ -1207,6 +1285,12 @@ export function AtmosphereProvider({
       dismissBadge,
       registerBasinSink,
       emitBasinDeposit,
+      basinLevel,
+      setBasinLevel,
+      getDeviceMotion,
+      deviceMotionActive: motionStatus.active,
+      deviceMotionPermission: motionStatus.permission,
+      requestDeviceMotionPermission,
       demoMode,
       commercialLicenseKey,
     }),
@@ -1277,6 +1361,12 @@ export function AtmosphereProvider({
       dismissBadge,
       registerBasinSink,
       emitBasinDeposit,
+      basinLevel,
+      setBasinLevel,
+      getDeviceMotion,
+      motionStatus.active,
+      motionStatus.permission,
+      requestDeviceMotionPermission,
       demoMode,
       commercialLicenseKey,
     ],

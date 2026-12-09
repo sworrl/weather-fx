@@ -10,6 +10,7 @@ export * from './frostGenerator';
 export * from './weatherFetcher';
 export * from './seasonalTheme';
 export * from './surfacePhysics';
+export * from './deviceMotion';
 export * from './footerBasinEngine';
 export * from './updatePolicy';
 export * from './brandMark';

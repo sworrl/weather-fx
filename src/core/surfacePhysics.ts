@@ -8,6 +8,7 @@ import {
   stepSnowpackEnergy,
   type SloughMode,
 } from './atmosphericPhysics';
+import type { MotionPhysicsState } from './deviceMotion';
 import {
   applyElementFrostVariation,
   clearElementFrostVariation,
@@ -456,6 +457,11 @@ export class SurfacePhysicsEngine {
   public currentSnowDensityKgM3 = 110;
   private _averageWetness = 0;
   private thermalThawPulse = 0;
+  private motion: MotionPhysicsState | null = null;
+
+  public setDeviceMotion(motion: MotionPhysicsState | null): void {
+    this.motion = motion;
+  }
 
   public get averageWetness(): number {
     return this._averageWetness;
@@ -1024,6 +1030,9 @@ export class SurfacePhysicsEngine {
       }
 
       // Mohr-Coulomb snow / cornice shear failure & wind saltation sloughing
+      const motion = this.motion?.active ? this.motion : null;
+      const motionTiltRad = motion ? Math.asin(Math.min(0.95, Math.abs(motion.tiltX))) * 0.85 : 0;
+      const effectiveWindMph = windMph + (motion ? motion.shakeG * 18 : 0);
       if (col.kind !== 'header' && bins.length >= 6 && (st.sloughCooldown ?? 0) <= 0 && this.sloughChunks.length < 44) {
         let peakIdx = 0;
         let peakDepth = 0;
@@ -1034,7 +1043,7 @@ export class SurfacePhysicsEngine {
           const prevD = bins[i - 1] ?? 0;
           const nextD = bins[i + 1] ?? 0;
           const relX = (i + 0.5) * st.binWidth;
-          // Combine snow-height gradient + collider curved shoulder inclination
+          // Combine snow-height gradient + collider curved shoulder inclination + mobile tilt
           const shoulderTilt =
             col.kind === 'circle'
               ? Math.asin(Math.min(0.95, Math.abs(relX - col.radius) / Math.max(1, col.radius)))
@@ -1042,7 +1051,7 @@ export class SurfacePhysicsEngine {
                 ? 0.48
                 : 0.14;
           const gradSlope = Math.atan2(Math.max(Math.abs(d - prevD), Math.abs(d - nextD)), st.binWidth * 0.72);
-          const effectiveSlope = Math.min(Math.PI * 0.47, gradSlope * 0.62 + shoulderTilt);
+          const effectiveSlope = Math.min(Math.PI * 0.47, gradSlope * 0.62 + shoulderTilt + motionTiltRad);
           if (d * effectiveSlope > peakDepth * maxLocalSlopeRad) {
             peakDepth = d;
             peakIdx = i;
@@ -1058,7 +1067,7 @@ export class SurfacePhysicsEngine {
             densityKgM3: st.snowDensityKgM3 ?? baseRho,
             lwc: st.lwc ?? 0,
             sinterAgeSec: st.sinterAgeSec ?? 4,
-            windMph,
+            windMph: effectiveWindMph,
             isOverhang,
             crustStrength: st.crustStrength ?? 0,
           });
@@ -1313,16 +1322,22 @@ export class SurfacePhysicsEngine {
         const nearMouse =
           this.pointer.active && this.pointer.speed > 32 && Math.hypot(lx - this.pointer.x, ly - this.pointer.y) < 42;
         const gustLift = (windMph > 26 || (condition === 'wind' && power >= 3)) && Math.random() < dt * 0.32;
+        const motionLift =
+          this.motion?.active && (this.motion.shakeG > 0.75 || Math.abs(this.motion.tiltX) > 0.55) && Math.random() < dt * 1.4;
         const burstNear = this.pointer.bursts.some(
           (b) => b.age < 0.1 && Math.hypot(lx - b.x, ly - b.y) < 120,
         );
-        if (nearMouse || gustLift || burstNear || (condition !== 'wind' && season !== 'fall' && season !== 'spring')) {
+        if (nearMouse || gustLift || motionLift || burstNear || (condition !== 'wind' && season !== 'fall' && season !== 'spring')) {
           st.leaves.splice(l, 1);
-          if ((nearMouse || gustLift || burstNear) && releasedLeavesOut.length < 24) {
+          if ((nearMouse || gustLift || motionLift || burstNear) && releasedLeavesOut.length < 24) {
             releasedLeavesOut.push({
               x: lx,
               y: ly - 3,
-              vx: nearMouse ? this.pointer.vx * 0.35 + (Math.random() - 0.3) * 80 : 120 + windMph * 4,
+              vx: nearMouse
+                ? this.pointer.vx * 0.35 + (Math.random() - 0.3) * 80
+                : motionLift && this.motion
+                  ? this.motion.tiltX * 180 + this.motion.joltX * 260 + (Math.random() - 0.5) * 60
+                  : 120 + windMph * 4,
               vy: nearMouse ? Math.min(-45, this.pointer.vy * 0.25 - 45) : -35 - Math.random() * 40,
               r: lf.size,
               rot: lf.rot,
@@ -1337,10 +1352,15 @@ export class SurfacePhysicsEngine {
 
     this._averageWetness = wetnessCount > 0 ? Number((wetnessSum / wetnessCount).toFixed(3)) : 0;
 
+    const activeMotion = this.motion?.active ? this.motion : null;
+    const motionAx = activeMotion ? activeMotion.tiltX * 520 + activeMotion.joltX * 680 : 0;
+    const motionAy = activeMotion ? activeMotion.joltY * 220 : 0;
+
     for (let i = this.fallingDrops.length - 1; i >= 0; i--) {
       const f = this.fallingDrops[i]!;
       const prevY = f.y;
-      f.vy += 880 * dt;
+      f.vx += motionAx * dt;
+      f.vy += (880 + motionAy) * dt;
       f.x += f.vx * dt;
       f.y += f.vy * dt;
       f.alpha -= dt * 0.45;
@@ -1377,7 +1397,8 @@ export class SurfacePhysicsEngine {
     for (let i = this.iceShards.length - 1; i >= 0; i--) {
       const sh = this.iceShards[i]!;
       const prevY = sh.y;
-      sh.vy += 920 * dt;
+      sh.vx += motionAx * dt;
+      sh.vy += (920 + motionAy) * dt;
       sh.x += sh.vx * dt;
       sh.y += sh.vy * dt;
       sh.rot += sh.rotSpeed * dt;
@@ -1422,7 +1443,8 @@ export class SurfacePhysicsEngine {
     for (let i = this.sloughChunks.length - 1; i >= 0; i--) {
       const ch = this.sloughChunks[i]!;
       const prevY = ch.y;
-      ch.vy += 680 * dt;
+      ch.vx += motionAx * dt;
+      ch.vy += (680 + motionAy) * dt;
       ch.vx *= 0.992;
       ch.x += ch.vx * dt;
       ch.y += ch.vy * dt;

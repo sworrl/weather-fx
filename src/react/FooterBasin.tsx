@@ -2,8 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { useAtmosphere } from './AtmosphereContext';
 import { useIsDark } from './useIsDark';
 import {
+  BASIN_FILL_LEVELS,
   FooterBasinEngine,
+  getBasinFillPreset,
   type BasinBrandConfig,
+  type BasinFillLevel,
   type BasinHudState,
   type DemoFillKind,
 } from '../core/footerBasinEngine';
@@ -12,13 +15,21 @@ import { AttributionFooter } from './AttributionFooter';
 export interface FooterBasinProps {
   /** Custom rig paint scheme, side lettering, and clearing button labels. */
   brand?: BasinBrandConfig | undefined;
-  /** Basin height in CSS pixels. Default: 156. */
+  /** Compact inline bar reservation height in CSS pixels. Default: 156. */
   height?: number | undefined;
+  /** Controlled fill height level ('low' | 'mid' | 'high') before auto-clear/plow. */
+  fillLevel?: BasinFillLevel | undefined;
+  /** Fallback default fill level when not using context or controlled prop. Default: 'low'. */
+  defaultFillLevel?: BasinFillLevel | undefined;
+  /** Optional callback when the user switches fill level. */
+  onFillLevelChange?: ((next: BasinFillLevel) => void) | undefined;
+  /** Show subtle horizontal dashed target line across the basin. Defaults to demo mode. */
+  showLevelGuide?: boolean | undefined;
   /** Show interactive demo/admin basin bar even when dry, plus quick fill triggers. Default: false. */
   demo?: boolean | undefined;
   /** Show quick demo-fill buttons ('Pile Snow', 'Pool Rain', 'Freeze Ice', 'Drift Leaves'). Default: false. */
   showDemoFills?: boolean | undefined;
-  /** Automatically clear basin when full or near full at scroll bottom. Defaults to !demo. */
+  /** Automatically clear basin when full or near full at scroll bottom. Defaults to true. */
   autoClear?: boolean | undefined;
   /** Extra CSS class name on the basin container. */
   className?: string | undefined;
@@ -27,6 +38,8 @@ export interface FooterBasinProps {
 const INITIAL_HUD: BasinHudState = {
   mode: 'dry',
   fillPct: 0,
+  fillLevel: 'low',
+  targetDepthPx: 150,
   depthLabel: 'Basin Dry',
   buttonLabel: 'Dispatch Snowplow',
   clearing: false,
@@ -44,6 +57,10 @@ const DEMO_FILLS: { id: DemoFillKind; label: string }[] = [
 export function FooterBasin({
   brand,
   height = 156,
+  fillLevel,
+  defaultFillLevel,
+  onFillLevelChange,
+  showLevelGuide,
   demo,
   showDemoFills,
   autoClear,
@@ -59,6 +76,11 @@ export function FooterBasin({
     effectiveTempF,
     humidityPct,
     registerBasinSink,
+    basinLevel,
+    setBasinLevel,
+    getDeviceMotion,
+    deviceMotionPermission,
+    requestDeviceMotionPermission,
     demoMode,
     commercialLicenseKey,
   } = useAtmosphere();
@@ -67,14 +89,38 @@ export function FooterBasin({
   const engineRef = useRef<FooterBasinEngine | null>(null);
   const darkRef = useRef(isDark);
   const brandRef = useRef(brand);
+  const getMotionRef = useRef(getDeviceMotion);
   const isDemo = Boolean(demo ?? showDemoFills ?? demoMode);
-  const autoClearEnabled = enabled && (autoClear ?? !isDemo);
+  const activeLevel: BasinFillLevel = fillLevel ?? basinLevel ?? defaultFillLevel ?? 'low';
+  const preset = getBasinFillPreset(activeLevel);
+
+  const [viewportH, setViewportH] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerHeight || 900 : 900,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => setViewportH(window.innerHeight || 900);
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const canvasHeightPx = Math.max(
+    height,
+    Math.min(preset.canvasHeightPx, Math.max(200, Math.round(viewportH * 0.84))),
+  );
+  const effectiveTargetPx = Math.max(60, Math.min(preset.maxDepthPx, canvasHeightPx - 48));
+
+  const autoClearEnabled = enabled && (autoClear ?? true);
   const autoClearRef = useRef(autoClearEnabled);
   const [hud, setHud] = useState<BasinHudState>(INITIAL_HUD);
 
   useEffect(() => {
     darkRef.current = isDark;
   }, [isDark]);
+
+  useEffect(() => {
+    getMotionRef.current = getDeviceMotion;
+  }, [getDeviceMotion]);
 
   useEffect(() => {
     brandRef.current = brand;
@@ -118,26 +164,40 @@ export function FooterBasin({
       ro.observe(canvas);
     }
 
-    const toLocal = (e: PointerEvent) => {
-      const rect = canvas.getBoundingClientRect();
-      return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    const isInteractiveTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof Element)) return false;
+      return Boolean(target.closest('button, a, input, select, textarea, [data-wfx-ignore]'));
     };
+
     const onMove = (e: PointerEvent) => {
-      const { x, y } = toLocal(e);
-      if (x >= 0 && y >= 0 && y <= canvas.getBoundingClientRect().height + 16) {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      if (x >= 0 && x <= rect.width && y >= 0 && y <= rect.height + 16) {
         engine.onPointerMove(x, y);
+      } else {
+        engine.onPointerLeave();
       }
     };
     const onDown = (e: PointerEvent) => {
+      if (isInteractiveTarget(e.target)) return;
       const rect = canvas.getBoundingClientRect();
-      if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
+      if (
+        rect.width > 0 &&
+        rect.height > 0 &&
+        e.clientX >= rect.left &&
+        e.clientX <= rect.right &&
+        e.clientY >= rect.top &&
+        e.clientY <= rect.bottom
+      ) {
         engine.onPointerDown(e.clientX - rect.left, e.clientY - rect.top);
       }
     };
     const onLeave = () => engine.onPointerLeave();
-    canvas.addEventListener('pointermove', onMove, { passive: true });
-    canvas.addEventListener('pointerdown', onDown, { passive: true });
-    canvas.addEventListener('pointerleave', onLeave, { passive: true });
+    window.addEventListener('pointermove', onMove, { passive: true });
+    window.addEventListener('pointerdown', onDown, { passive: true });
+    window.addEventListener('pointerleave', onLeave, { passive: true });
 
     let rafId = 0;
     let lastT = 0;
@@ -148,6 +208,7 @@ export function FooterBasin({
       }
       const dt = Math.min(0.08, Math.max(0.004, (now - (lastT || now)) / 1000));
       lastT = now;
+      engine.setDeviceMotion(getMotionRef.current());
       engine.step(dt);
       engine.render(ctx, darkRef.current);
       rafId = requestAnimationFrame(step);
@@ -173,12 +234,19 @@ export function FooterBasin({
       if (rafId) cancelAnimationFrame(rafId);
       if (ro) ro.disconnect();
       window.removeEventListener('resize', syncSize);
-      canvas.removeEventListener('pointermove', onMove);
-      canvas.removeEventListener('pointerdown', onDown);
-      canvas.removeEventListener('pointerleave', onLeave);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('pointerleave', onLeave);
       document.removeEventListener('visibilitychange', onVis);
     };
   }, [enabled, height, registerBasinSink]);
+
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.setShowLevelGuide(showLevelGuide ?? isDemo);
+    engine.setFillLevel(activeLevel, effectiveTargetPx);
+  }, [activeLevel, effectiveTargetPx, showLevelGuide, isDemo]);
 
   useEffect(() => {
     const wind = frost.windMph || weather.windMph || 6;
@@ -214,13 +282,26 @@ export function FooterBasin({
 
   if (!enabled) return <AttributionFooter commercialLicenseKey={commercialLicenseKey} />;
 
+  const ensureMotionGesture = () => {
+    if (deviceMotionPermission === 'prompt') {
+      void requestDeviceMotionPermission();
+    }
+  };
+
   const handleClear = () => {
+    ensureMotionGesture();
     const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
     if (reduce) {
       engineRef.current?.clearInstantReducedMotion();
       return;
     }
     engineRef.current?.triggerClear();
+  };
+
+  const handleSelectLevel = (next: BasinFillLevel) => {
+    ensureMotionGesture();
+    if (onFillLevelChange) onFillLevelChange(next);
+    else setBasinLevel(next);
   };
 
   const showDemoFillBtns = Boolean((showDemoFills ?? demo ?? demoMode) && isDemo);
@@ -237,10 +318,16 @@ export function FooterBasin({
   return (
     <div
       data-wfx-footer-basin
+      data-wfx-basin-level={activeLevel}
       className={`wfx-basin ${className}`.trim()}
       style={{ height: basinVisible ? `${height}px` : '0px' }}
     >
-      <canvas ref={canvasRef} aria-hidden="true" className="wfx-basin-canvas" />
+      <canvas
+        ref={canvasRef}
+        aria-hidden="true"
+        className="wfx-basin-canvas"
+        style={{ height: basinVisible ? `${canvasHeightPx}px` : '0px' }}
+      />
 
       {showBar && (
         <div className="wfx-basin-bar">
@@ -270,6 +357,22 @@ export function FooterBasin({
               {hud.clearing ? 'Clearing...' : hud.buttonLabel}
             </button>
 
+            <div className="wfx-basin-levels" role="group" aria-label="Basin fill height before auto-clear">
+              <span className="wfx-basin-lvl-label">LVL</span>
+              {BASIN_FILL_LEVELS.map((lv) => (
+                <button
+                  key={lv.id}
+                  type="button"
+                  data-wfx-ignore
+                  onClick={() => handleSelectLevel(lv.id)}
+                  title={`Fill height before auto-plow/drain: ${lv.label} (${lv.maxDepthPx}px)`}
+                  className={`wfx-basin-lvl-btn ${activeLevel === lv.id ? 'wfx-basin-lvl-btn--active' : ''}`}
+                >
+                  {lv.shortLabel}
+                </button>
+              ))}
+            </div>
+
             {showDemoFillBtns && !hud.clearing && (
               <div className="wfx-basin-fills">
                 {DEMO_FILLS.map((d) => (
@@ -277,7 +380,10 @@ export function FooterBasin({
                     key={d.id}
                     type="button"
                     data-wfx-ignore
-                    onClick={() => engineRef.current?.triggerDemoFill(d.id)}
+                    onClick={() => {
+                      ensureMotionGesture();
+                      engineRef.current?.triggerDemoFill(d.id);
+                    }}
                     className={`wfx-basin-fill-btn ${
                       hud.mode === d.id && hud.hasContent ? 'wfx-basin-fill-btn--active' : ''
                     }`}

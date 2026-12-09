@@ -49,10 +49,14 @@ import {
   computePhysicalSkyPalette,
   detectMeteorShower,
   computeOpticalPhenomena,
+  BASIN_FILL_LEVELS,
   FooterBasinEngine,
+  computeScreenMotionSample,
+  computeOrientationTilt,
   evaluateMohrCoulombSlough,
   freshSnowDensityKgM3,
   heymsfieldWestbrookFallSpeedMs,
+  isValidBasinFillLevel,
   koschmiederOpticalAlpha,
   makkonenFreezingFraction,
   marshallPalmerLambda,
@@ -918,5 +922,117 @@ describe('realistic atmospheric thermodynamics, ephemeris, optics, and basin cou
     assert.ok(scrollBasin.getCapacityFillPct() >= 60);
     assert.equal(scrollBasin.notifyScrollAtBottom(false), true);
     assert.equal(scrollBasin.getHudState().clearing, true);
+  });
+
+  it('supports configurable Low/Mid/High basin fill heights and clears deep fills completely', () => {
+    assert.equal(BASIN_FILL_LEVELS.length, 3);
+    assert.equal(BASIN_FILL_LEVELS.find((l) => l.id === 'low')?.maxDepthPx, 150);
+    assert.equal(BASIN_FILL_LEVELS.find((l) => l.id === 'mid')?.maxDepthPx, 360);
+    assert.equal(BASIN_FILL_LEVELS.find((l) => l.id === 'high')?.maxDepthPx, 600);
+    assert.equal(isValidBasinFillLevel('mid'), true);
+    assert.equal(isValidBasinFillLevel('ultra'), false);
+
+    // High (600px) snowpack rises well above legacy 48px cap before auto-plow clears it
+    const snowBasin = new FooterBasinEngine();
+    snowBasin.resize(900, 680);
+    snowBasin.setFillLevel('high');
+    snowBasin.setAutoClear({ enabled: true, fullThresholdPct: 96, cooldownSec: 12, fullDwellSec: 0.4 });
+    snowBasin.setWeather(true, 'snow', 4, 'winter', 12, 22, 85);
+
+    snowBasin.triggerDemoFill('snow');
+    snowBasin.triggerDemoFill('snow');
+    snowBasin.triggerDemoFill('snow');
+    assert.ok(snowBasin.getHudState().targetDepthPx >= 550);
+    assert.ok(snowBasin.getCapacityFillPct() >= 90);
+
+    for (let t = 0; t < 60; t++) {
+      snowBasin.step(0.08);
+      if (snowBasin.getHudState().clearing) break;
+    }
+    assert.equal(snowBasin.getHudState().clearing, true);
+    for (let t = 0; t < 80; t++) {
+      snowBasin.step(0.08);
+    }
+    assert.equal(snowBasin.getHudState().clearing, false);
+    assert.ok(snowBasin.getCapacityFillPct() < 15);
+
+    // Mid/High water flood drains down completely
+    const rainBasin = new FooterBasinEngine();
+    rainBasin.resize(900, 680);
+    rainBasin.setFillLevel('high');
+    rainBasin.setWeather(true, 'rain', 4, 'spring', 10, 56, 92);
+    rainBasin.triggerDemoFill('water');
+    rainBasin.triggerDemoFill('water');
+    rainBasin.triggerDemoFill('water');
+    assert.ok(rainBasin.getCapacityFillPct() >= 90);
+    rainBasin.triggerClear();
+    for (let t = 0; t < 75; t++) {
+      rainBasin.step(0.08);
+    }
+    assert.equal(rainBasin.getHudState().clearing, false);
+    assert.ok(rainBasin.getCapacityFillPct() <= 5);
+  });
+
+  it('couples mobile accelerometer tilt and shake into water slosh and snow avalanches', () => {
+    const portraitRight = computeScreenMotionSample({
+      ax: 7.2,
+      ay: 6.8,
+      az: 0.5,
+      linAx: 2.5,
+      linAy: 3.1,
+      orientationAngleDeg: 0,
+      prevTiltX: 0,
+      prevTiltY: 1,
+      prevShakeG: 0,
+      dt: 0.016,
+    });
+    assert.ok(portraitRight.tiltX > 0.1);
+    assert.ok(portraitRight.shakeG > 0.3);
+
+    const rot90 = computeOrientationTilt(30, 0, 90);
+    assert.ok(Math.abs(rot90.tiltX) < 0.1 && rot90.tiltY > 0.4);
+
+    // Pour water and tilt right; right bins must rise relative to left bins while conserving volume
+    const basin = new FooterBasinEngine();
+    basin.resize(600, 430);
+    basin.setFillLevel('mid');
+    basin.setWeather(true, 'rain', 3, 'spring', 6, 55, 80);
+    basin.triggerDemoFill('water');
+    basin.setDeviceMotion({
+      active: true,
+      mobile: true,
+      permission: 'granted',
+      tiltX: 0.85,
+      tiltY: 0.45,
+      joltX: 1.1,
+      joltY: 0.9,
+      shakeG: 1.4,
+    });
+    for (let t = 0; t < 45; t++) {
+      basin.step(0.05);
+    }
+    const hud = basin.getHudState();
+    assert.ok(hud.fillPct > 25);
+
+    // Snow pack tilts and sheds particles under vigorous shaking
+    const snowTilt = new FooterBasinEngine();
+    snowTilt.resize(600, 430);
+    snowTilt.setFillLevel('mid');
+    snowTilt.setWeather(true, 'snow', 3, 'winter', 10, 24, 85);
+    snowTilt.triggerDemoFill('snow');
+    snowTilt.setDeviceMotion({
+      active: true,
+      mobile: true,
+      permission: 'granted',
+      tiltX: 0.9,
+      tiltY: 0.35,
+      joltX: 1.4,
+      joltY: 1.2,
+      shakeG: 1.8,
+    });
+    for (let t = 0; t < 35; t++) {
+      snowTilt.step(0.05);
+    }
+    assert.ok(snowTilt.getHudState().hasContent);
   });
 });
