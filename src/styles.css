@@ -368,7 +368,7 @@ html[data-wfx-event] [data-wfx-header]::after {
   position: fixed;
   bottom: 16px;
   left: 16px;
-  z-index: 36;
+  z-index: 46;
   font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
 }
 
@@ -433,8 +433,10 @@ html[data-wfx-event] [data-wfx-header]::after {
 
 .wfx-studio {
   margin-bottom: 10px;
-  width: 320px;
+  width: 340px;
   max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 96px);
+  overflow-y: auto;
   border-radius: 16px;
   border: 1px solid rgba(255, 255, 255, 0.16);
   background: rgba(15, 23, 20, 0.95);
@@ -535,6 +537,49 @@ html[data-wfx-event] [data-wfx-header]::after {
   background: rgba(251, 191, 36, 0.24);
   border-color: rgba(252, 211, 77, 0.62);
   color: #fef3c7;
+}
+
+.wfx-studio-basin-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 7px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.wfx-studio-cta {
+  border: 0;
+  border-radius: 9999px;
+  background: #38bdf8;
+  padding: 5px 11px;
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #06131f;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.wfx-studio-cta:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.wfx-studio-select {
+  margin-top: 5px;
+  width: 100%;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(9, 14, 12, 0.94);
+  padding: 5px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #e2e8f0;
+  cursor: pointer;
 }
 
 /* ==========================================================================

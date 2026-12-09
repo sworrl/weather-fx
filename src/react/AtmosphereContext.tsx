@@ -57,14 +57,22 @@ import {
   type SpecialEventInfo,
 } from '../core/specialEvents';
 import {
+  getClearingMethodById,
+  isValidClearingMethodId,
+  type ClearingMethodId,
+} from '../core/clearingCatalog';
+import {
   DEFAULT_MOTION_STATE,
   DeviceMotionController,
   type MotionPermissionState,
   type MotionPhysicsState,
 } from '../core/deviceMotion';
 import {
+  FooterBasinEngine,
   isValidBasinFillLevel,
   type BasinFillLevel,
+  type BasinHudState,
+  type DemoFillKind,
 } from '../core/footerBasinEngine';
 import type { BasinDepositEvent } from '../core/surfacePhysics';
 import {
@@ -156,6 +164,13 @@ export interface AtmosphereContextValue {
   emitBasinDeposit: (evt: BasinDepositEvent) => void;
   basinLevel: BasinFillLevel;
   setBasinLevel: (next: BasinFillLevel) => void;
+  basinHud: BasinHudState | null;
+  notifyBasinHud: (hud: BasinHudState | null) => void;
+  registerBasinEngine: (engine: FooterBasinEngine | null) => void;
+  basinClearingMethod: ClearingMethodId | 'auto';
+  setBasinClearingMethod: (next: ClearingMethodId | 'auto') => void;
+  dispatchBasinClear: (methodId?: ClearingMethodId) => void;
+  dispatchBasinFill: (kind: DemoFillKind) => void;
   getDeviceMotion: () => MotionPhysicsState;
   deviceMotionActive: boolean;
   deviceMotionPermission: MotionPermissionState;
@@ -359,6 +374,7 @@ export function AtmosphereProvider({
   const eventPreviewKey = `${storagePrefix}-atmosphere-event`;
   const holidayDisplayKey = `${storagePrefix}-holiday-display`;
   const basinLevelKey = `${storagePrefix}-basin-level`;
+  const basinMethodKey = `${storagePrefix}-basin-method`;
   const badgeDismissedKey = `${storagePrefix}-event-badge-dismissed`;
 
   const [now, setNow] = useState(() => new Date());
@@ -501,6 +517,50 @@ export function AtmosphereProvider({
     },
     [basinLevelKey],
   );
+  const basinEngineRef = useRef<FooterBasinEngine | null>(null);
+  const [basinHud, setBasinHud] = useState<BasinHudState | null>(null);
+  const [basinClearingMethod, setBasinClearingMethodState] = useState<ClearingMethodId | 'auto'>(() => {
+    try {
+      const saved = localStorage.getItem(basinMethodKey);
+      if (isValidClearingMethodId(saved)) return saved;
+    } catch {
+      /* ignore */
+    }
+    return 'auto';
+  });
+  const setBasinClearingMethod = useCallback(
+    (next: ClearingMethodId | 'auto') => {
+      const clean: ClearingMethodId | 'auto' = next === 'auto' ? 'auto' : isValidClearingMethodId(next) ? next : 'auto';
+      setBasinClearingMethodState(clean);
+      try {
+        if (clean === 'auto') localStorage.removeItem(basinMethodKey);
+        else localStorage.setItem(basinMethodKey, clean);
+      } catch {
+        /* ignore */
+      }
+      const eng = basinEngineRef.current;
+      if (eng) {
+        if (clean === 'auto') {
+          eng.setPreferredClearingMethod(eng.getHudState().mode, 'auto');
+        } else {
+          const spec = getClearingMethodById(clean);
+          if (spec) eng.setPreferredClearingMethod(spec.mode, spec.id);
+        }
+      }
+    },
+    [basinMethodKey],
+  );
+  const notifyBasinHud = useCallback((hud: BasinHudState | null) => {
+    setBasinHud(hud);
+  }, []);
+  const registerBasinEngine = useCallback((engine: FooterBasinEngine | null) => {
+    basinEngineRef.current = engine;
+    if (engine) {
+      setBasinHud(engine.getHudState());
+    } else {
+      setBasinHud(null);
+    }
+  }, []);
   const motionControllerRef = useRef<DeviceMotionController | null>(null);
   const [motionStatus, setMotionStatus] = useState<{ active: boolean; permission: MotionPermissionState }>({
     active: DEFAULT_MOTION_STATE.active,
@@ -530,6 +590,25 @@ export function AtmosphereProvider({
   }, []);
   const requestDeviceMotionPermission = useCallback(async (): Promise<MotionPermissionState> => {
     return (await motionControllerRef.current?.requestPermission()) ?? 'unsupported';
+  }, []);
+  const dispatchBasinClear = useCallback((methodId?: ClearingMethodId) => {
+    if (motionControllerRef.current && motionControllerRef.current.getState().permission === 'prompt') {
+      void motionControllerRef.current.requestPermission();
+    }
+    const eng = basinEngineRef.current;
+    if (!eng) return;
+    const reduce = typeof window !== 'undefined' && (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false);
+    if (reduce) {
+      eng.clearInstantReducedMotion();
+      return;
+    }
+    eng.triggerClear(methodId);
+  }, []);
+  const dispatchBasinFill = useCallback((kind: DemoFillKind) => {
+    if (motionControllerRef.current && motionControllerRef.current.getState().permission === 'prompt') {
+      void motionControllerRef.current.requestPermission();
+    }
+    basinEngineRef.current?.triggerDemoFill(kind);
   }, []);
   const [sloughSignal, setSloughSignal] = useState(0);
   const triggerSlough = useCallback(() => {
@@ -1287,6 +1366,13 @@ export function AtmosphereProvider({
       emitBasinDeposit,
       basinLevel,
       setBasinLevel,
+      basinHud,
+      notifyBasinHud,
+      registerBasinEngine,
+      basinClearingMethod,
+      setBasinClearingMethod,
+      dispatchBasinClear,
+      dispatchBasinFill,
       getDeviceMotion,
       deviceMotionActive: motionStatus.active,
       deviceMotionPermission: motionStatus.permission,
@@ -1363,6 +1449,13 @@ export function AtmosphereProvider({
       emitBasinDeposit,
       basinLevel,
       setBasinLevel,
+      basinHud,
+      notifyBasinHud,
+      registerBasinEngine,
+      basinClearingMethod,
+      setBasinClearingMethod,
+      dispatchBasinClear,
+      dispatchBasinFill,
       getDeviceMotion,
       motionStatus.active,
       motionStatus.permission,

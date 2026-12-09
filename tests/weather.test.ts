@@ -50,13 +50,16 @@ import {
   detectMeteorShower,
   computeOpticalPhenomena,
   BASIN_FILL_LEVELS,
+  CLEARING_METHODS,
   FooterBasinEngine,
   computeScreenMotionSample,
   computeOrientationTilt,
   evaluateMohrCoulombSlough,
   freshSnowDensityKgM3,
+  getClearingMethodsForMode,
   heymsfieldWestbrookFallSpeedMs,
   isValidBasinFillLevel,
+  pickLeafSpecies,
   koschmiederOpticalAlpha,
   makkonenFreezingFraction,
   marshallPalmerLambda,
@@ -626,9 +629,13 @@ describe('frostGenerator sensor thresholds & non-uniformity', () => {
     assert.ok(css.includes(':not(.fixed):not(.sticky):not(.absolute)'));
 
     const basinSrc = readFileSync(resolve(import.meta.dirname, '..', 'src', 'react', 'FooterBasin.tsx'), 'utf8');
+    const layerSrc = readFileSync(resolve(import.meta.dirname, '..', 'src', 'react', 'AtmosphereLayer.tsx'), 'utf8');
     assert.ok(!basinSrc.includes('showDemoFills = true'));
-    assert.ok(basinSrc.includes('const showBar = isDemo;'));
+    assert.ok(basinSrc.includes('showBasinBar = false'));
+    assert.ok(basinSrc.includes('const showBar = Boolean(showBasinBar);'));
     assert.ok(basinSrc.includes('notifyScrollAtBottom'));
+    assert.ok(layerSrc.includes('Boolean(demoMode || (enabled &&'));
+    assert.ok(layerSrc.includes('dispatchBasinClear') && layerSrc.includes('dispatchBasinFill'));
   });
 });
 
@@ -1034,5 +1041,52 @@ describe('realistic atmospheric thermodynamics, ephemeris, optics, and basin cou
       snowTilt.step(0.05);
     }
     assert.ok(snowTilt.getHudState().hasContent);
+  });
+
+  it('provides 10 clearing methods per mode (50 total), rotates without repeating, and clears cleanly', () => {
+    assert.equal(CLEARING_METHODS.length, 50);
+    const seenIds = new Set(CLEARING_METHODS.map((m) => m.id));
+    assert.equal(seenIds.size, 50);
+
+    const modes = ['snow', 'water', 'ice', 'leaves', 'mist'] as const;
+    for (const mode of modes) {
+      const methods = getClearingMethodsForMode(mode);
+      assert.equal(methods.length, 10, `${mode} should have 10 clearing methods`);
+
+      // Test both vehicle/first and non-vehicle/last methods for each mode
+      for (const spec of [methods[0]!, methods[4]!, methods[9]!]) {
+        const eng = new FooterBasinEngine();
+        eng.resize(800, 240);
+        eng.seedInitialFill(mode, 3);
+        eng.triggerClear(spec.id);
+        const midHud = eng.getHudState();
+        assert.equal(midHud.clearing, true);
+        assert.equal(midHud.activeMethodId, spec.id);
+
+        const totalSteps = Math.ceil((spec.durationSec + 0.4) / 0.08);
+        for (let i = 0; i < totalSteps; i++) {
+          eng.step(0.08);
+        }
+        assert.equal(eng.getHudState().clearing, false);
+        assert.equal(eng.getCapacityFillPct(), 0);
+      }
+    }
+
+    // Auto-rotation cycles sequentially without consecutive duplicates
+    const rotator = new FooterBasinEngine();
+    rotator.resize(800, 240);
+    const seenOrder: string[] = [];
+    for (let k = 0; k < 4; k++) {
+      rotator.seedInitialFill('snow', 2);
+      rotator.triggerClear();
+      seenOrder.push(rotator.getHudState().activeMethodId);
+      for (let t = 0; t < 80; t++) rotator.step(0.08);
+    }
+    assert.equal(new Set(seenOrder).size, 4);
+
+    // Botanical leaf species selection covers maple/oak/birch/ginkgo/elm and spring petals
+    assert.equal(pickLeafSpecies(0, false), 'maple');
+    assert.equal(pickLeafSpecies(1, false), 'oak');
+    assert.equal(pickLeafSpecies(0, true), 'sakura');
   });
 });

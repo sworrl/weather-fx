@@ -175,7 +175,7 @@ try {
       waitMs: 900,
       afterLoad: `
         window.scrollTo(0, document.documentElement.scrollHeight);
-        document.querySelector('[data-wfx-basin-clear]')?.click();
+        globalThis.__WFX_BASIN_ENGINE__?.triggerClear('snow_mack_granite_plow');
       `,
       afterLoadWaitMs: 1950,
     },
@@ -185,9 +185,31 @@ try {
       waitMs: 1100,
       afterLoad: `
         window.scrollTo(0, document.documentElement.scrollHeight);
-        document.querySelector('[data-wfx-basin-clear]')?.click();
+        globalThis.__WFX_BASIN_ENGINE__?.triggerClear('water_vactor_2100i');
       `,
-      afterLoadWaitMs: 1150,
+      afterLoadWaitMs: 1850,
+    },
+    {
+      file: 'footer-leaves-sweeper.png',
+      url: `http://localhost:${PORT}/?wx=wind&power=3&event=none`,
+      waitMs: 900,
+      afterLoad: `
+        window.scrollTo(0, document.documentElement.scrollHeight);
+        globalThis.__WFX_BASIN_ENGINE__?.triggerDemoFill('leaves');
+        globalThis.__WFX_BASIN_ENGINE__?.triggerDemoFill('leaves');
+        globalThis.__WFX_BASIN_ENGINE__?.triggerClear('leaves_elgin_pelican');
+      `,
+      afterLoadWaitMs: 1850,
+    },
+    {
+      file: 'demo-studio-modal.png',
+      url: `http://localhost:${PORT}/?wx=snow&power=3&event=none`,
+      waitMs: 900,
+      afterLoad: `
+        window.scrollTo(0, document.documentElement.scrollHeight);
+        document.querySelector('.wfx-badge-btn')?.click();
+      `,
+      afterLoadWaitMs: 450,
     },
   ];
 

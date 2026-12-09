@@ -1,21 +1,32 @@
 import { computeEvaporationRate, fahrenheitToCelsius } from './atmosphericPhysics';
+import {
+  getClearingMethodById,
+  getClearingMethodsForMode,
+  type ClearableBasinMode,
+  type ClearingMethodCategory,
+  type ClearingMethodId,
+  type ClearingMethodSpec,
+} from './clearingCatalog';
+import { renderClearingEffect } from './clearingVehicles';
 import type { MotionPhysicsState } from './deviceMotion';
 import type { PowerLevel } from './frostGenerator';
+import { drawBotanicalLeaf, pickLeafSpecies, renderLeafMound, type LeafSpecies } from './leafRenderer';
 import type { Season } from './seasonalTheme';
 import { generateTurbulenceSeries1D } from './spectralNoise';
 import type { BasinDepositEvent } from './surfacePhysics';
 import type { WeatherCondition } from './weatherCatalog';
 
 /**
- * Physically simulated footer precipitation basin with 4 multi-stage
- * user-triggerable clearing rigs.
+ * Physically simulated footer precipitation basin with 50 selectable clearing
+ * methods (10 per clearable mode) including photorealistic municipal vehicles,
+ * industrial machinery, fixed infrastructure, thermal, and natural events.
  *
  * All simulation arrays allocate zero React state during animation frames;
  * HUD telemetry notifies subscribers only when quantized labels change.
  */
 
 export type BasinMode = 'snow' | 'water' | 'ice' | 'leaves' | 'mist' | 'dry';
-export type DemoFillKind = 'snow' | 'water' | 'ice' | 'leaves';
+export type DemoFillKind = 'snow' | 'water' | 'ice' | 'leaves' | 'mist';
 export type BasinFillLevel = 'low' | 'mid' | 'high';
 
 export interface BasinFillPreset {
@@ -63,6 +74,10 @@ export interface BasinHudState {
   clearing: boolean;
   stageLabel: string;
   hasContent: boolean;
+  activeMethodId: ClearingMethodId;
+  activeMethodName: string;
+  activeMethodModel: string;
+  activeMethodCategory: ClearingMethodCategory;
 }
 
 export interface BasinAutoClearConfig {
@@ -103,6 +118,9 @@ interface BasinLeaf {
   r: number;
   rot: number;
   rotSpeed: number;
+  pitch: number;
+  pitchSpeed: number;
+  species: LeafSpecies;
   colorIdx: number;
   isPetal: boolean;
   settled: boolean;
@@ -184,11 +202,21 @@ export class FooterBasinEngine {
 
   private clearing = false;
   private clearMode: BasinMode = 'snow';
+  private activeMethodId: ClearingMethodId = 'snow_mack_granite_plow';
+  private preferredMethods: Partial<Record<ClearableBasinMode, ClearingMethodId | 'auto'>> = {};
+  private methodCycleIndex: Record<ClearableBasinMode, number> = {
+    snow: 0,
+    water: 0,
+    ice: 0,
+    leaves: 0,
+    mist: 0,
+  };
   private clearElapsed = 0;
   private clearDuration = 4.8;
   private clearStartMaxDepth = 0;
   private clearedGlowTimer = 0;
   private drainLedsGreen = 0;
+  private lastIsDark = true;
 
   private fillLevel: BasinFillLevel = 'low';
   private customMaxDepthPx: number | null = null;
@@ -546,16 +574,21 @@ export class FooterBasinEngine {
       const maxLeaves = Math.min(360, Math.round(96 + targetPx * 0.35));
       if (this.leaves.length < maxLeaves) {
         const pileH = this.leafBins[bin] ?? 4;
+        const isPetal = Boolean(evt.isPetal);
+        const seedIdx = Math.floor(x + (evt.colorIdx ?? 0) * 17 + this.leaves.length);
         this.leaves.push({
           x,
           y: Math.max(10, H - 4 - Math.random() * Math.max(8, pileH)),
           vx: 0,
           vy: 0,
-          r: Math.max(2.6, Math.min(5.2, evt.radius ?? 3.6)),
-          rot: (Math.random() - 0.5) * 1.6,
+          r: Math.max(3.8, Math.min(6.4, (evt.radius ?? 3.8) * 1.25)),
+          rot: (Math.random() - 0.5) * 2.2,
           rotSpeed: 0,
-          colorIdx: evt.colorIdx ?? 0,
-          isPetal: Boolean(evt.isPetal),
+          pitch: 0.25 + Math.random() * 0.5,
+          pitchSpeed: 0,
+          species: pickLeafSpecies(seedIdx, isPetal),
+          colorIdx: evt.colorIdx ?? (seedIdx % 5),
+          isPetal,
           settled: true,
         });
       }
@@ -645,10 +678,13 @@ export class FooterBasinEngine {
           y: Math.max(10, Y - 4 - Math.random() * Math.max(12, colH)),
           vx: 0,
           vy: 0,
-          r: 3.4 + Math.random() * 2.8,
-          rot: (Math.random() - 0.5) * 2.2,
+          r: 4.2 + Math.random() * 2.8,
+          rot: (Math.random() - 0.5) * 2.6,
           rotSpeed: 0,
-          colorIdx: idx % 3,
+          pitch: 0.2 + Math.random() * 0.55,
+          pitchSpeed: 0,
+          species: pickLeafSpecies(idx, isPetal),
+          colorIdx: idx % 5,
           isPetal,
           settled: true,
         };
@@ -712,30 +748,86 @@ export class FooterBasinEngine {
           y: Math.max(10, Y - 4 - Math.random() * pile),
           vx: (Math.random() - 0.5) * 40,
           vy: 0,
-          r: 3.4 + Math.random() * 2.8,
-          rot: (Math.random() - 0.5) * 2.2,
+          r: 4.2 + Math.random() * 2.8,
+          rot: (Math.random() - 0.5) * 2.6,
           rotSpeed: 0,
-          colorIdx: k % 3,
+          pitch: 0.25 + Math.random() * 0.5,
+          pitchSpeed: 0,
+          species: pickLeafSpecies(k + this.leaves.length, isPetal),
+          colorIdx: k % 5,
           isPetal,
           settled: true,
         });
+      }
+    } else if (kind === 'mist') {
+      for (let i = 0; i < this.binsCount; i++) {
+        this.mistDensity[i] = Math.min(1, (this.mistDensity[i] ?? 0.45) + 0.35);
       }
     }
     this.emitHud(true);
   }
 
-  public triggerClear(): void {
+  public setPreferredClearingMethod(mode: ClearableBasinMode | 'dry', methodId: ClearingMethodId | 'auto'): void {
+    const clearable: ClearableBasinMode = mode === 'dry' ? 'snow' : mode;
+    this.preferredMethods[clearable] = methodId;
+    this.emitHud(true);
+  }
+
+  public getPreferredClearingMethod(mode: ClearableBasinMode | 'dry'): ClearingMethodId | 'auto' {
+    const clearable: ClearableBasinMode = mode === 'dry' ? 'snow' : mode;
+    return this.preferredMethods[clearable] ?? 'auto';
+  }
+
+  private resolveMethodSpec(mode: BasinMode, explicitId?: ClearingMethodId): ClearingMethodSpec {
+    const explicit = explicitId ? getClearingMethodById(explicitId) : undefined;
+    if (explicit) return explicit;
+    const clearable: ClearableBasinMode = mode === 'dry' ? 'snow' : mode;
+    const pref = this.preferredMethods[clearable];
+    if (pref && pref !== 'auto') {
+      const prefSpec = getClearingMethodById(pref);
+      if (prefSpec && prefSpec.mode === clearable) return prefSpec;
+    }
+    const list = getClearingMethodsForMode(clearable);
+    const idx = this.methodCycleIndex[clearable] % list.length;
+    return list[idx]!;
+  }
+
+  public triggerClear(methodId?: ClearingMethodId): void {
     if (this.clearing) return;
+    const explicit = methodId ? getClearingMethodById(methodId) : undefined;
     let mode = this.effectiveMode();
+    if (explicit && (!this.hasAccumulatedContent() || mode === 'dry')) {
+      mode = explicit.mode;
+    }
     if (!this.hasAccumulatedContent()) {
       if (mode === 'dry') mode = 'snow';
       this.seedInitialFill(mode, Math.max(2, this.power) as PowerLevel);
     }
-    this.clearMode = mode === 'dry' ? 'snow' : mode;
+    const targetMode: ClearableBasinMode = mode === 'dry' ? 'snow' : mode;
+    const spec = this.resolveMethodSpec(targetMode, explicit?.id);
+    if (explicit && explicit.mode !== targetMode) {
+      this.snowBins.fill(0);
+      this.waterH.fill(0);
+      this.waterV.fill(0);
+      this.iceBins.fill(0);
+      this.leafBins.fill(0);
+      this.mistDensity.fill(0);
+      this.leaves = [];
+      this.iceStones = [];
+      this.iceCracks = [];
+      this.seedInitialFill(spec.mode, Math.max(2, this.power) as PowerLevel);
+    }
+    if (!explicit && (this.preferredMethods[targetMode] ?? 'auto') === 'auto') {
+      const list = getClearingMethodsForMode(targetMode);
+      this.methodCycleIndex[targetMode] = (this.methodCycleIndex[targetMode] + 1) % list.length;
+    }
+
+    this.clearMode = spec.mode;
+    this.activeMethodId = spec.id;
     this.clearStartMaxDepth = Math.max(28, this.getMaxActiveDepthPx(), this.getModeTargetPx(this.clearMode) * 0.5);
     this.clearing = true;
     this.clearElapsed = 0;
-    this.clearDuration = this.clearMode === 'water' || this.clearMode === 'leaves' || this.clearMode === 'mist' ? 4.6 : 5.0;
+    this.clearDuration = spec.durationSec;
     this.drainLedsGreen = 0;
     this.emitHud(true);
   }
@@ -960,26 +1052,18 @@ export class FooterBasinEngine {
       depthLabel = avg > 0.08 ? 'Surface Fog Bank' : 'Surface Air Clear';
     }
 
+    const activeOrPreviewSpec = this.clearing
+      ? (getClearingMethodById(this.activeMethodId) ?? this.resolveMethodSpec(mode))
+      : this.resolveMethodSpec(mode);
+
     const labels = this.brand.clearButtonLabels;
-    let buttonLabel = labels[mode] ?? 'Dispatch Snowplow';
-    if (!labels[mode]) {
-      if (mode === 'water') buttonLabel = 'Open Storm Drains';
-      else if (mode === 'ice') buttonLabel = 'Run Thermal De-Icer';
-      else if (mode === 'leaves' || mode === 'mist') buttonLabel = 'Run Turbine Sweeper';
-    }
+    const buttonLabel = labels[mode] ?? activeOrPreviewSpec.buttonLabel;
 
     let stageLabel = '';
     if (this.clearing) {
-      const p = this.clearElapsed;
-      if (this.clearMode === 'snow') {
-        stageLabel = p < 0.6 ? 'WARMING PLOW RIG' : p < 4.2 ? 'PLOW BLADE ENGAGED' : 'LANE CLEARED & SALTED';
-      } else if (this.clearMode === 'water') {
-        stageLabel = p < 0.7 ? 'UNLOCKING SUMP GRATES' : p < 3.7 ? 'VORTEX DRAINS OPEN' : 'BASIN DRY & LOCKED';
-      } else if (this.clearMode === 'ice') {
-        stageLabel = p < 0.8 ? 'ENGAGING ICE BREAKER' : p < 4.1 ? 'SHATTERING GLAZE & STEAM MELT' : 'SURFACE DRY & CLEAR';
-      } else {
-        stageLabel = p < 0.6 ? 'SPOOLING TURBINE 2400 RPM' : p < 3.8 ? 'AIR CURTAIN SWEEP' : 'SURFACE CLEAR';
-      }
+      const frac = this.clearElapsed / Math.max(0.1, this.clearDuration);
+      const stageIdx = frac < 0.18 ? 0 : frac < 0.85 ? 1 : 2;
+      stageLabel = `${activeOrPreviewSpec.shortLabel.toUpperCase()} · ${activeOrPreviewSpec.stages[stageIdx]!.toUpperCase()}`;
     }
 
     return {
@@ -992,13 +1076,17 @@ export class FooterBasinEngine {
       clearing: this.clearing,
       stageLabel,
       hasContent,
+      activeMethodId: activeOrPreviewSpec.id,
+      activeMethodName: activeOrPreviewSpec.name,
+      activeMethodModel: activeOrPreviewSpec.modelName,
+      activeMethodCategory: activeOrPreviewSpec.category,
     };
   }
 
   private emitHud(force = false): void {
     if (!this.hudCallback) return;
     const st = this.getHudState();
-    const key = `${st.mode}|${st.fillPct}|${st.fillLevel}|${st.targetDepthPx}|${st.clearing}|${st.stageLabel}|${st.hasContent}|${st.buttonLabel}`;
+    const key = `${st.mode}|${st.fillPct}|${st.fillLevel}|${st.targetDepthPx}|${st.clearing}|${st.stageLabel}|${st.hasContent}|${st.buttonLabel}|${st.activeMethodId}`;
     if (force || key !== this.lastHudKey) {
       this.lastHudKey = key;
       this.hudCallback(st);
@@ -1069,16 +1157,21 @@ export class FooterBasinEngine {
         }
         const maxLeaves = Math.min(340, Math.round(48 + this.power * 18 + maxLeavesH * 0.35));
         if (this.leaves.length < maxLeaves && Math.random() < dt * (4 + this.power * 3.5)) {
+          const isPetal = this.season === 'spring';
+          const seed = this.leaves.length + Math.floor(performance.now());
           this.leaves.push({
             x: -10,
             y: Math.random() * Math.max(40, this.height * 0.55),
             vx: 90 + this.power * 40,
             vy: 35 + Math.random() * 40,
-            r: 3.4 + Math.random() * 2.4,
+            r: 4.2 + Math.random() * 2.8,
             rot: Math.random() * Math.PI * 2,
             rotSpeed: (Math.random() - 0.5) * 6,
-            colorIdx: Math.floor(Math.random() * 3),
-            isPetal: this.season === 'spring',
+            pitch: 0.25 + Math.random() * 0.5,
+            pitchSpeed: (Math.random() - 0.5) * 7,
+            species: pickLeafSpecies(seed, isPetal),
+            colorIdx: Math.floor(Math.random() * 5),
+            isPetal,
             settled: false,
           });
         }
@@ -1234,6 +1327,7 @@ export class FooterBasinEngine {
               lf.vx = tiltForce * 220 + jx * 340 + (Math.random() - 0.5) * 90;
               lf.vy = -50 - shake * 75 - Math.random() * 45;
               lf.rotSpeed = (Math.random() - 0.5) * 10;
+              lf.pitchSpeed = (Math.random() - 0.5) * 11;
             }
           }
         }
@@ -1262,11 +1356,12 @@ export class FooterBasinEngine {
         lf.x += lf.vx * dt;
         lf.y += lf.vy * dt;
         lf.rot += lf.rotSpeed * dt;
+        lf.pitch += (lf.pitchSpeed || 3.4) * dt;
         const bin = Math.min(this.binsCount - 1, Math.max(0, Math.floor(lf.x / BIN_W)));
         const pileH = this.leafBins[bin] ?? 0;
         const settleFloor = Math.max(12, this.height - Math.max(6, pileH * (0.35 + Math.random() * 0.65)));
         if (lf.y >= settleFloor && lf.vy > 0) {
-          if (lf.x > this.width + 20 || lf.x < -30) {
+          if (lf.x > this.width + 20 || lf.x < -30 || (this.clearing && this.clearMode === 'leaves')) {
             this.leaves.splice(i, 1);
             continue;
           }
@@ -1274,8 +1369,9 @@ export class FooterBasinEngine {
           lf.vx = 0;
           lf.vy = 0;
           lf.rotSpeed = 0;
+          lf.pitchSpeed = 0;
           lf.settled = true;
-        } else if (lf.x > this.width + 60) {
+        } else if (lf.x > this.width + 60 || lf.y < -40) {
           this.leaves.splice(i, 1);
         }
       }
@@ -1285,6 +1381,20 @@ export class FooterBasinEngine {
       this.clearElapsed += dt;
       this.stepClearingAnimation(dt);
       if (this.clearElapsed >= this.clearDuration) {
+        if (this.clearMode === 'snow') this.snowBins.fill(0);
+        else if (this.clearMode === 'water') {
+          this.waterH.fill(0);
+          this.waterV.fill(0);
+        } else if (this.clearMode === 'ice') {
+          this.iceBins.fill(0);
+          this.iceStones = [];
+          this.iceCracks = [];
+        } else if (this.clearMode === 'leaves') {
+          this.leafBins.fill(0);
+          this.leaves = [];
+        } else if (this.clearMode === 'mist') {
+          this.mistDensity.fill(0);
+        }
         this.clearing = false;
         this.manualOverrideMode = null;
         this.clearedGlowTimer = 2.0;
@@ -1353,11 +1463,39 @@ export class FooterBasinEngine {
 
   private stepClearingAnimation(dt: number): void {
     const e = this.clearElapsed;
+    const dur = Math.max(0.5, this.clearDuration);
+    const midStart = dur * 0.12;
+    const midEnd = dur * 0.88;
     const W = this.width;
     const H = this.height;
+    const id = this.activeMethodId;
 
     if (this.clearMode === 'snow') {
-      if (e >= 0.15 && e <= 0.6 && Math.random() < 0.45 && this.particles.length < 260) {
+      if (id === 'snow_hydronic_melt' || id === 'snow_solar_thaw' || id === 'snow_chinook_foehn') {
+        const meltRate = dt * Math.max(38, this.clearStartMaxDepth * 0.42);
+        for (let i = 0; i < this.binsCount; i++) {
+          this.snowBins[i] = Math.max(0, (this.snowBins[i] ?? 0) - meltRate);
+        }
+        if (Math.random() < 0.72 && this.particles.length < 260) {
+          const rx = Math.random() * W;
+          this.particles.push({
+            x: rx,
+            y: H - Math.min(H * 0.6, this.clearStartMaxDepth * 0.4),
+            vx: id === 'snow_chinook_foehn' ? 130 + Math.random() * 90 : (Math.random() - 0.5) * 24,
+            vy: id === 'snow_chinook_foehn' ? -(20 + Math.random() * 35) : -(32 + Math.random() * 28),
+            r: id === 'snow_chinook_foehn' ? 1.8 + Math.random() * 2 : 4 + Math.random() * 4,
+            age: 0,
+            maxAge: 0.9,
+            kind: id === 'snow_chinook_foehn' ? 'snow' : 'steam',
+            rot: 0,
+            rotSpeed: 0,
+            iceBlue: id === 'snow_chinook_foehn',
+          });
+        }
+        return;
+      }
+
+      if (e >= 0.15 && e <= midStart && Math.random() < 0.45 && this.particles.length < 260) {
         this.particles.push({
           x: 18,
           y: H - 62,
@@ -1372,9 +1510,9 @@ export class FooterBasinEngine {
           iceBlue: false,
         });
       }
-      if (e >= 0.6 && e <= 4.35) {
-        const truckX = this.getRigX(0.6, 4.35);
-        const bladeFrontX = truckX + 124;
+      if (e >= midStart && e <= midEnd) {
+        const truckX = this.getRigX(midStart, midEnd);
+        const bladeFrontX = truckX + 128;
         const binCutEnd = Math.min(this.binsCount - 1, Math.floor(bladeFrontX / BIN_W));
         const binCutStart = Math.max(0, binCutEnd - 6);
         let displaced = 0;
@@ -1388,27 +1526,35 @@ export class FooterBasinEngine {
             this.snowBins[i] = 0;
           }
         }
-        for (let k = 1; k <= 4; k++) {
-          const idx = binCutEnd + k;
-          if (idx < this.binsCount && displaced > 0.5) {
-            const waveCap = Math.min(Math.max(48, H - 12), this.getModeTargetPx('snow') * 1.12);
-            this.snowBins[idx] = Math.min(waveCap, (this.snowBins[idx] ?? 0) + displaced * (0.045 / k));
+        const isMelter = id === 'snow_trecan_melter';
+        const isBlower = id === 'snow_oshkosh_h_blower';
+        if (!isMelter && !isBlower) {
+          for (let k = 1; k <= 4; k++) {
+            const idx = binCutEnd + k;
+            if (idx < this.binsCount && displaced > 0.5) {
+              const waveCap = Math.min(Math.max(48, H - 12), this.getModeTargetPx('snow') * 1.12);
+              this.snowBins[idx] = Math.min(waveCap, (this.snowBins[idx] ?? 0) + displaced * (0.045 / k));
+            }
           }
         }
-        const burstN = displaced > 1 ? 6 : 2;
+        const burstN = isBlower ? 9 : displaced > 1 ? 6 : 2;
         if (bladeFrontX > 0 && bladeFrontX < W + 40) {
           const plumeSpan = Math.max(24, Math.min(H * 0.65, displaced * 0.45));
           for (let k = 0; k < burstN; k++) {
             if (this.particles.length < 320) {
               this.particles.push({
                 x: bladeFrontX - Math.random() * 12,
-                y: H - 10 - Math.random() * plumeSpan,
-                vx: 95 + Math.random() * 125,
-                vy: -(95 + Math.random() * 135 + Math.min(90, displaced * 0.65)),
-                r: 1.6 + Math.random() * 2.5,
+                y: isMelter ? H - 24 : isBlower ? H - 62 : H - 10 - Math.random() * plumeSpan,
+                vx: isBlower ? 155 + Math.random() * 140 : isMelter ? (Math.random() - 0.5) * 40 : 95 + Math.random() * 125,
+                vy: isBlower
+                  ? -(185 + Math.random() * 140)
+                  : isMelter
+                    ? -(45 + Math.random() * 40)
+                    : -(95 + Math.random() * 135 + Math.min(90, displaced * 0.65)),
+                r: isMelter ? 4.5 + Math.random() * 3.5 : 1.6 + Math.random() * 2.5,
                 age: 0,
-                maxAge: 0.85 + Math.random() * 0.45,
-                kind: 'snow',
+                maxAge: isMelter ? 1.0 : 0.85 + Math.random() * 0.45,
+                kind: isMelter ? 'steam' : 'snow',
                 rot: 0,
                 rotSpeed: 0,
                 iceBlue: Math.random() > 0.45,
@@ -1417,7 +1563,7 @@ export class FooterBasinEngine {
           }
         }
         const spreaderX = truckX - 10;
-        if (spreaderX > 0 && spreaderX < W && Math.random() < 0.85 && this.particles.length < 320) {
+        if (!isMelter && spreaderX > 0 && spreaderX < W && Math.random() < 0.85 && this.particles.length < 320) {
           this.particles.push({
             x: spreaderX,
             y: H - 16,
@@ -1434,8 +1580,18 @@ export class FooterBasinEngine {
         }
       }
     } else if (this.clearMode === 'water') {
-      const drains = [0.22 * this.binsCount, 0.5 * this.binsCount, 0.78 * this.binsCount];
-      if (e >= 0.4 && e < 0.7) {
+      const drains =
+        id === 'water_whirlpool_sink'
+          ? [0.3 * this.binsCount, 0.72 * this.binsCount]
+          : id === 'water_floodgate_sluice'
+            ? [0.95 * this.binsCount]
+            : [0.22 * this.binsCount, 0.5 * this.binsCount, 0.78 * this.binsCount];
+
+      const rigX = this.getRigX(midStart, midEnd);
+      const isVehicleWater =
+        id === 'water_vactor_2100i' || id === 'water_freightliner_vaccon' || id === 'water_squeegee_tractor' || id === 'water_aqua_dam';
+
+      if (e >= 0.35 && e < 0.75 && !isVehicleWater) {
         for (const dBin of drains) {
           if (Math.random() < 0.45 && this.particles.length < 220) {
             this.particles.push({
@@ -1454,98 +1610,142 @@ export class FooterBasinEngine {
           }
         }
       }
-      if (e >= 0.7 && e <= 4.0) {
-        const suctionRate = dt * Math.max(24, (Math.max(40, this.clearStartMaxDepth) / 2.75) * 1.25);
+
+      if (e >= midStart) {
+        const suctionRate = dt * Math.max(26, (Math.max(40, this.clearStartMaxDepth) / 2.65) * 1.3);
+        const hoseBin = Math.min(this.binsCount - 1, Math.max(0, Math.floor((rigX + 128) / BIN_W)));
         for (let i = 0; i < this.binsCount; i++) {
-          let nearestDist = 9999;
-          for (const dBin of drains) {
-            const dist = Math.abs(i - dBin);
-            if (dist < nearestDist) nearestDist = dist;
+          let funnelWeight: number;
+          let nearVortex: boolean;
+          if (isVehicleWater) {
+            const dist = Math.abs(i - hoseBin);
+            funnelWeight = i <= hoseBin ? 1.45 : 0.4 + Math.exp(-dist / 12) * 1.2;
+            nearVortex = dist < 6;
+          } else {
+            let nearestDist = 9999;
+            for (const dBin of drains) {
+              const dist = Math.abs(i - dBin);
+              if (dist < nearestDist) nearestDist = dist;
+            }
+            funnelWeight = 0.65 + Math.exp(-nearestDist / 16) * 1.45;
+            nearVortex = nearestDist < 5;
           }
-          const funnelWeight = 0.65 + Math.exp(-nearestDist / 14) * 1.45;
-          const drop = suctionRate * funnelWeight;
-          this.waterH[i] = Math.max(0, (this.waterH[i] ?? 0) - drop);
-          if (nearestDist < 5 && (this.waterH[i] ?? 0) > 1.5) {
+          this.waterH[i] = Math.max(0, (this.waterH[i] ?? 0) - suctionRate * funnelWeight);
+          if (nearVortex && (this.waterH[i] ?? 0) > 1.5) {
             this.waterV[i] = (this.waterV[i] ?? 0) + Math.sin(e * 28 + i) * 42 * dt;
           }
         }
       }
     } else if (this.clearMode === 'ice') {
-      if (e >= 0.8 && e <= 4.25) {
-        const rigX = this.getRigX(0.8, 4.25);
-        const drumX = rigX + 114;
-        const heaterX = rigX + 50;
-        const meltRate = dt * Math.max(48, this.clearStartMaxDepth * 1.55);
-        const drumBin = Math.min(this.binsCount - 1, Math.max(0, Math.floor(drumX / BIN_W)));
-        for (let i = 0; i <= drumBin; i++) {
-          if ((this.iceBins[i] ?? 0) > 0) {
-            this.iceBins[i] = Math.max(0, (this.iceBins[i] ?? 0) - meltRate);
-          }
+      const rigX = this.getRigX(midStart, midEnd);
+      const drumX = rigX + 118;
+      const fullWidthIce = id === 'ice_brine_sprinklers' || id === 'ice_solar_melt';
+      const meltRate = dt * Math.max(46, this.clearStartMaxDepth * (fullWidthIce ? 0.48 : 1.55));
+      const drumBin = fullWidthIce
+        ? this.binsCount - 1
+        : Math.min(this.binsCount - 1, Math.max(0, Math.floor(drumX / BIN_W)));
+
+      for (let i = 0; i <= drumBin; i++) {
+        if ((this.iceBins[i] ?? 0) > 0) {
+          this.iceBins[i] = Math.max(0, (this.iceBins[i] ?? 0) - meltRate);
         }
-        for (let s = this.iceStones.length - 1; s >= 0; s--) {
-          if (this.iceStones[s]!.x <= drumX) {
-            const st = this.iceStones.splice(s, 1)[0]!;
-            if (this.particles.length < 260) {
-              this.particles.push({
-                x: st.x,
-                y: st.y,
-                vx: 80 + Math.random() * 90,
-                vy: -(80 + Math.random() * 110),
-                r: st.r,
-                age: 0,
-                maxAge: 0.75,
-                kind: 'shard',
-                rot: st.rot,
-                rotSpeed: 8,
-                iceBlue: true,
-              });
-            }
-          }
-        }
-        if (drumX > 0 && drumX < W && Math.random() < 0.3) {
-          this.addCrackAt(drumX + 14, H - 8);
-        }
-        if (heaterX > 0 && heaterX < W && Math.random() < 0.75 && this.particles.length < 280) {
-          this.particles.push({
-            x: heaterX + (Math.random() - 0.5) * 26,
-            y: H - 6,
-            vx: -20 + Math.random() * 40,
-            vy: -(38 + Math.random() * 42),
-            r: 4 + Math.random() * 4,
-            age: 0,
-            maxAge: 1.05,
-            kind: 'steam',
-            rot: 0,
-            rotSpeed: 0,
-            iceBlue: false,
-          });
-        }
-        if (e > 3.6) this.iceCracks = [];
       }
-    } else if (this.clearMode === 'leaves' || this.clearMode === 'mist') {
-      if (e >= 0.6 && e <= 4.0) {
-        const cartX = this.getRigX(0.6, 4.0);
-        const jetEndX = cartX + 260;
-        for (let i = 0; i < this.leaves.length; i++) {
-          const lf = this.leaves[i]!;
-          if (lf.x >= cartX - 10 && lf.x <= jetEndX) {
-            lf.settled = false;
-            lf.vx = 230 + Math.random() * 140;
-            lf.vy = -(70 + Math.sin(lf.x * 0.08) * 65 + Math.random() * 55);
-            lf.rotSpeed = (Math.random() - 0.5) * 14;
+      for (let s = this.iceStones.length - 1; s >= 0; s--) {
+        const hit = fullWidthIce ? Math.random() < dt * 2.4 : this.iceStones[s]!.x <= drumX;
+        if (hit) {
+          const st = this.iceStones.splice(s, 1)[0]!;
+          if (this.particles.length < 260) {
+            this.particles.push({
+              x: st.x,
+              y: st.y,
+              vx: (Math.random() - 0.2) * 120,
+              vy: -(80 + Math.random() * 110),
+              r: st.r,
+              age: 0,
+              maxAge: 0.75,
+              kind: 'shard',
+              rot: st.rot,
+              rotSpeed: 8,
+              iceBlue: true,
+            });
           }
         }
-        const clearBin = Math.min(this.binsCount - 1, Math.max(0, Math.floor((cartX + 160) / BIN_W)));
-        const sweepRate = dt * Math.max(90, this.clearStartMaxDepth * 1.85);
-        for (let i = 0; i <= clearBin; i++) {
-          this.mistDensity[i] = Math.max(0, (this.mistDensity[i] ?? 0) - dt * 2.5);
-          this.leafBins[i] = Math.max(0, (this.leafBins[i] ?? 0) - sweepRate);
+      }
+      if (!fullWidthIce && drumX > 0 && drumX < W && Math.random() < 0.3) {
+        this.addCrackAt(drumX + 14, H - 8);
+      }
+      const heaterX = fullWidthIce ? Math.random() * W : rigX + 54;
+      if (heaterX > 0 && heaterX < W && Math.random() < 0.75 && this.particles.length < 280) {
+        this.particles.push({
+          x: heaterX + (Math.random() - 0.5) * 26,
+          y: H - 6,
+          vx: -20 + Math.random() * 40,
+          vy: -(38 + Math.random() * 42),
+          r: 4 + Math.random() * 4,
+          age: 0,
+          maxAge: 1.05,
+          kind: 'steam',
+          rot: 0,
+          rotSpeed: 0,
+          iceBlue: false,
+        });
+      }
+      if (e > dur * 0.78) this.iceCracks = [];
+    } else if (this.clearMode === 'leaves' || this.clearMode === 'mist') {
+      const cartX = this.getRigX(midStart, midEnd);
+      const isDustDevil = id === 'leaves_dust_devil';
+      const isGust = id === 'leaves_crosswind_gust';
+      const isFullWidthMist =
+        this.clearMode === 'mist' && id !== 'mist_freightliner_fan';
+
+      for (let i = 0; i < this.leaves.length; i++) {
+        const lf = this.leaves[i]!;
+        if (isDustDevil) {
+          const vortexX = cartX + 75;
+          if (Math.abs(lf.x - vortexX) < 130) {
+            lf.settled = false;
+            lf.vx = Math.cos(e * 12 + i) * 165;
+            lf.vy = -(120 + Math.random() * 110);
+            lf.rotSpeed = (Math.random() - 0.5) * 18;
+            lf.pitchSpeed = 14;
+          }
+        } else if (isGust || (lf.x >= cartX - 24 && lf.x <= cartX + 280)) {
+          lf.settled = false;
+          lf.vx = (isGust ? 320 : 230) + Math.random() * 150;
+          lf.vy = -(75 + Math.sin(lf.x * 0.08) * 65 + Math.random() * 60);
+          lf.rotSpeed = (Math.random() - 0.5) * 14;
+          lf.pitchSpeed = (Math.random() - 0.5) * 12;
         }
+      }
+      if (id === 'leaves_compost_hearth' && cartX + 60 > 0 && cartX + 60 < W && Math.random() < 0.7) {
+        this.particles.push({
+          x: cartX + 70 + (Math.random() - 0.5) * 28,
+          y: H - 10,
+          vx: (Math.random() - 0.5) * 40,
+          vy: -(60 + Math.random() * 65),
+          r: 1.6 + Math.random() * 1.4,
+          age: 0,
+          maxAge: 0.7,
+          kind: 'salt',
+          rot: 0,
+          rotSpeed: 0,
+          iceBlue: false,
+        });
+      }
+
+      const clearBin = isGust || isFullWidthMist
+        ? this.binsCount - 1
+        : Math.min(this.binsCount - 1, Math.max(0, Math.floor((cartX + 165) / BIN_W)));
+      const sweepRate = dt * Math.max(92, this.clearStartMaxDepth * (isGust ? 0.52 : 1.9));
+      for (let i = 0; i <= clearBin; i++) {
+        this.mistDensity[i] = Math.max(0, (this.mistDensity[i] ?? 0) - dt * (isFullWidthMist ? 0.75 : 2.5));
+        this.leafBins[i] = Math.max(0, (this.leafBins[i] ?? 0) - sweepRate);
       }
     }
   }
 
   public render(ctx: CanvasRenderingContext2D, isDark: boolean): void {
+    this.lastIsDark = isDark;
     const W = this.width;
     const H = this.height;
     ctx.clearRect(0, 0, W, H);
@@ -1556,7 +1756,10 @@ export class FooterBasinEngine {
     ctx.fillStyle = isDark ? 'rgba(15, 28, 21, 0.7)' : 'rgba(20, 36, 26, 0.25)';
     ctx.fillRect(0, H - 3, W, 3);
 
-    if (mode === 'water' || this.drainLedsGreen > 0) {
+    const showStormGrates =
+      mode === 'water' &&
+      (!this.clearing || this.activeMethodId === 'water_vortex_drains' || this.activeMethodId === 'water_whirlpool_sink');
+    if (showStormGrates || this.drainLedsGreen > 0) {
       const drains = [0.22 * W, 0.5 * W, 0.78 * W];
       const openAmt =
         this.clearing && this.clearMode === 'water'
@@ -1810,7 +2013,13 @@ export class FooterBasinEngine {
     ctx.lineWidth = 1.4;
     ctx.stroke();
 
-    if (this.clearing && this.clearMode === 'water' && this.clearElapsed >= 0.7 && this.clearElapsed <= 3.9) {
+    if (
+      this.clearing &&
+      this.clearMode === 'water' &&
+      (this.activeMethodId === 'water_vortex_drains' || this.activeMethodId === 'water_whirlpool_sink') &&
+      this.clearElapsed >= 0.7 &&
+      this.clearElapsed <= 3.9
+    ) {
       const drains = [0.22 * W, 0.5 * W, 0.78 * W];
       for (const dx of drains) {
         const idx = Math.min(this.binsCount - 1, Math.floor(dx / BIN_W));
@@ -1879,53 +2088,22 @@ export class FooterBasinEngine {
   }
 
   private renderLeaves(ctx: CanvasRenderingContext2D, isDark: boolean): void {
-    const H = this.height;
-    let maxPile = 0;
-    for (let i = 0; i < this.binsCount; i++) {
-      if ((this.leafBins[i] ?? 0) > maxPile) maxPile = this.leafBins[i] ?? 0;
-    }
-    if (maxPile > 1.2) {
-      const isPetal = this.season === 'spring';
-      ctx.beginPath();
-      ctx.moveTo(0, H);
-      for (let i = 0; i < this.binsCount; i++) {
-        ctx.lineTo(i * BIN_W, H - (this.leafBins[i] ?? 0));
-      }
-      ctx.lineTo(this.width, H - (this.leafBins[this.binsCount - 1] ?? 0));
-      ctx.lineTo(this.width, H);
-      ctx.closePath();
-      const g = ctx.createLinearGradient(0, H - Math.max(24, maxPile), 0, H);
-      if (isPetal) {
-        g.addColorStop(0, 'rgba(249, 168, 212, 0.72)');
-        g.addColorStop(1, isDark ? 'rgba(131, 24, 67, 0.78)' : 'rgba(219, 39, 119, 0.65)');
-      } else {
-        g.addColorStop(0, 'rgba(245, 158, 11, 0.72)');
-        g.addColorStop(0.55, 'rgba(217, 119, 6, 0.78)');
-        g.addColorStop(1, isDark ? 'rgba(120, 53, 15, 0.86)' : 'rgba(146, 64, 14, 0.76)');
-      }
-      ctx.fillStyle = g;
-      ctx.fill();
-    }
+    const isPetal = this.season === 'spring';
+    const timeSec = performance.now() * 0.001;
+    renderLeafMound(ctx, this.leafBins, this.width, this.height, BIN_W, isPetal, isDark, timeSec);
 
     for (const lf of this.leaves) {
-      ctx.save();
-      ctx.translate(lf.x, lf.y);
-      ctx.rotate(lf.rot);
-      ctx.fillStyle = lf.isPetal
-        ? lf.colorIdx === 0
-          ? 'rgba(249,168,212,0.88)'
-          : lf.colorIdx === 1
-            ? 'rgba(253,224,230,0.9)'
-            : 'rgba(244,114,182,0.82)'
-        : lf.colorIdx === 0
-          ? 'rgba(245,158,11,0.88)'
-          : lf.colorIdx === 1
-            ? 'rgba(234,88,12,0.86)'
-            : 'rgba(180,83,9,0.88)';
-      ctx.beginPath();
-      ctx.ellipse(0, 0, lf.r * 1.65, lf.r * 0.78, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+      if (lf.settled) continue;
+      drawBotanicalLeaf(ctx, lf.x, lf.y, {
+        species: lf.species,
+        paletteIdx: lf.colorIdx,
+        size: lf.r * 1.15,
+        rot: lf.rot,
+        pitch: lf.pitch,
+        alpha: 0.96,
+        isDark,
+        shadow: true,
+      });
     }
   }
 
@@ -1950,177 +2128,27 @@ export class FooterBasinEngine {
 
   private renderClearingRig(ctx: CanvasRenderingContext2D): void {
     const e = this.clearElapsed;
-    const H = this.height;
+    const dur = Math.max(0.5, this.clearDuration);
+    const midStart = dur * 0.12;
+    const midEnd = dur * 0.88;
     const { primaryColor, accentColor, fleetLabel } = this.brand;
     const rigScale = 1 + Math.min(0.55, this.clearStartMaxDepth / 520);
+    const rigX = e < midStart ? -180 + (e / Math.max(0.1, midStart)) * 20 : this.getRigX(midStart, midEnd);
 
-    if (this.clearMode === 'snow') {
-      const x = e < 0.6 ? -180 + (e / 0.6) * 20 : this.getRigX(0.6, 4.35);
-      const bounceY = Math.sin(e * 24) * 0.7;
-      const pitch = Math.sin(e * 15) * 0.018;
-      const y = H - 3 + bounceY;
-
-      ctx.save();
-      ctx.translate(x + 60, y);
-      ctx.scale(rigScale, rigScale);
-      ctx.rotate(pitch);
-      ctx.translate(-(x + 60), -y);
-
-      const coneG = ctx.createLinearGradient(x + 98, y - 22, x + 260, y - 4);
-      coneG.addColorStop(0, 'rgba(254, 240, 138, 0.42)');
-      coneG.addColorStop(1, 'rgba(254, 240, 138, 0)');
-      ctx.fillStyle = coneG;
-      ctx.beginPath();
-      ctx.moveTo(x + 98, y - 26);
-      ctx.lineTo(x + 265, y - 54);
-      ctx.lineTo(x + 265, y);
-      ctx.lineTo(x + 98, y - 16);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.fillStyle = '#475569';
-      ctx.fillRect(x - 14, y - 34, 48, 22);
-      ctx.fillStyle = primaryColor;
-      ctx.fillRect(x + 34, y - 44, 58, 32);
-      ctx.fillRect(x + 90, y - 28, 16, 16);
-
-      ctx.fillStyle = 'rgba(186,230,253,0.88)';
-      ctx.fillRect(x + 68, y - 40, 20, 14);
-
-      ctx.fillStyle = accentColor;
-      ctx.fillRect(x - 12, y - 20, 102, 4);
-      if (fleetLabel) {
-        ctx.fillStyle = '#fde68a';
-        ctx.font = 'bold 8px sans-serif';
-        ctx.fillText(fleetLabel, x - 8, y - 24);
-      }
-
-      const strobe = 0.5 + 0.5 * Math.sin(e * 22);
-      ctx.fillStyle = `rgba(251, 191, 36, ${(0.55 + strobe * 0.45).toFixed(2)})`;
-      ctx.beginPath();
-      ctx.arc(x + 62, y - 47, 4, 0, Math.PI * 2);
-      ctx.fill();
-      if (strobe > 0.4) {
-        const sg = ctx.createRadialGradient(x + 62, y - 47, 2, x + 62, y - 47, 26);
-        sg.addColorStop(0, `rgba(251,191,36,${(strobe * 0.45).toFixed(2)})`);
-        sg.addColorStop(1, 'rgba(251,191,36,0)');
-        ctx.fillStyle = sg;
-        ctx.beginPath();
-        ctx.arc(x + 62, y - 47, 26, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      ctx.fillStyle = accentColor;
-      ctx.strokeStyle = '#94a3b8';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(x + 104, y - 26);
-      ctx.quadraticCurveTo(x + 128, y - 14, x + 122, y);
-      ctx.lineTo(x + 104, y);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      for (const wx of [x + 6, x + 76]) {
-        ctx.fillStyle = '#0f172a';
-        ctx.beginPath();
-        ctx.arc(wx, y - 8, 9.5, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = '#cbd5e1';
-        ctx.beginPath();
-        ctx.arc(wx, y - 8, 4.2, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.restore();
-    } else if (this.clearMode === 'ice') {
-      const x = this.getRigX(0.8, 4.25);
-      const y = H - 3;
-
-      ctx.save();
-      ctx.translate(x + 50, y);
-      ctx.scale(rigScale, rigScale);
-      ctx.translate(-(x + 50), -y);
-
-      // Glowing molten water sheen left behind thermal lance
-      if (x > 20) {
-        const trailG = ctx.createLinearGradient(Math.max(0, x - 140), y, x + 40, y);
-        trailG.addColorStop(0, 'rgba(56, 189, 248, 0)');
-        trailG.addColorStop(1, 'rgba(125, 211, 252, 0.42)');
-        ctx.fillStyle = trailG;
-        ctx.fillRect(Math.max(0, x - 140), y - 2, 180, 3);
-      }
-
-      const glow = ctx.createRadialGradient(x + 50, y - 4, 4, x + 50, y - 4, 42);
-      glow.addColorStop(0, 'rgba(249, 115, 22, 0.72)');
-      glow.addColorStop(1, 'rgba(249, 115, 22, 0)');
-      ctx.fillStyle = glow;
-      ctx.fillRect(x + 6, y - 36, 88, 36);
-
-      ctx.fillStyle = primaryColor;
-      ctx.fillRect(x, y - 34, 92, 22);
-      ctx.fillStyle = '#f97316';
-      ctx.fillRect(x + 8, y - 12, 76, 4);
-      ctx.fillStyle = 'rgba(186,230,253,0.88)';
-      ctx.fillRect(x + 66, y - 31, 20, 12);
-
-      ctx.save();
-      ctx.translate(x + 108, y - 10);
-      ctx.rotate(e * 18);
-      ctx.fillStyle = '#cbd5e1';
-      ctx.beginPath();
-      ctx.arc(0, 0, 10, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#334155';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(-9, 0);
-      ctx.lineTo(9, 0);
-      ctx.moveTo(0, -9);
-      ctx.lineTo(0, 9);
-      ctx.stroke();
-      ctx.restore();
-
-      for (const wx of [x + 18, x + 72]) {
-        ctx.fillStyle = '#0f172a';
-        ctx.beginPath();
-        ctx.arc(wx, y - 7, 8, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.restore();
-    } else if (this.clearMode === 'leaves' || this.clearMode === 'mist') {
-      const x = this.getRigX(0.6, 4.0);
-      const y = H - 3;
-
-      ctx.save();
-      ctx.translate(x + 40, y);
-      ctx.scale(rigScale, rigScale);
-      ctx.translate(-(x + 40), -y);
-
-      ctx.strokeStyle = 'rgba(167, 243, 208, 0.55)';
-      ctx.lineWidth = 1.6;
-      for (let s = 0; s < 4; s++) {
-        const sy = y - 8 - s * 7;
-        ctx.beginPath();
-        ctx.moveTo(x + 76, sy);
-        ctx.quadraticCurveTo(x + 145, sy - 6 + Math.sin(e * 16 + s) * 5, x + 225, sy - 14);
-        ctx.stroke();
-      }
-
-      ctx.fillStyle = accentColor;
-      ctx.fillRect(x, y - 30, 74, 20);
-      ctx.fillStyle = primaryColor;
-      ctx.fillRect(x + 36, y - 42, 34, 14);
-      ctx.fillStyle = '#38bdf8';
-      ctx.beginPath();
-      ctx.arc(x + 76, y - 9, 9, 0, Math.PI * 2);
-      ctx.fill();
-      for (const wx of [x + 14, x + 56]) {
-        ctx.fillStyle = '#0f172a';
-        ctx.beginPath();
-        ctx.arc(wx, y - 7, 7.5, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.restore();
-    }
+    renderClearingEffect({
+      ctx,
+      methodId: this.activeMethodId,
+      width: this.width,
+      height: this.height,
+      elapsed: e,
+      duration: dur,
+      rigX,
+      rigScale,
+      startMaxDepth: this.clearStartMaxDepth,
+      primaryColor,
+      accentColor,
+      fleetLabel,
+      isDark: this.lastIsDark,
+    });
   }
 }

@@ -19,7 +19,9 @@ import {
   selectCrystalHabitWeights,
 } from '../core/atmosphericPhysics';
 import { BASIN_FILL_LEVELS } from '../core/footerBasinEngine';
+import { getClearingMethodsForMode, type ClearingMethodId } from '../core/clearingCatalog';
 import { syncSensorFrostElements, type PowerLevel } from '../core/frostGenerator';
+import { drawBotanicalLeaf, pickLeafSpecies, type LeafSpecies } from '../core/leafRenderer';
 import { CurlWindField } from '../core/spectralNoise';
 import {
   EVENT_CATALOG,
@@ -177,6 +179,9 @@ type AmbientMote = {
   colorIdx: number;
   rot: number;
   rotSpeed: number;
+  pitch?: number;
+  pitchSpeed?: number;
+  species?: LeafSpecies;
   leaf?: boolean;
   petal?: boolean;
 };
@@ -992,10 +997,16 @@ export function AtmosphereLayer({
     emitBasinDeposit,
     basinLevel,
     setBasinLevel,
+    basinHud,
+    basinClearingMethod,
+    setBasinClearingMethod,
+    dispatchBasinClear,
+    dispatchBasinFill,
     getDeviceMotion,
     deviceMotionActive,
     deviceMotionPermission,
     requestDeviceMotionPermission,
+    demoMode,
     commercialLicenseKey,
   } = useAtmosphere();
 
@@ -1404,9 +1415,12 @@ export function AtmosphereLayer({
             : 1.0 + Math.random() * 1.6,
       phase: Math.random() * Math.PI * 2,
       freq: 0.9 + Math.random() * 1.6,
-      colorIdx: i % 3,
+      colorIdx: i % 5,
       rot: Math.random() * Math.PI * 2,
-      rotSpeed: (Math.random() - 0.5) * 3.5,
+      rotSpeed: (Math.random() - 0.5) * 4.5,
+      pitch: Math.random() * Math.PI * 2,
+      pitchSpeed: (Math.random() - 0.5) * 6.5,
+      species: pickLeafSpecies(i, season === 'spring'),
       leaf: condition === 'wind' && season === 'fall',
       petal: condition === 'wind' && season === 'spring',
     }));
@@ -1557,6 +1571,9 @@ export function AtmosphereLayer({
             colorIdx: lf.colorIdx,
             rot: lf.rot,
             rotSpeed: lf.rotSpeed,
+            pitch: 0.3,
+            pitchSpeed: (Math.random() - 0.5) * 8,
+            species: lf.species ?? pickLeafSpecies(lf.colorIdx, Boolean(lf.isPetal)),
             leaf: !lf.isPetal,
             petal: lf.isPetal,
           });
@@ -1962,24 +1979,18 @@ export function AtmosphereLayer({
           else if (m.y > H + 16) m.y = -12;
 
           if (m.leaf || m.petal) {
-            ctx.save();
-            ctx.translate(m.x, m.y);
-            ctx.rotate(m.rot);
-            ctx.fillStyle = m.petal
-              ? m.colorIdx === 0
-                ? 'rgba(249,168,212,0.72)'
-                : m.colorIdx === 1
-                  ? 'rgba(253,224,230,0.75)'
-                  : 'rgba(244,114,182,0.65)'
-              : m.colorIdx === 0
-                ? 'rgba(245,158,11,0.55)'
-                : m.colorIdx === 1
-                  ? 'rgba(234,88,12,0.52)'
-                  : 'rgba(180,83,9,0.52)';
-            ctx.beginPath();
-            ctx.ellipse(0, 0, m.r * 1.6, m.r * 0.75, 0, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.restore();
+            m.pitch = (m.pitch ?? 0.25) + (m.pitchSpeed ?? 3.6) * dt;
+            drawBotanicalLeaf(ctx, m.x, m.y, {
+              species: m.species ?? pickLeafSpecies(m.colorIdx + i, Boolean(m.petal)),
+              paletteIdx: m.colorIdx,
+              size: Math.max(4.4, m.r * 1.45),
+              rot: m.rot,
+              pitch: m.pitch,
+              roll: Math.sin(m.phase * 1.3) * 0.4,
+              alpha: 0.92,
+              isDark: isDarkTheme,
+              shadow: false,
+            });
           } else {
             const col =
               aerosolRegime === 'wildfire_smoke'
@@ -2252,7 +2263,10 @@ export function AtmosphereLayer({
   );
   const showBadge =
     showStudioBadge &&
-    Boolean(enabled && !badgeDismissed && (holidayDisplay === 'pill' || holidayDisplay === 'both'));
+    !badgeDismissed &&
+    Boolean(demoMode || (enabled && (holidayDisplay === 'pill' || holidayDisplay === 'both')));
+  const activeBasinMode = basinHud?.mode ?? 'dry';
+  const availableClearingMethods = getClearingMethodsForMode(activeBasinMode);
   const badgeGlow = activeEvents[0]?.glow;
   const displayLocation = locationLabel ?? locationName;
   const auraPrimary = activeEvents[0]?.glow ?? 'rgba(56, 189, 248, 0.25)';
@@ -2386,7 +2400,7 @@ export function AtmosphereLayer({
               </div>
 
               <p className="wfx-studio-section">
-                Basin Height{deviceMotionActive ? ' · Motion Active' : ''}
+                Basin Height &amp; Clearing{deviceMotionActive ? ' · Motion Active' : ''}
               </p>
               <div className="wfx-studio-grid">
                 {BASIN_FILL_LEVELS.map((lv) => (
@@ -2412,6 +2426,86 @@ export function AtmosphereLayer({
                   </button>
                 )}
               </div>
+
+              {(basinHud || demoMode) && (
+                <>
+                  <div className="wfx-studio-basin-row">
+                    <span className="wfx-studio-meta" style={{ margin: 0, flex: 1 }}>
+                      {basinHud?.clearing && basinHud.stageLabel
+                        ? basinHud.stageLabel
+                        : (basinHud?.depthLabel ?? 'Basin Ready')}
+                    </span>
+                    <button
+                      type="button"
+                      data-wfx-ignore
+                      data-wfx-basin-clear
+                      disabled={Boolean(basinHud?.clearing)}
+                      onClick={() =>
+                        dispatchBasinClear(
+                          basinClearingMethod === 'auto' ? undefined : basinClearingMethod,
+                        )
+                      }
+                      className="wfx-studio-cta"
+                    >
+                      {basinHud?.clearing ? 'Clearing...' : (basinHud?.buttonLabel ?? 'Dispatch Clear')}
+                    </button>
+                  </div>
+
+                  {demoMode && (
+                    <div className="wfx-studio-grid">
+                      {(
+                        [
+                          { id: 'snow' as const, label: 'Pile Snow' },
+                          { id: 'water' as const, label: 'Pool Rain' },
+                          { id: 'ice' as const, label: 'Freeze Ice' },
+                          { id: 'leaves' as const, label: 'Drift Leaves' },
+                          { id: 'mist' as const, label: 'Bank Mist' },
+                        ] as const
+                      ).map((fill) => (
+                        <button
+                          key={fill.id}
+                          type="button"
+                          data-wfx-ignore
+                          onClick={() => dispatchBasinFill(fill.id)}
+                          className={`wfx-studio-chip ${
+                            basinHud?.mode === fill.id && basinHud.hasContent
+                              ? 'wfx-studio-chip--active'
+                              : ''
+                          }`}
+                        >
+                          {fill.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <p className="wfx-studio-section">
+                    Clearing Method ({availableClearingMethods.length} Options · {activeBasinMode === 'dry' ? 'snow' : activeBasinMode})
+                  </p>
+                  <select
+                    aria-label="Clearing method"
+                    data-wfx-ignore
+                    value={
+                      basinClearingMethod !== 'auto' &&
+                      availableClearingMethods.some((m) => m.id === basinClearingMethod)
+                        ? basinClearingMethod
+                        : 'auto'
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setBasinClearingMethod(val === 'auto' ? 'auto' : (val as ClearingMethodId));
+                    }}
+                    className="wfx-studio-select"
+                  >
+                    <option value="auto">Auto (Rotate All 10 Methods)</option>
+                    {availableClearingMethods.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} [{m.category}]
+                      </option>
+                    ))}
+                  </select>
+                </>
+              )}
 
               <p className="wfx-studio-section">Weather Condition</p>
               <div className="wfx-studio-grid">

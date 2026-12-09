@@ -10,12 +10,14 @@ import {
   HOLIDAY_DISPLAY_MODES,
   WEATHER_CATALOG,
   WeatherFxBrandMark,
+  getClearingMethodsForMode,
   getSensorFrostStyle,
   sensorFreezeBadgeLabel,
   sensorFrostPower,
   useAtmosphere,
   useIsDark,
   type AtmosphereTelemetry,
+  type ClearingMethodId,
   type HolidayCategory,
   type HolidayDisplayMode,
   type PowerLevel,
@@ -136,6 +138,11 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
     setHumidityOverride,
     basinLevel,
     setBasinLevel,
+    basinHud,
+    basinClearingMethod,
+    setBasinClearingMethod,
+    dispatchBasinClear,
+    dispatchBasinFill,
     deviceMotionActive,
     setEventOverrides,
     setHolidayDisplay,
@@ -280,7 +287,7 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
             <p className="lab-section-label lab-mono">
               Basin Height Before Clear{deviceMotionActive ? ' (Motion Active)' : ''}
             </p>
-            <div style={{ display: 'flex', gap: 6, marginBottom: 14 }}>
+            <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
               {BASIN_FILL_LEVELS.map((lv) => {
                 const active = basinLevel === lv.id;
                 return (
@@ -298,6 +305,76 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
                 );
               })}
             </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginBottom: 8 }}>
+              {(
+                [
+                  { id: 'snow' as const, label: 'Pile Snow' },
+                  { id: 'water' as const, label: 'Pool Rain' },
+                  { id: 'ice' as const, label: 'Freeze Ice' },
+                  { id: 'leaves' as const, label: 'Drift Leaves' },
+                  { id: 'mist' as const, label: 'Bank Mist' },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  data-wfx-ignore
+                  onClick={() => dispatchBasinFill(f.id)}
+                  className={`lab-chip ${basinHud?.mode === f.id && basinHud.hasContent ? 'lab-chip--on' : ''}`}
+                >
+                  {f.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                data-wfx-ignore
+                disabled={Boolean(basinHud?.clearing)}
+                onClick={() =>
+                  dispatchBasinClear(
+                    basinClearingMethod === 'auto' ? undefined : basinClearingMethod,
+                  )
+                }
+                className="lab-chip lab-chip--on"
+              >
+                {basinHud?.clearing ? 'Clearing...' : (basinHud?.buttonLabel ?? 'Dispatch Clear')}
+              </button>
+            </div>
+            {(() => {
+              const modeKey = basinHud?.mode ?? 'snow';
+              const list = getClearingMethodsForMode(modeKey);
+              return (
+                <select
+                  aria-label="Basin clearing method"
+                  data-wfx-ignore
+                  value={
+                    basinClearingMethod !== 'auto' && list.some((m) => m.id === basinClearingMethod)
+                      ? basinClearingMethod
+                      : 'auto'
+                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setBasinClearingMethod(val === 'auto' ? 'auto' : (val as ClearingMethodId));
+                  }}
+                  style={{
+                    width: '100%',
+                    marginBottom: 14,
+                    padding: '6px 8px',
+                    borderRadius: 8,
+                    border: '1px solid var(--lab-border)',
+                    background: 'var(--lab-surface)',
+                    color: 'inherit',
+                    fontSize: 12,
+                  }}
+                >
+                  <option value="auto">Auto (Rotate All 10 Methods)</option>
+                  {list.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} [{m.category}]
+                    </option>
+                  ))}
+                </select>
+              );
+            })()}
 
             <p className="lab-section-label lab-mono">
               Humidity ({humidityPct}% RH &middot; {humidity.regimeLabel})
@@ -735,6 +812,7 @@ export function DemoApp() {
       location={{ lat: 47.6062, lon: -122.3321, name: 'Weather Lab', timeZone: 'America/Los_Angeles' }}
       defaultWx="snow"
       defaultPower={3}
+      demo
     >
       <AtmosphereWebGL />
       <AtmosphereLayer locationLabel="Weather Lab" onTelemetry={setTelemetry} />

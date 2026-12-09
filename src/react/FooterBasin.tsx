@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { useAtmosphere } from './AtmosphereContext';
 import { useIsDark } from './useIsDark';
 import {
+  getClearingMethodById,
+  type ClearingMethodId,
+} from '../core/clearingCatalog';
+import {
   BASIN_FILL_LEVELS,
   FooterBasinEngine,
   getBasinFillPreset,
@@ -31,6 +35,8 @@ export interface FooterBasinProps {
   showDemoFills?: boolean | undefined;
   /** Automatically clear basin when full or near full at scroll bottom. Defaults to true. */
   autoClear?: boolean | undefined;
+  /** Optional inline bar under the footer basin. Defaults to false (controls live in Studio pill). */
+  showBasinBar?: boolean | undefined;
   /** Extra CSS class name on the basin container. */
   className?: string | undefined;
 }
@@ -41,10 +47,14 @@ const INITIAL_HUD: BasinHudState = {
   fillLevel: 'low',
   targetDepthPx: 150,
   depthLabel: 'Basin Dry',
-  buttonLabel: 'Dispatch Snowplow',
+  buttonLabel: 'Dispatch Mack Plow',
   clearing: false,
   stageLabel: '',
   hasContent: false,
+  activeMethodId: 'snow_mack_granite_plow',
+  activeMethodName: 'Mack Granite 6x4 Plow',
+  activeMethodModel: 'Mack Granite 6x4 Municipal Plow',
+  activeMethodCategory: 'vehicle',
 };
 
 const DEMO_FILLS: { id: DemoFillKind; label: string }[] = [
@@ -52,6 +62,7 @@ const DEMO_FILLS: { id: DemoFillKind; label: string }[] = [
   { id: 'water', label: 'Pool Rain' },
   { id: 'ice', label: 'Freeze Ice' },
   { id: 'leaves', label: 'Drift Leaves' },
+  { id: 'mist', label: 'Bank Mist' },
 ];
 
 export function FooterBasin({
@@ -64,6 +75,7 @@ export function FooterBasin({
   demo,
   showDemoFills,
   autoClear,
+  showBasinBar = false,
   className = '',
 }: FooterBasinProps = {}) {
   const {
@@ -76,6 +88,9 @@ export function FooterBasin({
     effectiveTempF,
     humidityPct,
     registerBasinSink,
+    registerBasinEngine,
+    notifyBasinHud,
+    basinClearingMethod,
     basinLevel,
     setBasinLevel,
     getDeviceMotion,
@@ -138,7 +153,12 @@ export function FooterBasin({
     const engine = new FooterBasinEngine(brandRef.current);
     engine.setAutoClear({ enabled: autoClearRef.current });
     engineRef.current = engine;
-    engine.onHudChange((next) => setHud(next));
+    (globalThis as Record<string, unknown>)['__WFX_BASIN_ENGINE__'] = engine;
+    registerBasinEngine(engine);
+    engine.onHudChange((next) => {
+      setHud(next);
+      notifyBasinHud(next);
+    });
     registerBasinSink((evt) => engine.receiveDeposit(evt));
 
     const syncSize = () => {
@@ -228,6 +248,11 @@ export function FooterBasin({
 
     return () => {
       registerBasinSink(null);
+      registerBasinEngine(null);
+      notifyBasinHud(null);
+      if ((globalThis as Record<string, unknown>)['__WFX_BASIN_ENGINE__'] === engine) {
+        delete (globalThis as Record<string, unknown>)['__WFX_BASIN_ENGINE__'];
+      }
       if (engineRef.current === engine) {
         engineRef.current = null;
       }
@@ -239,7 +264,18 @@ export function FooterBasin({
       window.removeEventListener('pointerleave', onLeave);
       document.removeEventListener('visibilitychange', onVis);
     };
-  }, [enabled, height, registerBasinSink]);
+  }, [enabled, height, registerBasinSink, registerBasinEngine, notifyBasinHud]);
+
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    if (basinClearingMethod === 'auto') {
+      engine.setPreferredClearingMethod(engine.getHudState().mode, 'auto');
+    } else {
+      const spec = getClearingMethodById(basinClearingMethod as ClearingMethodId);
+      if (spec) engine.setPreferredClearingMethod(spec.mode, spec.id);
+    }
+  }, [basinClearingMethod]);
 
   useEffect(() => {
     const engine = engineRef.current;
@@ -305,7 +341,7 @@ export function FooterBasin({
   };
 
   const showDemoFillBtns = Boolean((showDemoFills ?? demo ?? demoMode) && isDemo);
-  const showBar = isDemo;
+  const showBar = Boolean(showBasinBar);
   const isPrecipCondition =
     condition === 'snow' ||
     condition === 'sleet' ||

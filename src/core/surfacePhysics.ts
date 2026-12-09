@@ -9,6 +9,7 @@ import {
   type SloughMode,
 } from './atmosphericPhysics';
 import type { MotionPhysicsState } from './deviceMotion';
+import { drawBotanicalLeaf, pickLeafSpecies, type LeafSpecies } from './leafRenderer';
 import {
   applyElementFrostVariation,
   clearElementFrostVariation,
@@ -91,6 +92,7 @@ export interface SettledLeaf {
   relX: number;
   rot: number;
   colorIdx: number;
+  species?: LeafSpecies | undefined;
   size: number;
   flutterPhase: number;
   isPetal: boolean;
@@ -197,6 +199,7 @@ export interface EjectedLeaf {
   rot: number;
   rotSpeed: number;
   colorIdx: number;
+  species?: LeafSpecies | undefined;
   isPetal: boolean;
 }
 
@@ -823,9 +826,10 @@ export class SurfacePhysicsEngine {
       if (Math.abs(y - topY) < 7 && col.state.leaves.length < 5) {
         col.state.leaves.push({
           relX: Math.max(6, Math.min(col.width - 8, x - col.left)),
-          rot: (Math.random() - 0.5) * 0.65,
+          rot: (Math.random() - 0.5) * 0.85,
           colorIdx,
-          size: r,
+          species: pickLeafSpecies(Math.floor(x * 13 + y * 7 + colorIdx), isPetal),
+          size: Math.max(3.6, r * 1.15),
           flutterPhase: Math.random() * Math.PI * 2,
           isPetal,
         });
@@ -1343,6 +1347,7 @@ export class SurfacePhysicsEngine {
               rot: lf.rot,
               rotSpeed: (Math.random() - 0.5) * 6.5,
               colorIdx: lf.colorIdx,
+              species: lf.species,
               isPetal: lf.isPetal,
             });
           }
@@ -1616,25 +1621,17 @@ export class SurfacePhysicsEngine {
           const lx = col.left + lf.relX;
           const topY = colliderTopYAt(col, lf.relX);
           if (topY === null) continue;
-          const flutter = Math.sin(lf.flutterPhase) * 0.08;
-          ctx.save();
-          ctx.translate(lx, topY - 1.5);
-          ctx.rotate(lf.rot + flutter);
-          ctx.fillStyle = lf.isPetal
-            ? lf.colorIdx === 0
-              ? 'rgba(249,168,212,0.82)'
-              : lf.colorIdx === 1
-                ? 'rgba(253,224,230,0.85)'
-                : 'rgba(244,114,182,0.75)'
-            : lf.colorIdx === 0
-              ? 'rgba(245,158,11,0.82)'
-              : lf.colorIdx === 1
-                ? 'rgba(234,88,12,0.80)'
-                : 'rgba(180,83,9,0.82)';
-          ctx.beginPath();
-          ctx.ellipse(0, 0, lf.size * 1.55, lf.size * 0.72, 0, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.restore();
+          const flutter = Math.sin(lf.flutterPhase) * 0.1;
+          drawBotanicalLeaf(ctx, lx, topY - 1.5, {
+            species: lf.species ?? pickLeafSpecies(lf.colorIdx + l, lf.isPetal),
+            paletteIdx: lf.colorIdx,
+            size: Math.max(3.8, lf.size * 1.15),
+            rot: lf.rot + flutter,
+            pitch: 0.35 + Math.sin(lf.flutterPhase * 0.7) * 0.25,
+            alpha: 0.92,
+            isDark,
+            shadow: true,
+          });
         }
       }
 
