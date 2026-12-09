@@ -86,6 +86,11 @@ import {
   abbreviateCity,
   formatCityRegion,
   describeWmoCode,
+  SurfacePhysicsEngine,
+  buildContourFromAlpha,
+  buildSyntheticGlyphProfile,
+  isWordartCandidate,
+  sampleBottomAttachX,
   type ActiveCollider,
 } from '../dist/core.js';
 import {
@@ -1431,5 +1436,286 @@ describe('realistic atmospheric thermodynamics, ephemeris, optics, and basin cou
       basin.step(0.1);
     }
     assert.equal(basin.isIdle(), true);
+  });
+});
+
+describe('wordart glyph contour physics and button animation shedding (v1.8.0)', () => {
+  it('treats background-clip: text gradients as non-box text and builds per-letter contours with inter-letter gaps', () => {
+    assert.equal(
+      hasVisualSurfaceStyle({
+        tagName: 'SPAN',
+        backgroundColor: 'rgba(0, 0, 0, 0)',
+        backgroundImage: 'linear-gradient(180deg, #fceabb, #d4af37)',
+        webkitBackgroundClip: 'text',
+        backgroundClip: 'text',
+      }),
+      false,
+    );
+
+    // Two distinct letter columns [4..19] and [32..47] with an inter-letter gap [20..31]
+    const width = 56;
+    const height = 40;
+    const profile = buildContourFromAlpha(
+      (x, y) => {
+        const inLeft = x >= 4 && x <= 19 && y >= 6 && y <= 34;
+        const inRight = x >= 32 && x <= 47 && y >= 10 && y <= 36;
+        return inLeft || inRight ? 255 : 0;
+      },
+      width,
+      height,
+      4,
+    );
+
+    // Bin 6 (x=24..28) sits inside the gap between letters
+    assert.equal(profile.topProfile[6], -1);
+    assert.equal(profile.bottomProfile[6], -1);
+    // Bin 2 (x=8..12) sits on left letter, bin 9 (x=36..40) on right letter
+    assert.equal(profile.topProfile[2], 6);
+    assert.equal(profile.bottomProfile[2], 35);
+    assert.equal(profile.topProfile[9], 10);
+    assert.equal(profile.bottomProfile[9], 37);
+
+    const waCollider: ActiveCollider = {
+      el: {} as Element,
+      kind: 'wordart',
+      fixed: false,
+      borderRadius: 0,
+      borderBottomRadius: 0,
+      ringOutset: 0,
+      left: 100,
+      top: 200,
+      width,
+      height,
+      right: 100 + width,
+      bottom: 200 + height,
+      radius: 20,
+      cx: 100 + width * 0.5,
+      cy: 200 + height * 0.5,
+      wordart: profile,
+      state: {
+        binWidth: 4,
+        snowBins: new Float32Array(profile.numBins),
+        drips: [],
+        icicles: [],
+        leaves: [],
+        lastWidth: width,
+      },
+    };
+
+    assert.equal(colliderTopYAt(waCollider, 10), 206);
+    assert.equal(colliderTopYAt(waCollider, 26), null);
+    assert.equal(colliderBottomYAt(waCollider, 26), null);
+    assert.ok(colliderBottomYAt(waCollider, 38)! > 235);
+    assert.equal(maxSnowDepthAtBin(waCollider, 6, 16), 0);
+    assert.ok(maxSnowDepthAtBin(waCollider, 2, 16) > 4);
+
+    const attachX = sampleBottomAttachX(waCollider);
+    assert.ok(colliderBottomYAt(waCollider, attachX) !== null);
+  });
+
+  it('builds curved shoulder profiles in synthetic glyph fallback for round letters', () => {
+    const profile = buildSyntheticGlyphProfile(
+      [
+        { char: 'S', rx: 4, ry: 2, rw: 28, rh: 36 },
+        { char: 'o', rx: 38, ry: 2, rw: 24, rh: 36 },
+      ],
+      70,
+      40,
+      34,
+      4,
+    );
+    assert.ok(profile.solidBins.length >= 6);
+    assert.equal(profile.topProfile[8], -1);
+    assert.ok(profile.dripAnchorBins.length >= 1);
+  });
+
+  it('sheds snow chunks, drops, icicles, and leaves on button hover/click and scale animation without false scroll shedding', () => {
+    const makeEl = (tag: string, cls: string, text: string, rectData: { left: number; top: number; width: number; height: number }) => {
+      const attrs = new Map<string, string>();
+      const classes = new Set(cls.split(/\s+/).filter(Boolean));
+      const el = {
+        tagName: tag.toUpperCase(),
+        className: cls,
+        textContent: text,
+        isConnected: true,
+        children: [] as unknown[],
+        childNodes: [{ nodeType: 3, nodeValue: text }],
+        parentElement: null as unknown,
+        classList: {
+          contains: (c: string) => classes.has(c),
+        },
+        hasAttribute: (k: string) => attrs.has(k),
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+        removeAttribute: (k: string) => attrs.delete(k),
+        closest: () => null,
+        contains: (other: unknown) => other === el,
+        getBoundingClientRect: () => ({
+          ...rectData,
+          right: rectData.left + rectData.width,
+          bottom: rectData.top + rectData.height,
+        }),
+      };
+      return el;
+    };
+
+    const btnRect = { left: 200, top: 260, width: 160, height: 42 };
+    const btnEl = makeEl('BUTTON', 'start-btn', 'NEW GAME', btnRect);
+    const waRect = { left: 220, top: 180, width: 180, height: 48 };
+    const waEl = makeEl('H1', 'wordart-title', 'Sonder', waRect);
+
+    const g = globalThis as Record<string, unknown>;
+    const prevDoc = g['document'];
+    const prevWin = g['window'];
+    const prevGetComp = g['getComputedStyle'];
+    const prevEl = g['Element'];
+
+    const fakeCtor = function FakeElement() {} as unknown as typeof Element;
+    g['Element'] = fakeCtor;
+    Object.setPrototypeOf(btnEl, fakeCtor.prototype);
+    Object.setPrototypeOf(waEl, fakeCtor.prototype);
+
+    let scrollYVal = 0;
+    const prevScrollYDesc = Object.getOwnPropertyDescriptor(globalThis, 'scrollY');
+    g['window'] = { scrollX: 0, scrollY: 0, innerWidth: 1280, innerHeight: 720 };
+    Object.defineProperty(g['window'], 'scrollY', { get: () => scrollYVal, configurable: true });
+    g['document'] = {
+      documentElement: {},
+      querySelectorAll: (sel: string) => {
+        if (sel.includes('h1') || sel.includes('wordart')) return [waEl];
+        if (sel.includes('button') || sel.includes('pill')) return [btnEl];
+        return [];
+      },
+      createRange: () => {
+        let curNode: { nodeValue?: string } = { nodeValue: '' };
+        let startIdx = 0;
+        return {
+          setStart: (n: { nodeValue?: string }, idx: number) => {
+            curNode = n;
+            startIdx = idx;
+          },
+          setEnd: () => {},
+          getBoundingClientRect: () => ({
+            left: waRect.left + startIdx * 28,
+            top: waRect.top + 4,
+            width: Math.max(8, curNode.nodeValue ? 24 : 8),
+            height: 40,
+          }),
+        };
+      },
+      createElement: () => ({ width: 0, height: 0, getContext: () => null }),
+    };
+    g['getComputedStyle'] = (el: unknown) => {
+      if (el === waEl) {
+        return {
+          display: 'block',
+          visibility: 'visible',
+          opacity: '1',
+          position: 'static',
+          overflowX: 'visible',
+          overflowY: 'visible',
+          zIndex: 'auto',
+          backgroundColor: 'rgba(0, 0, 0, 0)',
+          backgroundImage: 'linear-gradient(135deg, #fff, #e74c3c)',
+          webkitBackgroundClip: 'text',
+          backgroundClip: 'text',
+          fontSize: '40px',
+          fontWeight: '900',
+          fontStyle: 'normal',
+          fontFamily: 'sans-serif',
+          lineHeight: '44px',
+          borderTopWidth: '0px',
+          borderTopStyle: 'none',
+          borderTopColor: 'transparent',
+          borderTopLeftRadius: '0px',
+          boxShadow: 'none',
+          backdropFilter: 'none',
+        };
+      }
+      return {
+        display: 'inline-block',
+        visibility: 'visible',
+        opacity: '1',
+        position: 'relative',
+        overflowX: 'visible',
+        overflowY: 'visible',
+        zIndex: 'auto',
+        backgroundColor: 'rgb(231, 76, 60)',
+        backgroundImage: 'none',
+        fontSize: '16px',
+        fontWeight: '700',
+        borderTopWidth: '1px',
+        borderTopStyle: 'solid',
+        borderTopColor: 'rgba(255,255,255,0.2)',
+        borderTopLeftRadius: '12px',
+        borderBottomLeftRadius: '12px',
+        boxShadow: 'none',
+        backdropFilter: 'none',
+      };
+    };
+
+    try {
+      assert.equal(
+        isWordartCandidate(waEl as unknown as Element, waRect, getComputedStyle(waEl as unknown as Element)),
+        true,
+      );
+
+      // Even with a custom selector + classify (like Jordan Banana), wordart is still auto-discovered
+      const engine = new SurfacePhysicsEngine({
+        selector: '.pill-custom',
+        classify: () => 'rect',
+      });
+      engine.refreshColliders(1280, 720, true);
+      const waCol = engine.colliders.find((c) => c.el === (waEl as unknown as Element));
+      const btnCol = engine.colliders.find((c) => c.el === (btnEl as unknown as Element));
+      assert.ok(waCol, 'expected wordart element to be discovered alongside custom selector');
+      assert.equal(waCol.kind, 'wordart');
+      assert.ok(btnCol, 'expected button element to be discovered');
+
+      // Load snow, drips, icicles, and leaves onto the button
+      btnCol.state.snowBins.fill(7);
+      btnCol.state.drips.push({ relX: 0.5, radius: 1.8, maxRadius: 2.8, shimmerPhase: 0 });
+      btnCol.state.icicles.push({ relX: 80, length: 9, targetLength: 14, baseWidth: 3.5, glintPhase: 0, lean: 0 });
+      btnCol.state.leaves.push({ relX: 40, rot: 0.2, colorIdx: 0, size: 5, flutterPhase: 0, isPetal: false });
+
+      // Seed initial kinematic bounds, then simulate smooth page scroll -> zero shedding
+      engine.syncBounds(true, 0);
+      scrollYVal = 120;
+      btnRect.top -= 120;
+      waRect.top -= 120;
+      engine.shiftBoundsByScroll(120);
+      engine.syncBounds(true, 0);
+      assert.equal(engine.totalAnimationShedEvents, 0);
+
+      // Simulate CSS hover scale(1.05) + click interaction -> sheds chunks, drips, icicles, leaves
+      const tBefore = btnCol.state.kinPrevAt!;
+      btnCol.state.kinPrevAt = tBefore - 40;
+      btnRect.left -= 4;
+      btnRect.top -= 2;
+      btnRect.width += 10;
+      btnRect.height += 4;
+      engine.syncBounds(true, 0);
+      assert.ok(engine.totalAnimationShedEvents >= 1);
+      assert.ok(engine.sloughChunks.length >= 2);
+      assert.ok(engine.puffs.length >= 4);
+
+      // Explicit click interaction snaps remaining/added material & queues ejected leaves into step()
+      btnCol.state.snowBins.fill(6);
+      btnCol.state.leaves.push({ relX: 70, rot: 0.1, colorIdx: 1, size: 5, flutterPhase: 0, isPetal: false });
+      engine.onElementInteraction(btnEl as unknown as Element, 'click', btnRect.left + 80, btnRect.top + 20);
+      const released: { x: number; y: number }[] = [];
+      engine.step(0.016, 'snow', 3, 'winter', 8, released as never);
+      assert.ok(released.length >= 1 || btnCol.state.leaves.length === 0);
+    } finally {
+      if (prevDoc === undefined) delete g['document'];
+      else g['document'] = prevDoc;
+      if (prevWin === undefined) delete g['window'];
+      else g['window'] = prevWin;
+      if (prevGetComp === undefined) delete g['getComputedStyle'];
+      else g['getComputedStyle'] = prevGetComp;
+      if (prevEl === undefined) delete g['Element'];
+      else g['Element'] = prevEl;
+      if (prevScrollYDesc) Object.defineProperty(globalThis, 'scrollY', prevScrollYDesc);
+    }
   });
 });

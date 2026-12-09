@@ -18,6 +18,11 @@ import {
 import type { Season } from './seasonalTheme';
 import { createSeededRng, generateTurbulenceSeries1D, hashSeed } from './spectralNoise';
 import type { AerosolRegime, WeatherCondition } from './weatherCatalog';
+import {
+  extractWordartContour,
+  isWordartCandidate,
+  type WordartContourProfile,
+} from './wordartContour';
 
 /**
  * DOM-aware physical accumulation, collision, pendant drips, freezing-rain icicles,
@@ -28,7 +33,7 @@ import type { AerosolRegime, WeatherCondition } from './weatherCatalog';
  * card, button, badge, pill, sensor tile, header, or circular emblem.
  */
 
-export type ColliderKind = 'circle' | 'pill' | 'rect' | 'header';
+export type ColliderKind = 'circle' | 'pill' | 'rect' | 'header' | 'wordart';
 
 export interface SurfaceColliderOptions {
   /** Override comma-separated CSS selector list discovered during scans. */
@@ -63,6 +68,8 @@ export interface ActiveCollider {
   cy: number;
   /** Unobstructed vertical clearance in px above the collider's top edge. */
   topClearance?: number | undefined;
+  /** Per-bin glyph contour profile when `kind === 'wordart'`. */
+  wordart?: WordartContourProfile | undefined;
   state: ColliderState;
 }
 
@@ -174,6 +181,17 @@ export interface ColliderState {
   pollenDust?: number | undefined;
   rimeNeedles?: RimeNeedle[] | undefined;
   sloughCooldown?: number | undefined;
+  /** Previous scroll-compensated frame bounds for button/animation kinematic shedding. */
+  kinPrevLeft?: number | undefined;
+  kinPrevTop?: number | undefined;
+  kinPrevWidth?: number | undefined;
+  kinPrevHeight?: number | undefined;
+  kinPrevAt?: number | undefined;
+  kinVx?: number | undefined;
+  kinVy?: number | undefined;
+  animImpulseCooldown?: number | undefined;
+  idlePulseCooldown?: number | undefined;
+  hotTrackUntil?: number | undefined;
 }
 
 export interface FallingDropFragment {
@@ -250,6 +268,25 @@ export const DEFAULT_COLLIDER_SELECTOR = [
   'button:not([data-wfx-ignore])',
 ].join(',');
 
+export const WORDART_DISCOVER_SELECTOR = [
+  '[data-wfx-wordart]',
+  '[data-wfx-text]',
+  '.wfx-wordart',
+  'h1',
+  'h2',
+  'h1 span',
+  'h2 span',
+  '[class*="wordart"]',
+  '[class*="font-display"]',
+].join(',');
+
+export const INTERACTIVE_BUTTON_SELECTOR = [
+  'button:not([data-wfx-ignore])',
+  '[role="button"]:not([data-wfx-ignore])',
+  'a[href][class*="btn"]:not([data-wfx-ignore])',
+  '[class*="pill"]:not([data-wfx-ignore])',
+].join(',');
+
 export const AUTO_DISCOVER_SELECTOR = [
   'header',
   'nav',
@@ -261,6 +298,8 @@ export const AUTO_DISCOVER_SELECTOR = [
   'section',
   'article',
   'aside',
+  'h1',
+  'h2',
   '[role="button"]',
   '[role="banner"]',
   '[role="region"]',
@@ -279,6 +318,8 @@ export const AUTO_DISCOVER_SELECTOR = [
   '[class*="tile"]',
   '[class*="widget"]',
   '[class*="surface"]',
+  '[class*="wordart"]',
+  '[class*="font-display"]',
 ].join(',');
 
 /** Parse CSS color string opacity in [0, 1]. Returns 0 for transparent/none. */
@@ -318,6 +359,8 @@ export interface VisualSurfaceStyleInput {
   tagName: string;
   backgroundColor?: string | undefined;
   backgroundImage?: string | undefined;
+  backgroundClip?: string | undefined;
+  webkitBackgroundClip?: string | undefined;
   borderTopWidth?: string | undefined;
   borderTopStyle?: string | undefined;
   borderTopColor?: string | undefined;
@@ -344,8 +387,11 @@ export function hasVisualSurfaceStyle(style: VisualSurfaceStyleInput): boolean {
 
   if (tag === 'CANVAS') return true;
 
-  const hasFill = parseCssAlpha(style.backgroundColor) >= 0.08;
-  const hasBgImage = Boolean(style.backgroundImage && style.backgroundImage !== 'none');
+  const clipRaw = (style.webkitBackgroundClip || style.backgroundClip || '').toLowerCase();
+  const isBgClipText = clipRaw.includes('text');
+
+  const hasFill = !isBgClipText && parseCssAlpha(style.backgroundColor) >= 0.08;
+  const hasBgImage = !isBgClipText && Boolean(style.backgroundImage && style.backgroundImage !== 'none');
 
   const topBw = Number.parseFloat(style.borderTopWidth ?? style.borderWidth ?? '0') || 0;
   const topBs = (style.borderTopStyle ?? style.borderStyle ?? 'none').toLowerCase();
@@ -446,6 +492,9 @@ export function classifyElementGeometry(input: ElementGeometryInput): ColliderKi
 }
 
 function getExplicitColliderKind(el: Element): ColliderKind | null {
+  if (el.hasAttribute('data-wfx-wordart') || el.hasAttribute('data-wfx-text') || el.classList.contains('wfx-wordart')) {
+    return 'wordart';
+  }
   if (el.hasAttribute('data-wfx-circle') || el.classList.contains('wfx-circle') || el.hasAttribute('data-jb-hero-logo')) {
     return 'circle';
   }
@@ -560,6 +609,12 @@ export function colliderTopYAt(col: ActiveCollider, dxFromLeft: number): number 
   if (col.kind === 'header') {
     return null;
   }
+  if (col.kind === 'wordart' && col.wordart) {
+    const bin = Math.max(0, Math.min(col.wordart.numBins - 1, Math.floor(dxFromLeft / col.wordart.binWidth)));
+    const topOff = col.wordart.topProfile[bin] ?? -1;
+    if (topOff < 0) return null;
+    return col.top + topOff;
+  }
   if (col.kind === 'circle') {
     const r = col.radius;
     const dx = dxFromLeft - r;
@@ -594,6 +649,12 @@ export function colliderBottomYAt(col: ActiveCollider, dxFromLeft: number): numb
     if (dxFromLeft < 4 || dxFromLeft > col.width - 4) return null;
     return col.bottom - 0.5;
   }
+  if (col.kind === 'wordart' && col.wordart) {
+    const bin = Math.max(0, Math.min(col.wordart.numBins - 1, Math.floor(dxFromLeft / col.wordart.binWidth)));
+    const botOff = col.wordart.bottomProfile[bin] ?? -1;
+    if (botOff < 0) return null;
+    return col.top + botOff - 0.5;
+  }
   if (col.kind === 'circle') {
     const r = col.radius;
     const dx = dxFromLeft - r;
@@ -621,6 +682,25 @@ export function colliderBottomYAt(col: ActiveCollider, dxFromLeft: number): numb
 
 /** Pick a valid horizontal offset inside `[0, col.width]` where underside ice/water can cling. */
 export function sampleBottomAttachX(col: ActiveCollider, biasAbsX?: number): number {
+  if (col.kind === 'wordart' && col.wordart) {
+    const anchors = col.wordart.dripAnchorBins.length > 0 ? col.wordart.dripAnchorBins : col.wordart.solidBins;
+    if (anchors.length > 0) {
+      let chosenBin = anchors[Math.floor(Math.random() * anchors.length)]!;
+      if (biasAbsX != null && Math.random() < 0.72) {
+        const targetBin = Math.floor((biasAbsX - col.left) / col.wordart.binWidth);
+        let bestDist = Infinity;
+        for (let i = 0; i < anchors.length; i++) {
+          const b = anchors[i]!;
+          const dist = Math.abs(b - targetBin);
+          if (dist < bestDist) {
+            bestDist = dist;
+            chosenBin = b;
+          }
+        }
+      }
+      return (chosenBin + 0.5) * col.wordart.binWidth;
+    }
+  }
   let minX = 8;
   let maxX = Math.max(8, col.width - 8);
   if (col.kind === 'circle') {
@@ -649,11 +729,38 @@ export function maxSnowDepthAtBin(col: ActiveCollider, binIdx: number, globalMax
   const thermal = col.state.thermalBias ?? 1.0;
   let effMax = globalMax * spectralMod * thermal;
 
+  if (col.kind === 'wordart' && col.wordart) {
+    const tp = col.wordart.topProfile;
+    const bp = col.wordart.bottomProfile;
+    const topOff = tp[binIdx] ?? -1;
+    if (topOff < 0) return 0;
+    const glyphH = Math.max(6, (bp[binIdx] ?? col.height) - topOff);
+    let waMax = Math.min(effMax * 0.68, Math.max(4.5, glyphH * 0.28));
+    if (col.topClearance !== undefined) {
+      waMax = Math.min(
+        waMax,
+        col.topClearance < 2 ? 0 : Math.max(Math.min(6, col.topClearance - 1), col.topClearance - 2),
+      );
+    }
+    const prevOff = binIdx > 0 ? (tp[binIdx - 1] ?? -1) : -1;
+    const nextOff = binIdx + 1 < count ? (tp[binIdx + 1] ?? -1) : -1;
+    const leftEdge = prevOff < 0 || Math.abs(topOff - prevOff) > 7;
+    const rightEdge = nextOff < 0 || Math.abs(topOff - nextOff) > 7;
+    if (leftEdge && rightEdge) return waMax * 0.52;
+    if (leftEdge || rightEdge) return waMax * 0.64;
+    return waMax;
+  }
+
   if (col.kind === 'pill' || col.height < 52) {
     effMax = Math.min(effMax, Math.max(4, col.height * 0.34));
   }
   if (col.topClearance !== undefined) {
-    effMax = Math.min(effMax, Math.max(0, col.topClearance - 3));
+    if (col.topClearance < 2.5) return 0;
+    const clearCap =
+      col.kind === 'pill'
+        ? Math.max(Math.min(5.5, col.topClearance - 1.5), col.topClearance - 3)
+        : Math.max(0, col.topClearance - 3);
+    effMax = Math.min(effMax, clearCap);
   }
   if (effMax <= 0) return 0;
 
@@ -698,6 +805,8 @@ function isWfxUiChrome(el: Element): boolean {
 
 function isExplicitColliderAttr(el: Element): boolean {
   return (
+    el.hasAttribute('data-wfx-wordart') ||
+    el.hasAttribute('data-wfx-text') ||
     el.hasAttribute('data-wfx-circle') ||
     el.hasAttribute('data-wfx-pill') ||
     el.hasAttribute('data-wfx-surface') ||
@@ -706,6 +815,7 @@ function isExplicitColliderAttr(el: Element): boolean {
     el.hasAttribute('data-sensor-frost') ||
     el.hasAttribute('data-jb-hero-logo') ||
     el.hasAttribute('data-jb-frost-pill') ||
+    el.classList.contains('wfx-wordart') ||
     el.classList.contains('wfx-circle') ||
     el.classList.contains('wfx-pill') ||
     el.classList.contains('wfx-surface') ||
@@ -815,6 +925,7 @@ function isTopEdgeExposed(
   W: number,
   H: number,
   maxSamples = 6,
+  isWordart = false,
 ): boolean {
   if (typeof document === 'undefined' || typeof document.elementsFromPoint !== 'function') {
     return true;
@@ -856,7 +967,11 @@ function isTopEdgeExposed(
       }
       if (!topHit) continue;
       if (topHit === el || el.contains(topHit)) return true;
-      if (pointerNone && el.parentElement && (topHit === el.parentElement || el.parentElement.contains(topHit))) {
+      if (
+        (pointerNone || isWordart) &&
+        el.parentElement &&
+        (topHit === el.parentElement || el.parentElement.contains(topHit))
+      ) {
         return true;
       }
     }
@@ -907,6 +1022,7 @@ export class SurfacePhysicsEngine {
   private classify: (el: Element) => ColliderKind;
   private customClassify: boolean;
   private autoDiscover: boolean;
+  private autoDiscoverInteractiveAndWordart: boolean;
   private maxColliders: number;
   private circleRingOutset: number;
   private excludeAncestor: string;
@@ -916,7 +1032,9 @@ export class SurfacePhysicsEngine {
   public iceShards: FallingIceShard[] = [];
   public sloughChunks: SnowSloughChunk[] = [];
   public puffs: DislodgedPuff[] = [];
+  private pendingEjectedLeaves: EjectedLeaf[] = [];
   public totalSloughEvents = 0;
+  public totalAnimationShedEvents = 0;
   public currentSnowDensityKgM3 = 110;
   private _averageWetness = 0;
   private thermalThawPulse = 0;
@@ -942,6 +1060,8 @@ export class SurfacePhysicsEngine {
 
   private lastScanAt = 0;
   private lastBoundsSyncAt = 0;
+  private lastBoundsScrollX = 0;
+  private lastBoundsScrollY = 0;
   private colliderScanMs = 300;
   private occlusionSamples = 6;
 
@@ -951,6 +1071,7 @@ export class SurfacePhysicsEngine {
     this.customClassify = options.classify !== undefined;
     this.classify = options.classify ?? defaultClassifyElement;
     this.autoDiscover = options.autoDiscover ?? !this.customSelector;
+    this.autoDiscoverInteractiveAndWordart = options.autoDiscover !== false;
     this.maxColliders = options.maxColliders ?? 48;
     this.circleRingOutset = options.circleRingOutset ?? 4;
     this.excludeAncestor = options.excludeAncestor ?? '[role="dialog"]';
@@ -970,8 +1091,10 @@ export class SurfacePhysicsEngine {
     }
     if (options.autoDiscover !== undefined) {
       this.autoDiscover = options.autoDiscover;
+      this.autoDiscoverInteractiveAndWordart = options.autoDiscover;
     } else if (options.selector !== undefined) {
       this.autoDiscover = false;
+      this.autoDiscoverInteractiveAndWordart = true;
     }
     if (options.maxColliders !== undefined) this.maxColliders = options.maxColliders;
     if (options.circleRingOutset !== undefined) this.circleRingOutset = options.circleRingOutset;
@@ -1004,7 +1127,11 @@ export class SurfacePhysicsEngine {
       col.top -= deltaY;
       col.bottom -= deltaY;
       col.cy -= deltaY;
+      if (col.state.kinPrevTop !== undefined) {
+        col.state.kinPrevTop -= deltaY;
+      }
     }
+    this.lastBoundsScrollY += deltaY;
     for (let i = 0; i < this.fallingDrops.length; i++) {
       this.fallingDrops[i]!.y -= deltaY;
     }
@@ -1033,7 +1160,7 @@ export class SurfacePhysicsEngine {
       const col = this.colliders[i]!;
       if (!(col.el instanceof HTMLElement)) continue;
       if (col.el.hasAttribute('data-wfx-temp-frost') || col.el.hasAttribute('data-sensor-frost') || col.el.hasAttribute('data-wfx-no-frost')) continue;
-      if (col.kind === 'header' || col.kind === 'circle') continue;
+      if (col.kind === 'header' || col.kind === 'circle' || col.kind === 'wordart') continue;
       activeSet.add(col.el);
 
       const wBucket = Math.round(col.width / 32);
@@ -1108,26 +1235,408 @@ export class SurfacePhysicsEngine {
     }
   }
 
-  /** Advance bounds of every currently tracked collider in <0.1ms so animations stay scroll-locked. */
-  public syncBounds(force = true, minIntervalMs = 0): void {
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (!force && minIntervalMs > 0 && now - this.lastBoundsSyncAt < minIntervalMs) {
-      return;
+  /**
+   * Dislodge snow chunks, powder spindrift, hanging drips, icicles, and settled leaves
+   * from a collider when its button/card animates, hovers, scales, or is clicked.
+   */
+  private dislodgeColliderMaterial(
+    col: ActiveCollider,
+    opts: {
+      strength: number;
+      vx?: number;
+      vy?: number;
+      scaleSign?: number;
+      focalX?: number | undefined;
+      gentleOnly?: boolean;
+    },
+  ): void {
+    const st = col.state;
+    const bins = st.snowBins;
+    const gentle = Boolean(opts.gentleOnly);
+    const strength = Math.max(0.05, Math.min(1, opts.strength));
+    const evVx = Math.max(-240, Math.min(240, opts.vx ?? 0));
+    const evVy = Math.max(-220, Math.min(220, opts.vy ?? 0));
+    const density = st.snowDensityKgM3 ?? this.currentSnowDensityKgM3;
+    const lwc = st.lwc ?? 0;
+    let shedAny = false;
+    let snowChunksSpawned = false;
+
+    if (col.kind !== 'header' && bins.length > 0) {
+      if (gentle) {
+        let count = 0;
+        for (let b = 0; b < bins.length && count < 2; b++) {
+          const d = bins[b] ?? 0;
+          if (d < 1.8) continue;
+          const isShoulder = b <= 2 || b >= bins.length - 3 || b % 5 === 0;
+          if (!isShoulder) continue;
+          const cut = Math.min(0.45, d * 0.055);
+          bins[b] = Math.max(0, d - cut);
+          const relX = (b + 0.5) * st.binWidth;
+          const baseY = colliderTopYAt(col, relX) ?? col.top;
+          if (this.puffs.length < 78) {
+            this.puffs.push({
+              x: col.left + relX,
+              y: baseY - d * 0.8,
+              vx: evVx * 0.35 + (Math.random() - 0.5) * 38,
+              vy: Math.min(-14, evVy * 0.35 - 16 - Math.random() * 18),
+              r: 0.95 + Math.random() * 1.1,
+              age: 0,
+              maxAge: 0.36 + Math.random() * 0.22,
+              iceBlue: Math.random() > 0.45,
+            });
+          }
+          count++;
+          shedAny = true;
+        }
+      } else {
+        const frac = Math.min(0.68, 0.2 + strength * 0.42);
+        const focalRel = opts.focalX !== undefined ? opts.focalX - col.left : undefined;
+        const radiusPx = Math.max(28, col.width * 0.26);
+        const spawnBins: number[] = [];
+
+        for (let b = 0; b < bins.length; b++) {
+          const d = bins[b] ?? 0;
+          if (d < 0.7) continue;
+          const relX = (b + 0.5) * st.binWidth;
+          if (focalRel !== undefined) {
+            const dist = Math.abs(relX - focalRel);
+            if (dist <= radiusPx) {
+              const weight = 1 - (dist / radiusPx) * 0.55;
+              bins[b] = Math.max(0, d * (1 - frac * weight));
+              spawnBins.push(b);
+            }
+          } else if (Math.abs(opts.scaleSign ?? 0) > 0) {
+            const edgeFrac = relX / Math.max(1, col.width);
+            if (edgeFrac < 0.32 || edgeFrac > 0.68 || b % 4 === 0) {
+              bins[b] = Math.max(0, d * (1 - frac * (edgeFrac < 0.32 || edgeFrac > 0.68 ? 1 : 0.65)));
+              spawnBins.push(b);
+            }
+          } else if (b % 2 === 0 || d > 2.2) {
+            bins[b] = Math.max(0, d * (1 - frac * 0.8));
+            spawnBins.push(b);
+          }
+        }
+
+        if (spawnBins.length > 0) {
+          shedAny = true;
+          snowChunksSpawned = true;
+          const chunkCount = Math.min(5, Math.max(2, Math.round(1.5 + strength * 3.5)));
+          for (let k = 0; k < chunkCount && this.sloughChunks.length < 52; k++) {
+            const bi = spawnBins[Math.floor((k / chunkCount) * spawnBins.length)]!;
+            const relX = (bi + 0.5) * st.binWidth;
+            const baseY = colliderTopYAt(col, relX) ?? col.top;
+            const sideDir = relX >= col.width * 0.5 ? 1 : -1;
+            const origD = Math.max(2.6, bins[bi] ?? 3);
+            this.sloughChunks.push({
+              x: col.left + relX,
+              y: baseY - 2,
+              vx: sideDir * (22 + Math.random() * 44) + evVx * 0.45,
+              vy: -18 - Math.random() * 28 + evVy * 0.3,
+              width: Math.max(5.5, Math.min(14, 6 + strength * 7)),
+              height: Math.max(2.8, Math.min(7.5, origD * 0.68)),
+              rot: (Math.random() - 0.5) * 0.5,
+              rotSpeed: sideDir * (2.5 + Math.random() * 4),
+              densityKgM3: density,
+              lwc,
+              alpha: 0.94,
+              mode: lwc > 0.03 ? 'wet_slush' : 'slab_fracture',
+              sourceEl: col.el,
+            });
+          }
+          const puffCount = Math.min(12, Math.max(4, Math.round(4 + strength * 8)));
+          for (let p = 0; p < puffCount && this.puffs.length < 88; p++) {
+            const bi = spawnBins[Math.floor(Math.random() * spawnBins.length)]!;
+            const relX = (bi + 0.5) * st.binWidth;
+            const baseY = colliderTopYAt(col, relX) ?? col.top;
+            this.puffs.push({
+              x: col.left + relX + (Math.random() - 0.5) * 8,
+              y: baseY - 3,
+              vx: evVx * 0.35 + (Math.random() - 0.5) * 95,
+              vy: -26 - Math.random() * 48 + evVy * 0.25,
+              r: 1.0 + Math.random() * 1.4,
+              age: 0,
+              maxAge: 0.36 + Math.random() * 0.24,
+              iceBlue: Math.random() > 0.45,
+            });
+          }
+        }
+      }
     }
-    this.lastBoundsSyncAt = now;
+
+    if (!gentle) {
+      // Shake hanging underside droplets loose
+      for (let d = st.drips.length - 1; d >= 0; d--) {
+        const drip = st.drips[d]!;
+        if (Math.random() > 0.38 + strength * 0.6) continue;
+        const relX = col.width * drip.relX;
+        const attachY = colliderBottomYAt(col, relX);
+        if (attachY !== null && this.fallingDrops.length < 60) {
+          this.fallingDrops.push({
+            x: col.left + relX,
+            y: attachY + drip.radius,
+            vx: evVx * 0.3 + (Math.random() - 0.5) * 26,
+            vy: Math.max(24, evVy * 0.2 + 28),
+            r: Math.max(1.2, drip.radius * 0.78),
+            alpha: 0.8,
+          });
+          shedAny = true;
+        }
+        st.drips.splice(d, 1);
+      }
+
+      if ((st.wetness ?? 0) > 0.2 && strength >= 0.25) {
+        const sprayCount = Math.min(3, Math.max(1, Math.round(strength * 2.5)));
+        for (let s = 0; s < sprayCount && this.fallingDrops.length < 60; s++) {
+          const ax = sampleBottomAttachX(col, opts.focalX);
+          const attachY = colliderBottomYAt(col, ax);
+          if (attachY !== null) {
+            this.fallingDrops.push({
+              x: col.left + ax,
+              y: attachY + 1,
+              vx: evVx * 0.25 + (Math.random() - 0.5) * 32,
+              vy: 26 + Math.random() * 24,
+              r: 1.15 + Math.random() * 0.5,
+              alpha: 0.74,
+            });
+            shedAny = true;
+          }
+        }
+      }
+
+      // Snap hanging icicles & shake off windward rime crystals
+      let snapped = 0;
+      const snapLimit = Math.max(1, Math.round(strength * 3));
+      for (let k = st.icicles.length - 1; k >= 0 && snapped < snapLimit; k--) {
+        const ic = st.icicles[k]!;
+        if (ic.length < 3.5) continue;
+        const attachY = colliderBottomYAt(col, ic.relX);
+        if (attachY !== null && this.iceShards.length < 54) {
+          this.iceShards.push({
+            x: col.left + ic.relX + ic.lean * 0.5,
+            y: attachY + ic.length * 0.5,
+            vx: evVx * 0.35 + (Math.random() - 0.5) * 75,
+            vy: -12 + Math.random() * 35 + evVy * 0.25,
+            rot: 0,
+            rotSpeed: (Math.random() - 0.5) * 11,
+            len: ic.length * 0.78,
+            width: ic.baseWidth * 0.85,
+            alpha: 0.92,
+          });
+          shedAny = true;
+          snapped++;
+        }
+        st.icicles.splice(k, 1);
+      }
+
+      if (st.rimeNeedles && st.rimeNeedles.length > 0 && strength >= 0.25) {
+        const dropNeedles = Math.min(2, st.rimeNeedles.length);
+        for (let r = 0; r < dropNeedles; r++) {
+          const rn = st.rimeNeedles.pop();
+          if (rn && this.puffs.length < 88) {
+            this.puffs.push({
+              x: rn.side === -1 ? col.left : col.right,
+              y: col.top + col.height * rn.relY,
+              vx: rn.side * (24 + Math.random() * 30) + evVx * 0.3,
+              vy: -12 - Math.random() * 22,
+              r: 1.1,
+              age: 0,
+              maxAge: 0.35,
+              iceBlue: true,
+            });
+            shedAny = true;
+          }
+        }
+      }
+
+      // Flutter settled leaves/petals off buttons/titles
+      let leafFlutters = 0;
+      const leafCap = Math.max(1, Math.round(strength * 2));
+      for (let l = st.leaves.length - 1; l >= 0 && leafFlutters < leafCap; l--) {
+        const lf = st.leaves[l]!;
+        const lx = col.left + lf.relX;
+        const ly = (colliderTopYAt(col, lf.relX) ?? col.top) - 2;
+        st.leaves.splice(l, 1);
+        if (this.pendingEjectedLeaves.length < 32) {
+          this.pendingEjectedLeaves.push({
+            x: lx,
+            y: ly - 2,
+            vx: evVx * 0.45 + (Math.random() - 0.5) * 90,
+            vy: -38 - Math.random() * 44,
+            r: lf.size,
+            rot: lf.rot,
+            rotSpeed: (Math.random() - 0.5) * 7.5,
+            colorIdx: lf.colorIdx,
+            species: lf.species,
+            isPetal: lf.isPetal,
+          });
+        }
+        leafFlutters++;
+        shedAny = true;
+      }
+
+      if (shedAny) {
+        this.totalAnimationShedEvents++;
+        if (snowChunksSpawned) this.totalSloughEvents++;
+      }
+    }
+  }
+
+  /**
+   * React immediately when the user hovers, clicks, or triggers a CSS transition on a
+   * tracked DOM button, link, pill, or wordart title so animation impulses shed snow/drops/leaves.
+   */
+  public onElementInteraction(
+    target: EventTarget | null,
+    interaction: 'hover' | 'click' | 'transition',
+    clientX?: number,
+    clientY?: number,
+  ): void {
+    if (typeof Element === 'undefined' || !(target instanceof Element)) return;
+    if (isWfxUiChrome(target)) return;
+
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     for (let i = 0; i < this.colliders.length; i++) {
       const col = this.colliders[i]!;
+      if (col.kind === 'header') continue;
+      if (col.el !== target && !col.el.contains(target)) continue;
+
+      col.state.hotTrackUntil = now + 680;
+      const fx = clientX ?? col.cx;
+      if (interaction === 'click') {
+        col.state.animImpulseCooldown = 0;
+        this.dislodgeColliderMaterial(col, {
+          strength: 0.65,
+          vx: (Math.random() - 0.5) * 40,
+          vy: -36,
+          focalX: fx,
+        });
+        col.state.animImpulseCooldown = 0.16;
+        if (clientX !== undefined && clientY !== undefined) {
+          this.triggerBurst(clientX, clientY, 0.85);
+        }
+      } else if (interaction === 'hover') {
+        if ((col.state.animImpulseCooldown ?? 0) <= 0) {
+          this.dislodgeColliderMaterial(col, {
+            strength: 0.32,
+            vx: this.pointer.vx * 0.18,
+            vy: -24,
+            scaleSign: 1,
+            focalX: fx,
+          });
+          col.state.animImpulseCooldown = 0.24;
+        }
+      } else if (interaction === 'transition') {
+        if ((col.state.animImpulseCooldown ?? 0) <= 0) {
+          this.dislodgeColliderMaterial(col, {
+            strength: 0.26,
+            vx: 0,
+            vy: -18,
+            scaleSign: 1,
+            focalX: fx,
+          });
+          col.state.animImpulseCooldown = 0.24;
+        }
+      }
+      return;
+    }
+  }
+
+  /** Advance bounds of tracked colliders, detect CSS/keyframe motion, and keep scroll-locked. */
+  public syncBounds(force = true, minIntervalMs = 0): void {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    let anyHot = false;
+    for (let i = 0; i < this.colliders.length; i++) {
+      if ((this.colliders[i]!.state.hotTrackUntil ?? 0) > now) {
+        anyHot = true;
+        break;
+      }
+    }
+    if (!force && !anyHot && minIntervalMs > 0 && now - this.lastBoundsSyncAt < minIntervalMs) {
+      return;
+    }
+    const curScrollX = typeof window !== 'undefined' ? window.scrollX : this.lastBoundsScrollX;
+    const curScrollY = typeof window !== 'undefined' ? window.scrollY : this.lastBoundsScrollY;
+    const scrollDeltaX = curScrollX - this.lastBoundsScrollX;
+    const scrollDeltaY = curScrollY - this.lastBoundsScrollY;
+    this.lastBoundsScrollX = curScrollX;
+    this.lastBoundsScrollY = curScrollY;
+    this.lastBoundsSyncAt = now;
+
+    for (let i = 0; i < this.colliders.length; i++) {
+      const col = this.colliders[i]!;
+      const st = col.state;
       const rect = col.el.getBoundingClientRect();
       const o = col.ringOutset;
-      col.left = rect.left - o;
-      col.top = rect.top - o;
-      col.width = rect.width + o * 2;
-      col.height = rect.height + o * 2;
+      const newLeft = rect.left - o;
+      const newTop = rect.top - o;
+      const newW = rect.width + o * 2;
+      const newH = rect.height + o * 2;
+
+      if (
+        st.kinPrevAt !== undefined &&
+        st.kinPrevLeft !== undefined &&
+        st.kinPrevTop !== undefined &&
+        st.kinPrevWidth !== undefined &&
+        st.kinPrevHeight !== undefined &&
+        rect.width >= 8 &&
+        rect.height >= 6 &&
+        st.kinPrevWidth >= 8 &&
+        st.kinPrevHeight >= 6
+      ) {
+        const dt = (now - st.kinPrevAt) / 1000;
+        if (dt >= 0.004 && dt <= 0.35) {
+          const adjPrevLeft = col.fixed ? st.kinPrevLeft : st.kinPrevLeft - scrollDeltaX;
+          const adjPrevTop = col.fixed ? st.kinPrevTop : st.kinPrevTop - scrollDeltaY;
+          const dx = newLeft + newW * 0.5 - (adjPrevLeft + st.kinPrevWidth * 0.5);
+          const dy = newTop + newH * 0.5 - (adjPrevTop + st.kinPrevHeight * 0.5);
+          const dw = newW - st.kinPrevWidth;
+          const dh = newH - st.kinPrevHeight;
+
+          if (Math.abs(dx) >= 0.4 || Math.abs(dy) >= 0.4 || Math.abs(dw) >= 0.45 || Math.abs(dh) >= 0.45) {
+            const vx = dx / dt;
+            const vy = dy / dt;
+            const scaleVel = (Math.abs(dw) + Math.abs(dh)) / dt;
+            const motionSpeed = Math.hypot(vx, vy) + scaleVel * 0.9;
+            st.kinVx = vx;
+            st.kinVy = vy;
+
+            if (motionSpeed >= 26 && (st.animImpulseCooldown ?? 0) <= 0 && col.kind !== 'header') {
+              this.dislodgeColliderMaterial(col, {
+                strength: Math.min(1, 0.24 + motionSpeed / 170),
+                vx,
+                vy,
+                scaleSign: Math.sign(dw + dh),
+              });
+              st.animImpulseCooldown = 0.22;
+            } else if (motionSpeed >= 6.5 && (st.idlePulseCooldown ?? 0) <= 0 && col.kind !== 'header') {
+              this.dislodgeColliderMaterial(col, {
+                strength: 0.08,
+                vx,
+                vy,
+                scaleSign: Math.sign(dw + dh),
+                gentleOnly: true,
+              });
+              st.idlePulseCooldown = 1.35;
+            }
+          }
+        }
+      }
+
+      col.left = newLeft;
+      col.top = newTop;
+      col.width = newW;
+      col.height = newH;
       col.right = rect.right + o;
       col.bottom = rect.bottom + o;
       col.radius = Math.min(col.width, col.height) * 0.5;
       col.cx = col.left + col.width * 0.5;
       col.cy = col.top + col.height * 0.5;
+
+      st.kinPrevLeft = newLeft;
+      st.kinPrevTop = newTop;
+      st.kinPrevWidth = newW;
+      st.kinPrevHeight = newH;
+      st.kinPrevAt = now;
     }
     computeTopClearances(this.colliders);
   }
@@ -1140,11 +1649,37 @@ export class SurfacePhysicsEngine {
     }
     this.lastScanAt = now;
 
-    const candidateMap = new Map<Element, boolean>();
+    interface RawCandidateMeta {
+      explicit: boolean;
+      fromCustomSelector: boolean;
+    }
+    const candidateMap = new Map<Element, RawCandidateMeta>();
     const selectorNodes = document.querySelectorAll(this.selector);
     for (let i = 0; i < selectorNodes.length; i++) {
       const el = selectorNodes[i]!;
-      candidateMap.set(el, this.customSelector || isExplicitColliderAttr(el));
+      candidateMap.set(el, {
+        explicit: this.customSelector || isExplicitColliderAttr(el),
+        fromCustomSelector: true,
+      });
+    }
+
+    if (this.autoDiscoverInteractiveAndWordart) {
+      const waNodes = document.querySelectorAll(WORDART_DISCOVER_SELECTOR);
+      const waLimit = Math.min(waNodes.length, 90);
+      for (let i = 0; i < waLimit; i++) {
+        const el = waNodes[i]!;
+        if (!candidateMap.has(el)) {
+          candidateMap.set(el, { explicit: isExplicitColliderAttr(el), fromCustomSelector: false });
+        }
+      }
+      const btnNodes = document.querySelectorAll(INTERACTIVE_BUTTON_SELECTOR);
+      const btnLimit = Math.min(btnNodes.length, 120);
+      for (let i = 0; i < btnLimit; i++) {
+        const el = btnNodes[i]!;
+        if (!candidateMap.has(el)) {
+          candidateMap.set(el, { explicit: isExplicitColliderAttr(el), fromCustomSelector: false });
+        }
+      }
     }
 
     if (this.autoDiscover) {
@@ -1153,7 +1688,7 @@ export class SurfacePhysicsEngine {
       for (let i = 0; i < limit; i++) {
         const el = autoNodes[i]!;
         if (!candidateMap.has(el)) {
-          candidateMap.set(el, isExplicitColliderAttr(el));
+          candidateMap.set(el, { explicit: isExplicitColliderAttr(el), fromCustomSelector: false });
         }
       }
       if (candidateMap.size < 260) {
@@ -1170,7 +1705,7 @@ export class SurfacePhysicsEngine {
           for (let k = 0; k < kids.length && candidateMap.size < 260; k++) {
             const child = kids[k]!;
             if (!candidateMap.has(child)) {
-              candidateMap.set(child, isExplicitColliderAttr(child));
+              candidateMap.set(child, { explicit: isExplicitColliderAttr(child), fromCustomSelector: false });
             }
           }
         }
@@ -1193,13 +1728,14 @@ export class SurfacePhysicsEngine {
       right: number;
       bottom: number;
       area: number;
+      wordart?: WordartContourProfile | undefined;
     }
     const candidates: CandidateEntry[] = [];
 
-    for (const [el, explicit] of candidateMap) {
+    for (const [el, meta] of candidateMap) {
       if (this.excludeAncestor && el.closest(this.excludeAncestor)) continue;
       if (el.hasAttribute('data-wfx-ignore') || isWfxUiChrome(el)) continue;
-      if (!explicit && SKIP_AUTO_TAGS.has(el.tagName)) continue;
+      if (!meta.explicit && SKIP_AUTO_TAGS.has(el.tagName)) continue;
 
       const rect = el.getBoundingClientRect();
       if (rect.width < 32 || rect.height < 12) continue;
@@ -1207,38 +1743,48 @@ export class SurfacePhysicsEngine {
       if (rect.right < 0 || rect.left > W) continue;
 
       const cs = getComputedStyle(el);
+      const explicitKind = getExplicitColliderKind(el);
+      const wordartOk =
+        explicitKind === 'wordart' || (!explicitKind && isWordartCandidate(el, rect, cs));
       const fixed = isFixedOrSticky(el);
       const tl = parseCssBorderRadiusPx(cs.borderTopLeftRadius, rect.width, rect.height);
       const tr = parseCssBorderRadiusPx(cs.borderTopRightRadius, rect.width, rect.height) || tl;
       const bl = parseCssBorderRadiusPx(cs.borderBottomLeftRadius, rect.width, rect.height) || tl;
       const br = parseCssBorderRadiusPx(cs.borderBottomRightRadius, rect.width, rect.height) || tr;
 
-      const kind: ColliderKind = this.customClassify
-        ? this.classify(el)
-        : classifyElementGeometry({
-            tagName: el.tagName,
-            width: rect.width,
-            height: rect.height,
-            top: rect.top,
-            viewportWidth: W,
-            fixed,
-            borderTopLeftRadius: tl,
-            borderTopRightRadius: tr,
-            borderBottomLeftRadius: bl,
-            borderBottomRightRadius: br,
-            role: el.getAttribute('role'),
-            explicitKind: getExplicitColliderKind(el),
-          });
+      const kind: ColliderKind = explicitKind
+        ? explicitKind
+        : wordartOk
+          ? 'wordart'
+          : this.customClassify && meta.fromCustomSelector
+            ? this.classify(el)
+            : classifyElementGeometry({
+                tagName: el.tagName,
+                width: rect.width,
+                height: rect.height,
+                top: rect.top,
+                viewportWidth: W,
+                fixed,
+                borderTopLeftRadius: tl,
+                borderTopRightRadius: tr,
+                borderBottomLeftRadius: bl,
+                borderBottomRightRadius: br,
+                role: el.getAttribute('role'),
+                explicitKind: null,
+              });
 
       // Skip full-viewport page containers / backgrounds
       if (kind !== 'header' && rect.width >= W * 0.92 && rect.height >= H * 0.65) continue;
 
+      const explicit = meta.explicit || kind === 'wordart';
       if (!explicit) {
         const naturalWidth = el instanceof HTMLImageElement ? el.naturalWidth : undefined;
         const styleOk = hasVisualSurfaceStyle({
           tagName: el.tagName,
           backgroundColor: cs.backgroundColor,
           backgroundImage: cs.backgroundImage,
+          backgroundClip: (cs as unknown as { backgroundClip?: string }).backgroundClip,
+          webkitBackgroundClip: (cs as unknown as { webkitBackgroundClip?: string }).webkitBackgroundClip,
           borderTopWidth: cs.borderTopWidth,
           borderTopStyle: cs.borderTopStyle,
           borderTopColor: cs.borderTopColor,
@@ -1252,19 +1798,34 @@ export class SurfacePhysicsEngine {
       }
 
       if (!isElementVisibleAndUnclipped(el, rect, W, H, kind, visCache)) continue;
-      if (kind !== 'header' && !isTopEdgeExposed(el, rect, cs, W, H, this.occlusionSamples)) continue;
+      if (kind !== 'header' && !isTopEdgeExposed(el, rect, cs, W, H, this.occlusionSamples, kind === 'wordart')) {
+        continue;
+      }
 
       const customOutset = el.getAttribute('data-wfx-ring-outset');
       const ringOutset =
-        customOutset !== null ? Number.parseFloat(customOutset) || 0 : kind === 'circle' ? this.circleRingOutset : 0;
+        kind === 'wordart'
+          ? 0
+          : customOutset !== null
+            ? Number.parseFloat(customOutset) || 0
+            : kind === 'circle'
+              ? this.circleRingOutset
+              : 0;
       const effW = rect.width + ringOutset * 2;
       const effH = rect.height + ringOutset * 2;
       const borderRadius = Math.min(effH * 0.5, effW * 0.5, tl);
       const borderBottomRadius = Math.min(effH * 0.5, effW * 0.5, bl);
 
+      let wordartProfile: WordartContourProfile | undefined;
+      if (kind === 'wordart') {
+        const extracted = extractWordartContour(el, effW, effH, BIN_WIDTH);
+        if (!extracted || extracted.solidBins.length < 2) continue;
+        wordartProfile = extracted;
+      }
+
       candidates.push({
         el,
-        explicit,
+        explicit: meta.explicit,
         kind,
         fixed,
         borderRadius,
@@ -1277,6 +1838,7 @@ export class SurfacePhysicsEngine {
         right: rect.right + ringOutset,
         bottom: rect.bottom + ringOutset,
         area: effW * effH,
+        wordart: wordartProfile,
       });
     }
 
@@ -1296,7 +1858,7 @@ export class SurfacePhysicsEngine {
             break;
           }
         }
-        if (!drop) {
+        if (!drop && c.kind !== 'wordart') {
           for (let r = 0; r < rectCards.length; r++) {
             const rc = rectCards[r]!;
             if (rc.el !== c.el && rc.el.contains(c.el) && (c.height < 48 || c.width < rc.width * 0.85)) {
@@ -1317,8 +1879,11 @@ export class SurfacePhysicsEngine {
         const overlapX = Math.min(c.right, o.right) - Math.max(c.left, o.left);
         const minW = Math.min(c.width, o.width);
         if (overlapX > minW * 0.72 && Math.abs(c.top - o.top) <= 10) {
-          // Keep explicit over implicit, keep circle over wrapper, otherwise keep outer surface
-          const preferInner = (c.explicit && !o.explicit) || (c.kind === 'circle' && o.kind !== 'circle');
+          // Keep explicit over implicit, keep circle/inner wordart over wrapper, otherwise keep outer surface
+          const preferInner =
+            (c.explicit && !o.explicit) ||
+            (c.kind === 'circle' && o.kind !== 'circle') ||
+            c.kind === 'wordart';
           if (!preferInner) {
             drop = true;
             break;
@@ -1330,8 +1895,14 @@ export class SurfacePhysicsEngine {
 
     if (kept.length > this.maxColliders) {
       kept.sort((a, b) => {
-        const aScore = (a.explicit ? 1_000_000 : 0) + (a.kind === 'header' ? 500_000 : a.kind === 'circle' ? 250_000 : 0) + a.area;
-        const bScore = (b.explicit ? 1_000_000 : 0) + (b.kind === 'header' ? 500_000 : b.kind === 'circle' ? 250_000 : 0) + b.area;
+        const aScore =
+          (a.explicit ? 1_000_000 : 0) +
+          (a.kind === 'header' ? 500_000 : a.kind === 'wordart' ? 320_000 : a.kind === 'circle' ? 250_000 : 0) +
+          a.area;
+        const bScore =
+          (b.explicit ? 1_000_000 : 0) +
+          (b.kind === 'header' ? 500_000 : b.kind === 'wordart' ? 320_000 : b.kind === 'circle' ? 250_000 : 0) +
+          b.area;
         return bScore - aScore;
       });
       kept.length = this.maxColliders;
@@ -1369,6 +1940,7 @@ export class SurfacePhysicsEngine {
         radius: Math.min(c.width, c.height) * 0.5,
         cx: c.left + c.width * 0.5,
         cy: c.top + c.height * 0.5,
+        wordart: c.wordart,
         state,
       });
     }
@@ -1585,6 +2157,9 @@ export class SurfacePhysicsEngine {
       const dy = y - col.bottom;
       const projX = x - dy * slantDxPerDy;
       if (projX >= col.left + 8 && projX <= col.right - 8) {
+        if (col.kind === 'wordart' && colliderTopYAt(col, projX - col.left) === null) {
+          continue;
+        }
         return true;
       }
     }
@@ -1605,6 +2180,12 @@ export class SurfacePhysicsEngine {
     env: SurfaceStepEnv = {},
   ): void {
     const now = performance.now();
+    while (this.pendingEjectedLeaves.length > 0 && releasedLeavesOut.length < 24) {
+      const nextLeaf = this.pendingEjectedLeaves.shift();
+      if (nextLeaf) releasedLeavesOut.push(nextLeaf);
+    }
+    this.pendingEjectedLeaves.length = 0;
+
     if (this.pointer.active && now - this.pointer.lastMoveAt > 65) {
       this.pointer.vx *= 0.82;
       this.pointer.vy *= 0.82;
@@ -1654,6 +2235,12 @@ export class SurfacePhysicsEngine {
       const bins = st.snowBins;
       if ((st.sloughCooldown ?? 0) > 0) {
         st.sloughCooldown = Math.max(0, (st.sloughCooldown ?? 0) - dt);
+      }
+      if ((st.animImpulseCooldown ?? 0) > 0) {
+        st.animImpulseCooldown = Math.max(0, (st.animImpulseCooldown ?? 0) - dt);
+      }
+      if ((st.idlePulseCooldown ?? 0) > 0) {
+        st.idlePulseCooldown = Math.max(0, (st.idlePulseCooldown ?? 0) - dt);
       }
 
       // Surface wetness hysteresis (wets under precipitation/heavy condensation, dries via Penman/Dalton)
@@ -1715,7 +2302,11 @@ export class SurfacePhysicsEngine {
         const rate = dt * (condition === 'snow' ? 0.18 + intensity * 2.1 : 0.1 + intensity * 0.95);
         for (let i = 0; i < bins.length; i++) {
           const cap = maxSnowDepthAtBin(col, i, globalMax);
-          if ((bins[i] ?? 0) < cap * 0.78) {
+          if (cap <= 0) {
+            bins[i] = 0;
+            continue;
+          }
+          if ((bins[i] ?? 0) < cap * 0.92) {
             bins[i] = Math.min(cap, (bins[i] ?? 0) + rate * (0.7 + Math.sin(i * 0.9 + now * 0.002) * 0.3));
           }
         }
@@ -1759,6 +2350,11 @@ export class SurfacePhysicsEngine {
       }
 
       for (let i = 0; i < bins.length - 1; i++) {
+        if (col.kind === 'wordart' && col.wordart) {
+          const t0 = col.wordart.topProfile[i] ?? -1;
+          const t1 = col.wordart.topProfile[i + 1] ?? -1;
+          if (t0 < 0 || t1 < 0 || Math.abs(t0 - t1) > 7) continue;
+        }
         const diff = (bins[i] ?? 0) - (bins[i + 1] ?? 0);
         if (Math.abs(diff) > 1.25) {
           const move = diff * Math.min(0.32, dt * 6.5);
@@ -1771,23 +2367,29 @@ export class SurfacePhysicsEngine {
       const motion = this.motion?.active ? this.motion : null;
       const motionTiltRad = motion ? Math.asin(Math.min(0.95, Math.abs(motion.tiltX))) * 0.85 : 0;
       const effectiveWindMph = windMph + (motion ? motion.shakeG * 18 : 0);
-      if (col.kind !== 'header' && bins.length >= 6 && (st.sloughCooldown ?? 0) <= 0 && this.sloughChunks.length < 44) {
+      const minBinsForSlough = col.kind === 'wordart' ? 4 : 6;
+      const minPeakForSlough = col.kind === 'wordart' ? 2.4 : 3.2;
+      if (col.kind !== 'header' && bins.length >= minBinsForSlough && (st.sloughCooldown ?? 0) <= 0 && this.sloughChunks.length < 44) {
         let peakIdx = 0;
         let peakDepth = 0;
         let maxLocalSlopeRad = 0;
         for (let i = 1; i < bins.length - 1; i++) {
           const d = bins[i] ?? 0;
-          if (d <= 2.4) continue;
+          if (d <= 2.0) continue;
           const prevD = bins[i - 1] ?? 0;
           const nextD = bins[i + 1] ?? 0;
           const relX = (i + 0.5) * st.binWidth;
-          // Combine snow-height gradient + collider curved shoulder inclination + mobile tilt
-          const shoulderTilt =
-            col.kind === 'circle'
-              ? Math.asin(Math.min(0.95, Math.abs(relX - col.radius) / Math.max(1, col.radius)))
-              : relX < 18 || relX > col.width - 18
-                ? 0.48
-                : 0.14;
+          // Combine snow-height gradient + collider/letter shoulder inclination + mobile tilt
+          let shoulderTilt = 0.14;
+          if (col.kind === 'wordart' && col.wordart) {
+            const topOff = col.wordart.topProfile[i] ?? -1;
+            if (topOff < 0) continue;
+            shoulderTilt = Math.atan(Math.min(1.8, Math.abs(col.wordart.slopeProfile[i] ?? 0.35))) * 0.85;
+          } else if (col.kind === 'circle') {
+            shoulderTilt = Math.asin(Math.min(0.95, Math.abs(relX - col.radius) / Math.max(1, col.radius)));
+          } else if (relX < 18 || relX > col.width - 18) {
+            shoulderTilt = 0.48;
+          }
           const gradSlope = Math.atan2(Math.max(Math.abs(d - prevD), Math.abs(d - nextD)), st.binWidth * 0.72);
           const effectiveSlope = Math.min(Math.PI * 0.47, gradSlope * 0.62 + shoulderTilt + motionTiltRad);
           if (d * effectiveSlope > peakDepth * maxLocalSlopeRad) {
@@ -1797,7 +2399,7 @@ export class SurfacePhysicsEngine {
           }
         }
 
-        if (peakDepth >= 3.2) {
+        if (peakDepth >= minPeakForSlough) {
           const isOverhang = peakDepth > globalMax * 0.72 || maxLocalSlopeRad > 0.58;
           const res = evaluateMohrCoulombSlough({
             depthPx: peakDepth,
@@ -1922,7 +2524,8 @@ export class SurfacePhysicsEngine {
         }
       }
 
-      if (isWet && st.drips.length < 4 && Math.random() < dt * (0.55 + power * 0.5)) {
+      const meltDripping = avgDepth > 1.6 && (tempC > 0.2 || this.thermalThawPulse > 0 || col.kind === 'wordart');
+      if ((isWet || (meltDripping && avgDepth > 2.2)) && st.drips.length < 4 && Math.random() < dt * ((isWet ? 0.55 : 0.22) + power * 0.35)) {
         const ax = sampleBottomAttachX(col);
         st.drips.push({
           relX: ax / Math.max(1, col.width),
@@ -2260,15 +2863,30 @@ export class SurfacePhysicsEngine {
       if (col.kind !== 'header') {
         const bins = st.snowBins;
         let segStart = -1;
+        let prevBaseY: number | null = null;
         for (let i = 0; i <= bins.length; i++) {
           const val = i < bins.length ? (bins[i] ?? 0) : 0;
-          const active = i < bins.length && val > 0.35;
-          if (active && segStart === -1) {
+          const relX = i < bins.length ? Math.min(col.width, (i + 0.5) * st.binWidth) : 0;
+          const baseY = i < bins.length ? colliderTopYAt(col, relX) : null;
+          const minDepth = col.kind === 'wordart' ? 0.2 : 0.35;
+          const active = i < bins.length && val > minDepth && baseY !== null;
+          const hasStepJump =
+            active &&
+            col.kind === 'wordart' &&
+            baseY !== null &&
+            prevBaseY !== null &&
+            Math.abs(baseY - prevBaseY) > 7.5;
+
+          if (hasStepJump && segStart !== -1) {
+            this.drawSnowSegment(ctx, col, segStart, i - 1, isDark);
+            segStart = i;
+          } else if (active && segStart === -1) {
             segStart = i;
           } else if (!active && segStart !== -1) {
             this.drawSnowSegment(ctx, col, segStart, i - 1, isDark);
             segStart = -1;
           }
+          prevBaseY = active ? baseY : null;
         }
       }
 
@@ -2475,6 +3093,13 @@ export class SurfacePhysicsEngine {
       if (baseY === null) continue;
       const depth = bins[i] ?? 0;
       pts.push({ x: col.left + relX, baseY: baseY + 0.8, topY: baseY - depth });
+    }
+    if (pts.length === 1 && col.kind === 'wordart') {
+      const only = pts[0]!;
+      const half = Math.max(1.8, bw * 0.48);
+      pts[0] = { x: only.x - half, baseY: only.baseY, topY: only.baseY - Math.max(0.4, (only.baseY - only.topY) * 0.55) };
+      pts.push({ x: only.x, baseY: only.baseY, topY: only.topY });
+      pts.push({ x: only.x + half, baseY: only.baseY, topY: only.baseY - Math.max(0.4, (only.baseY - only.topY) * 0.55) });
     }
     if (pts.length < 2) return;
 

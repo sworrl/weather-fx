@@ -21,3 +21,4 @@ export * from './brandMark';
 export * from './attributionRegistry';
 export * from './performanceTuner';
 export * from './holidayRenderer';
+export * from './wordartContour';

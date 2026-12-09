@@ -44,6 +44,7 @@ import {
   type EjectedLeaf,
   type SurfaceColliderOptions,
 } from '../core/surfacePhysics';
+import { clearWordartContourCache } from '../core/wordartContour';
 import {
   WEATHER_CATALOG,
   type AerosolRegime,
@@ -952,16 +953,21 @@ export function AtmosphereLayer({
 
     let W = 0;
     let H = 0;
+    let SW = 0;
     let bandTop = 0;
     let bandHeight = 0;
+    let sDocLeft = 0;
+    let sDocTop = 0;
+    let aLeft = 0;
+    let aTop = 0;
     let currentDpr = 1;
     let lastScrollY = window.scrollY;
 
     const syncAirSize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, perfProfileRef.current.dprCap);
       currentDpr = dpr;
-      const cw = window.innerWidth || canvas.clientWidth || 1280;
-      const ch = window.innerHeight || canvas.clientHeight || 720;
+      const cw = canvas.clientWidth || document.documentElement.clientWidth || window.innerWidth || 1280;
+      const ch = canvas.clientHeight || document.documentElement.clientHeight || window.innerHeight || 720;
       const targetW = Math.round(cw * dpr);
       const targetH = Math.round(ch * dpr);
       if (canvas.width !== targetW || canvas.height !== targetH || W !== cw || H !== ch) {
@@ -971,11 +977,14 @@ export function AtmosphereLayer({
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       W = cw;
       H = ch;
+      const ar = canvas.getBoundingClientRect();
+      aLeft = ar.left;
+      aTop = ar.top;
     };
 
     const syncSurfaceBand = (forceResize = false) => {
       const dpr = Math.min(window.devicePixelRatio || 1, perfProfileRef.current.dprCap);
-      const vw = W || window.innerWidth || 1280;
+      const sw = surfaceCanvas.clientWidth || document.documentElement.clientWidth || W || 1280;
       const vh = H || window.innerHeight || 720;
       const scrollY = window.scrollY;
       lastScrollY = scrollY;
@@ -983,6 +992,7 @@ export function AtmosphereLayer({
 
       const outOfBand =
         scrollY < bandTop + 40 || scrollY + vh > bandTop + bandHeight - 40;
+      let bandUpdated = forceResize || outOfBand || bandHeight === 0 || SW !== sw;
 
       if (forceResize || outOfBand || bandHeight === 0) {
         const docH = Math.max(vh, document.documentElement.scrollHeight);
@@ -992,16 +1002,25 @@ export function AtmosphereLayer({
           bandHeight = Math.min(docH - bandTop, vh + pad * 2);
           surfaceCanvas.style.top = `${bandTop}px`;
           surfaceCanvas.style.height = `${bandHeight}px`;
+          bandUpdated = true;
         }
       }
 
-      const targetSW = Math.round(vw * dpr);
+      const targetSW = Math.round(sw * dpr);
       const targetSH = Math.round(bandHeight * dpr);
       if (surfaceCanvas.width !== targetSW || surfaceCanvas.height !== targetSH) {
         surfaceCanvas.width = targetSW;
         surfaceCanvas.height = targetSH;
+        bandUpdated = true;
       }
+      SW = sw;
       sCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      if (bandUpdated) {
+        const sr = surfaceCanvas.getBoundingClientRect();
+        sDocLeft = sr.left + window.scrollX;
+        sDocTop = sr.top + scrollY;
+      }
     };
 
     const baseWindMph = frost.windMph || weather.windMph || 5;
@@ -1012,9 +1031,10 @@ export function AtmosphereLayer({
     const drawSurfaceFrame = () => {
       physics.syncElementFrost(frostPower, isDarkTheme, windAngleDeg, spectralSeed);
       physics.syncBounds(false, perfProfileRef.current.boundsSyncMs);
-      const sTop = bandTop - lastScrollY;
-      sCtx.clearRect(0, 0, W, bandHeight);
-      physics.render(sCtx, isDarkTheme, 0, sTop, 'document');
+      const sLeft = sDocLeft - window.scrollX;
+      const sTop = sDocTop - lastScrollY;
+      sCtx.clearRect(0, 0, SW || W, bandHeight);
+      physics.render(sCtx, isDarkTheme, sLeft, sTop, 'document');
     };
 
     const resize = () => {
@@ -1033,11 +1053,37 @@ export function AtmosphereLayer({
       ro.observe(document.documentElement);
     }
 
+    let fontCancelled = false;
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (fontCancelled) return;
+        clearWordartContourCache();
+        physics.refreshColliders(W, H, true);
+        drawSurfaceFrame();
+      });
+    }
+
+    const INTERACTIVE_SEL =
+      'button, a[href], [role="button"], [onclick], [data-wfx-wordart], h1, h2, .wfx-pill, .jb-frost-bar';
     const onPointerMove = (e: PointerEvent) => physics.onPointerMove(e.clientX, e.clientY);
     const onPointerLeave = () => physics.onPointerLeave();
+    const onPointerOver = (e: PointerEvent) => {
+      if (!(e.target instanceof Element)) return;
+      const interactive = e.target.closest(INTERACTIVE_SEL);
+      if (!interactive) return;
+      const rel = e.relatedTarget;
+      if (rel instanceof Node && interactive.contains(rel)) return;
+      physics.onElementInteraction(interactive, 'hover', e.clientX, e.clientY);
+    };
     const onPointerDown = (e: PointerEvent) => {
       physics.onPointerMove(e.clientX, e.clientY);
+      physics.onElementInteraction(e.target, 'click', e.clientX, e.clientY);
       physics.triggerBurst(e.clientX, e.clientY, 1.0);
+    };
+    const onTransitionStart = (e: TransitionEvent) => {
+      if (e.propertyName === 'transform' || e.propertyName === 'scale' || e.propertyName === 'translate') {
+        physics.onElementInteraction(e.target, 'transition');
+      }
     };
     const onScroll = () => {
       const nextY = window.scrollY;
@@ -1052,7 +1098,9 @@ export function AtmosphereLayer({
     };
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerleave', onPointerLeave, { passive: true });
+    window.addEventListener('pointerover', onPointerOver, { passive: true });
     window.addEventListener('pointerdown', onPointerDown, { passive: true });
+    window.addEventListener('transitionstart', onTransitionStart, { passive: true });
     window.addEventListener('scroll', onScroll, { passive: true });
 
     const isMobile = W < 640;
@@ -2107,10 +2155,11 @@ export function AtmosphereLayer({
       }
 
       syncSurfaceBand(false);
-      const sTop = bandTop - lastScrollY;
-      sCtx.clearRect(0, 0, W, bandHeight);
-      physics.render(sCtx, isDark, 0, sTop, 'document');
-      physics.render(ctx, isDark, 0, 0, 'fixed');
+      const sLeft = sDocLeft - window.scrollX;
+      const sTop = sDocTop - lastScrollY;
+      sCtx.clearRect(0, 0, SW || W, bandHeight);
+      physics.render(sCtx, isDark, sLeft, sTop, 'document');
+      physics.render(ctx, isDark, aLeft, aTop, 'fixed');
 
       const workMs = performance.now() - workStart;
       workMsEma = workMsEma * 0.88 + workMs * 0.12;
@@ -2188,13 +2237,16 @@ export function AtmosphereLayer({
     rafId = requestAnimationFrame(step);
 
     return () => {
+      fontCancelled = true;
       if (rafId) cancelAnimationFrame(rafId);
       resizeFnRef.current = null;
       if (ro) ro.disconnect();
       window.removeEventListener('resize', resize);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerleave', onPointerLeave);
+      window.removeEventListener('pointerover', onPointerOver);
       window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('transitionstart', onTransitionStart);
       window.removeEventListener('scroll', onScroll);
       document.removeEventListener('visibilitychange', onVisibility);
     };
