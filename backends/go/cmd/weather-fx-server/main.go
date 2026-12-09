@@ -40,12 +40,14 @@ func main() {
 	}
 
 	mgr, err := weatherfx.NewManager(weatherfx.Config{
-		DataDir:       dataDir,
-		Repo:          repo,
-		GitHubAPIBase: os.Getenv("WEATHER_FX_GITHUB_API_URL"),
-		GitHubToken:   os.Getenv("WEATHER_FX_GITHUB_TOKEN"),
-		WebhookSecret: os.Getenv("WEATHER_FX_WEBHOOK_SECRET"),
-		DefaultPolicy: defPolicy,
+		DataDir:          dataDir,
+		Repo:             repo,
+		GitHubAPIBase:    os.Getenv("WEATHER_FX_GITHUB_API_URL"),
+		GitHubToken:      os.Getenv("WEATHER_FX_GITHUB_TOKEN"),
+		WebhookSecret:    os.Getenv("WEATHER_FX_WEBHOOK_SECRET"),
+		NotifyWebhookURL: os.Getenv("WEATHER_FX_NOTIFY_WEBHOOK"),
+		PolicyFilePath:   policyPath,
+		DefaultPolicy:    defPolicy,
 	})
 	if err != nil {
 		slog.Error("failed to initialize weather-fx manager", "err", err)

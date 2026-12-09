@@ -40,6 +40,10 @@ pub struct Policy {
     pub maintenance_window: MaintenanceWindow,
     pub holiday_display: String,
     pub repo: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub manifest_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notify_webhook_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,6 +66,8 @@ impl Default for Policy {
             maintenance_window: MaintenanceWindow::default(),
             holiday_display: "ephemeral".to_string(),
             repo: "sworrl/weather-fx".to_string(),
+            manifest_url: String::new(),
+            notify_webhook_url: String::new(),
             updated_by: None,
             updated_at: None,
         }
@@ -151,6 +157,8 @@ pub fn normalize_policy(mut policy: Policy) -> Policy {
         policy.branch = def.branch;
     }
     policy.pinned_ref = policy.pinned_ref.trim().to_string();
+    policy.manifest_url = policy.manifest_url.trim().to_string();
+    policy.notify_webhook_url = policy.notify_webhook_url.trim().to_string();
     policy.repo = policy.repo.trim().to_string();
     if policy.repo.is_empty() || !policy.repo.contains('/') {
         policy.repo = def.repo;

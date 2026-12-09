@@ -40,6 +40,8 @@ export interface WeatherFxUpdatePolicy {
   maintenanceWindow: MaintenanceWindow;
   holidayDisplay: HolidayDisplayMode;
   repo: string;
+  manifestUrl?: string | undefined;
+  notifyWebhookUrl?: string | undefined;
 }
 
 export interface InstalledReleaseInfo {
@@ -58,6 +60,7 @@ export interface RemoteReleaseInfo {
 }
 
 export interface RuntimeManifest {
+  active?: boolean | undefined;
   version: string;
   commitSha: string;
   shortSha: string;
@@ -72,7 +75,10 @@ export interface RuntimeManifest {
     js: string;
     css: string;
   };
-  holidayDisplay?: HolidayDisplayMode;
+  jsUrl?: string | undefined;
+  cssUrl?: string | undefined;
+  updatedAt?: number | undefined;
+  holidayDisplay?: HolidayDisplayMode | undefined;
 }
 
 export type SemverBump = 'none' | 'patch' | 'minor' | 'major' | 'downgrade';
@@ -213,6 +219,8 @@ export function normalizeUpdatePolicy(
 
   const branch = (src.branch ?? DEFAULT_UPDATE_POLICY.branch).trim() || 'main';
   const repo = (src.repo ?? DEFAULT_UPDATE_POLICY.repo).trim() || 'sworrl/weather-fx';
+  const manifestUrl = typeof src.manifestUrl === 'string' ? src.manifestUrl.trim() : '';
+  const notifyWebhookUrl = typeof src.notifyWebhookUrl === 'string' ? src.notifyWebhookUrl.trim() : '';
 
   return {
     enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_UPDATE_POLICY.enabled,
@@ -240,6 +248,8 @@ export function normalizeUpdatePolicy(
     },
     holidayDisplay,
     repo,
+    ...(manifestUrl ? { manifestUrl } : {}),
+    ...(notifyWebhookUrl ? { notifyWebhookUrl } : {}),
   };
 }
 

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{TimeZone, Utc};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -20,7 +21,9 @@ use weather_fx_updater::{
 struct MockGhState {
     base_url: String,
     active_release: Arc<AtomicU8>,
-    tamper_sha: Arc<std::sync::atomic::AtomicBool>,
+    tamper_sha: Arc<AtomicBool>,
+    omit_sha: Arc<AtomicBool>,
+    saw_etag: Arc<AtomicBool>,
     js_v1: Vec<u8>,
     css_v1: Vec<u8>,
     js_v2: Vec<u8>,
@@ -74,7 +77,9 @@ async fn end_to_end_pull_verify_webhook_rollback_and_http() {
     let mock_state = MockGhState {
         base_url: gh_base.clone(),
         active_release: Arc::new(AtomicU8::new(1)),
-        tamper_sha: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        tamper_sha: Arc::new(AtomicBool::new(false)),
+        omit_sha: Arc::new(AtomicBool::new(false)),
+        saw_etag: Arc::new(AtomicBool::new(false)),
         js_v1: js_v1.clone(),
         css_v1: css_v1.clone(),
         js_v2: js_v2.clone(),
@@ -84,15 +89,30 @@ async fn end_to_end_pull_verify_webhook_rollback_and_http() {
     let gh_app = Router::new()
         .route(
             "/repos/sworrl/weather-fx/releases/tags/latest-runtime",
-            get(|State(st): State<MockGhState>| async move {
-                Json(serde_json::json!({
-                    "tag_name": "latest-runtime",
-                    "assets": [
-                        {"name": "manifest.json", "url": format!("{}/assets/manifest.json", st.base_url)},
-                        {"name": "weather-fx-runtime.js", "url": format!("{}/assets/weather-fx-runtime.js", st.base_url)},
-                        {"name": "weather-fx-runtime.css", "url": format!("{}/assets/weather-fx-runtime.css", st.base_url)}
-                    ]
-                }))
+            get(|State(st): State<MockGhState>, headers: HeaderMap| async move {
+                let rel = st.active_release.load(Ordering::SeqCst);
+                let etag = format!("\"rust-etag-v{rel}\"");
+                if headers
+                    .get(header::IF_NONE_MATCH)
+                    .and_then(|v| v.to_str().ok())
+                    == Some(etag.as_str())
+                {
+                    st.saw_etag.store(true, Ordering::SeqCst);
+                    return StatusCode::NOT_MODIFIED.into_response();
+                }
+                (
+                    StatusCode::OK,
+                    [(header::ETAG, etag)],
+                    Json(serde_json::json!({
+                        "tag_name": "latest-runtime",
+                        "assets": [
+                            {"name": "manifest.json", "url": format!("{}/assets/manifest.json", st.base_url)},
+                            {"name": "weather-fx-runtime.js", "url": format!("{}/assets/weather-fx-runtime.js", st.base_url)},
+                            {"name": "weather-fx-runtime.css", "url": format!("{}/assets/weather-fx-runtime.css", st.base_url)}
+                        ]
+                    })),
+                )
+                    .into_response()
             }),
         )
         .route(
@@ -116,16 +136,18 @@ async fn end_to_end_pull_verify_webhook_rollback_and_http() {
                         sha256_hex(&st.css_v2),
                     )
                 };
-                let final_js_h = if st.tamper_sha.load(Ordering::SeqCst) {
-                    "0".repeat(64)
+                let (final_js_h, final_css_h) = if st.omit_sha.load(Ordering::SeqCst) {
+                    (String::new(), String::new())
+                } else if st.tamper_sha.load(Ordering::SeqCst) {
+                    ("0".repeat(64), css_h)
                 } else {
-                    js_h
+                    (js_h, css_h)
                 };
                 Json(serde_json::json!({
                     "version": ver,
                     "commitSha": sha,
                     "shortSha": short,
-                    "sha256": { "js": final_js_h, "css": css_h }
+                    "sha256": { "js": final_js_h, "css": final_css_h }
                 }))
             }),
         )
@@ -161,16 +183,22 @@ async fn end_to_end_pull_verify_webhook_rollback_and_http() {
             data_dir: dir.path().to_path_buf(),
             github_api_base: Some(gh_base),
             webhook_secret: Some("rust-secret-123".to_string()),
+            failure_threshold: Some(2),
             ..ManagerConfig::default()
         })
         .unwrap(),
     );
 
-    // 1. Reject tampered checksum before write
+    // 1. Reject tampered checksum and missing checksum before write
     mock_state.tamper_sha.store(true, Ordering::SeqCst);
     let err = mgr.check_or_apply("manual", true, "").await.unwrap_err();
     assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
     mock_state.tamper_sha.store(false, Ordering::SeqCst);
+
+    mock_state.omit_sha.store(true, Ordering::SeqCst);
+    let err_empty = mgr.check_or_apply("manual", true, "").await.unwrap_err();
+    assert!(err_empty.contains("missing required sha256"), "unexpected error: {err_empty}");
+    mock_state.omit_sha.store(false, Ordering::SeqCst);
 
     // 2. Start HTTP router and verify webhook install + manifest + asset serving
     let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -196,7 +224,12 @@ async fn end_to_end_pull_verify_webhook_rollback_and_http() {
         .unwrap();
     assert_eq!(wh_resp.status(), reqwest::StatusCode::OK);
 
-    // 3. Upgrade to v2 and confirm manifest + immutable JS endpoint
+    // Repeat poll hits ETag 304 Not Modified
+    let r304 = mgr.check_or_apply("poll", false, "").await.unwrap();
+    assert_eq!(r304["applied"], false);
+    assert!(mock_state.saw_etag.load(Ordering::SeqCst));
+
+    // 3. Upgrade to v2 and confirm unified manifest + immutable JS endpoint
     mock_state.active_release.store(2, Ordering::SeqCst);
     mgr.check_or_apply("poll", false, "").await.unwrap();
     let st = mgr.status().await;
@@ -212,12 +245,53 @@ async fn end_to_end_pull_verify_webhook_rollback_and_http() {
         .await
         .unwrap();
     assert_eq!(manifest_json["version"], "1.2.0");
+    assert!(manifest_json["assets"]["js"].as_str().unwrap().contains("dddd4444eeee5555ffff6666"));
+    assert!(!manifest_json["sha256"]["js"].as_str().unwrap().is_empty());
     let js_url = manifest_json["jsUrl"].as_str().unwrap();
     let js_resp = http.get(format!("{app_base}{js_url}")).send().await.unwrap();
     assert_eq!(js_resp.status(), reqwest::StatusCode::OK);
     assert!(js_resp.text().await.unwrap().contains("wfx-rust-v2"));
 
-    // 4. Rollback via admin endpoint
+    // 4. Client failure beacon triggers auto-rollback + quarantine of v2
+    for ip in ["10.0.0.1", "10.0.0.2"] {
+        let fb = http
+            .post(format!("{app_base}/weather-fx-runtime/report-failure"))
+            .header("x-forwarded-for", ip)
+            .json(&serde_json::json!({
+                "commitSha": "dddd4444eeee5555ffff6666",
+                "reason": "smoke check failed"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fb.status(), reqwest::StatusCode::OK);
+    }
+    let st_after_rb = mgr.status().await;
+    assert_eq!(st_after_rb.active_version, "1.1.0");
+    assert!(st_after_rb
+        .quarantined_shas
+        .iter()
+        .any(|s| s == "dddd4444eeee5555ffff6666"));
+
+    let skip_304 = mgr.check_or_apply("poll", false, "").await.unwrap();
+    assert_eq!(skip_304["applied"], false);
+
+    // Restarted manager (empty ETag cache, persisted quarantined_shas) explicitly skips quarantined SHA
+    let restarted = WeatherFxManager::new(ManagerConfig {
+        data_dir: dir.path().to_path_buf(),
+        github_api_base: Some(mock_state.base_url.clone()),
+        webhook_secret: Some("rust-secret-123".to_string()),
+        ..ManagerConfig::default()
+    })
+    .unwrap();
+    let skip_res = restarted.check_or_apply("poll", false, "").await.unwrap();
+    assert_eq!(skip_res["applied"], false);
+    assert!(skip_res["reason"].as_str().unwrap().contains("quarantined"));
+
+    // 5. Force apply v2 un-quarantines and re-activates, then manual rollback returns to v1
+    mgr.check_or_apply("manual", true, "").await.unwrap();
+    assert_eq!(mgr.status().await.active_version, "1.2.0");
+
     let rb_resp = http
         .post(format!("{app_base}/api/weather-fx/rollback"))
         .bearer_auth("rust-admin-tok")

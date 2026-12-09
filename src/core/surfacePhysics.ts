@@ -215,28 +215,68 @@ export const BIN_WIDTH = 4;
 export const DEFAULT_COLLIDER_SELECTOR = [
   '[data-wfx-circle]',
   '.wfx-circle',
+  '[data-jb-hero-logo]',
   '[data-wfx-pill]',
   '.wfx-pill',
+  '[data-jb-frost-pill]',
+  '.jb-frost-bar',
   '[data-wfx-surface]',
   '.wfx-surface',
+  '.glass-panel',
+  '.card-raised',
+  '.bg-brand-dark-surface',
+  '.ft-pill',
+  '.ft-nav-panel',
+  '.security-panel',
+  '.wxpill',
   '[data-wfx-header]',
   'header.wfx-header',
+  'header.jb-frost-header',
+  '.ft-glass-bar',
+  'header',
   '[data-wfx-temp-frost]',
+  '[data-sensor-frost]',
+  '.jb-sensor-frost',
   'button:not([data-wfx-ignore])',
 ].join(',');
 
 export function defaultClassifyElement(el: Element): ColliderKind {
-  if (el.hasAttribute('data-wfx-circle') || el.classList.contains('wfx-circle')) return 'circle';
-  if (el.hasAttribute('data-wfx-header') || el.classList.contains('wfx-header')) return 'header';
+  if (el.hasAttribute('data-wfx-circle') || el.classList.contains('wfx-circle') || el.hasAttribute('data-jb-hero-logo')) {
+    return 'circle';
+  }
+  if (
+    el.hasAttribute('data-wfx-header') ||
+    el.classList.contains('wfx-header') ||
+    el.classList.contains('jb-frost-header') ||
+    el.classList.contains('ft-glass-bar') ||
+    el.tagName === 'HEADER'
+  ) {
+    return 'header';
+  }
   if (
     el.hasAttribute('data-wfx-temp-frost') ||
     el.classList.contains('wfx-temp-frost') ||
+    el.hasAttribute('data-sensor-frost') ||
+    el.classList.contains('jb-sensor-frost') ||
     el.hasAttribute('data-wfx-surface') ||
-    el.classList.contains('wfx-surface')
+    el.classList.contains('wfx-surface') ||
+    el.classList.contains('glass-panel') ||
+    el.classList.contains('card-raised') ||
+    el.classList.contains('bg-brand-dark-surface') ||
+    el.classList.contains('ft-nav-panel') ||
+    el.classList.contains('security-panel')
   ) {
     return 'rect';
   }
-  if (el.hasAttribute('data-wfx-pill') || el.classList.contains('wfx-pill') || el.tagName === 'BUTTON') {
+  if (
+    el.hasAttribute('data-wfx-pill') ||
+    el.classList.contains('wfx-pill') ||
+    el.hasAttribute('data-jb-frost-pill') ||
+    el.classList.contains('jb-frost-bar') ||
+    el.classList.contains('ft-pill') ||
+    el.classList.contains('wxpill') ||
+    el.tagName === 'BUTTON'
+  ) {
     return 'pill';
   }
   return 'rect';
@@ -455,18 +495,56 @@ export class SurfacePhysicsEngine {
     windDeg: number,
     globalSeed: number,
   ): void {
-    const targetKey = frostPower === 0 ? 'off' : `${frostPower}:${dark ? 'd' : 'l'}:${Math.round(windDeg)}:${globalSeed}`;
+    const baseKey = frostPower === 0 ? 'off' : `${frostPower}:${dark ? 'd' : 'l'}:${Math.round(windDeg)}:${globalSeed}`;
     for (let i = 0; i < this.colliders.length; i++) {
       const col = this.colliders[i]!;
       if (!(col.el instanceof HTMLElement)) continue;
-      if (col.el.hasAttribute('data-wfx-temp-frost')) continue;
+      if (col.el.hasAttribute('data-wfx-temp-frost') || col.el.hasAttribute('data-sensor-frost') || col.el.hasAttribute('data-wfx-no-frost')) continue;
       if (col.kind === 'header' || col.kind === 'circle') continue;
+      const wBucket = Math.round(col.width / 32);
+      const hBucket = Math.round(col.height / 32);
+      const targetKey = frostPower === 0 ? 'off' : `${baseKey}:${wBucket}x${hBucket}`;
       if (col.state.frostKey === targetKey) continue;
       col.state.frostKey = targetKey;
       if (frostPower === 0) {
         clearElementFrostVariation(col.el);
+        col.el.removeAttribute('data-wfx-frosted');
+        col.el.removeAttribute('data-wfx-pos-rel');
       } else {
-        applyElementFrostVariation(col.el, col.state.seed ?? i + 1, frostPower, dark, windDeg, globalSeed);
+        applyElementFrostVariation(col.el, col.state.seed ?? i + 1, frostPower, dark, windDeg, globalSeed, col.width, col.height);
+
+        const hasExplicitSurface =
+          col.el.classList.contains('wfx-surface') ||
+          col.el.hasAttribute('data-wfx-surface') ||
+          col.el.classList.contains('wfx-pill') ||
+          col.el.hasAttribute('data-wfx-pill') ||
+          col.el.classList.contains('glass-panel') ||
+          col.el.classList.contains('card-raised') ||
+          col.el.classList.contains('jb-frost-bar');
+
+        if (!hasExplicitSurface && col.width >= 64 && col.height >= 26) {
+          const isStyledSiteTarget =
+            col.el.classList.contains('bg-brand-dark-surface') ||
+            col.el.classList.contains('ft-pill') ||
+            col.el.classList.contains('ft-nav-panel') ||
+            col.el.classList.contains('security-panel') ||
+            col.el.classList.contains('wxpill') ||
+            col.el.classList.contains('btn-primary') ||
+            col.el.classList.contains('btn-secondary') ||
+            col.el.classList.contains('btn-call');
+
+          // Skip bare <button> elements unless explicitly styled as a frost target
+          if (isStyledSiteTarget) {
+            const cs = getComputedStyle(col.el);
+            const afterContent = getComputedStyle(col.el, '::after').content;
+            if (afterContent === 'none' || afterContent === '') {
+              col.el.setAttribute('data-wfx-frosted', col.kind === 'pill' ? 'pill' : 'surface');
+              if (cs.position === 'static') {
+                col.el.setAttribute('data-wfx-pos-rel', '1');
+              }
+            }
+          }
+        }
       }
     }
   }

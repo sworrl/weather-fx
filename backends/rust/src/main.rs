@@ -18,8 +18,13 @@ async fn main() {
         .unwrap_or_else(|_| "/var/lib/weather-fx".to_string());
     let repo = std::env::var("WEATHER_FX_REPO").ok();
     let admin_token = std::env::var("WEATHER_FX_ADMIN_TOKEN").ok();
-    let default_policy = std::env::var("WEATHER_FX_POLICY_FILE")
+    let policy_file_path = std::env::var("WEATHER_FX_POLICY_FILE")
         .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let default_policy = policy_file_path
+        .as_ref()
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|raw| serde_json::from_slice::<Policy>(&raw).ok());
 
@@ -30,6 +35,9 @@ async fn main() {
             github_api_base: std::env::var("WEATHER_FX_GITHUB_API_URL").ok(),
             github_token: std::env::var("WEATHER_FX_GITHUB_TOKEN").ok(),
             webhook_secret: std::env::var("WEATHER_FX_WEBHOOK_SECRET").ok(),
+            notify_webhook_url: std::env::var("WEATHER_FX_NOTIFY_WEBHOOK").ok(),
+            policy_file_path,
+            failure_threshold: None,
             default_policy,
         })
         .expect("failed to initialize weather-fx updater"),

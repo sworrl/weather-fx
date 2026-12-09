@@ -242,6 +242,38 @@ function drawDendrite(
   }
 }
 
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+function samplePeriodic1D(arr: Float32Array, u: number): number {
+  const n = arr.length;
+  const x = (((u % 1) + 1) % 1) * n;
+  const i0 = Math.floor(x) % n;
+  const i1 = (i0 + 1) % n;
+  const f = x - Math.floor(x);
+  return arr[i0]! * (1 - f) + arr[i1]! * f;
+}
+
+function sampleBilinearField(field: Float32Array, size: number, u: number, v: number, wrapX = false): number {
+  const fx = (wrapX ? ((u % 1) + 1) % 1 : Math.max(0, Math.min(0.9999, u))) * (wrapX ? size : size - 1);
+  const fy = Math.max(0, Math.min(0.9999, v)) * (size - 1);
+  const x0 = Math.floor(fx);
+  const y0 = Math.floor(fy);
+  const x1 = wrapX ? (x0 + 1) % size : Math.min(size - 1, x0 + 1);
+  const y1 = Math.min(size - 1, y0 + 1);
+  const tx = fx - x0;
+  const ty = fy - y0;
+  const v00 = field[y0 * size + x0]!;
+  const v10 = field[y0 * size + x1]!;
+  const v01 = field[y1 * size + x0]!;
+  const v11 = field[y1 * size + x1]!;
+  const a = v00 + (v10 - v00) * tx;
+  const b = v01 + (v11 - v01) * tx;
+  return a + (b - a) * ty;
+}
+
 function renderCornerFrost(
   corner: 'tr' | 'tl' | 'bl' | 'br',
   power: PowerLevel,
@@ -263,14 +295,14 @@ function renderCornerFrost(
   const dirX = originX === 0 ? 1 : -1;
   const dirY = originY === 0 ? 1 : -1;
 
-  // Widen reach, haze opacity, crystal frond count & stipple across P1..P4
-  const reachScales = [0.32, 0.56, 0.84, 1.14] as const;
-  const baseOpacities = [0.08, 0.2, 0.36, 0.56] as const;
-  const frondCounts = [4, 12, 22, 36] as const;
-  const stippleCounts = [120, 480, 1200, 2400] as const;
-  const crystalAlphas = [0.34, 0.56, 0.78, 0.95] as const;
+  // Bounded reach & opacity keep frost concentrated along corners/edges with clear card centers
+  const reachScales = [0.36, 0.56, 0.76, 0.94] as const;
+  const baseOpacities = [0.07, 0.16, 0.27, 0.40] as const;
+  const frondCounts = [5, 11, 18, 28] as const;
+  const stippleCounts = [110, 420, 980, 1850] as const;
+  const crystalAlphas = [0.36, 0.58, 0.78, 0.94] as const;
 
-  const reachScale = (reachScales[power - 1] ?? 0.56) * (0.85 + (variantIdx % 3) * 0.14);
+  const reachScale = (reachScales[power - 1] ?? 0.56) * (0.9 + (variantIdx % 3) * 0.06);
   const fieldSize = 64;
   const field = generateSpectralField2D(fieldSize, {
     seed,
@@ -279,28 +311,35 @@ function renderCornerFrost(
     windAngleRad: ((variantIdx * 37 + (corner === 'tl' ? 15 : corner === 'tr' ? 155 : -25)) * Math.PI) / 180,
   });
 
-  // Paint FFT-modulated subsurface condensation glaze (whisper thin at P1, dramatic at P4)
-  const hazeCanvas = createCanvas(fieldSize, fieldSize);
+  // Paint FFT-modulated subsurface condensation glaze onto 96x64 buffer with edge taper
+  const hazeW = 96;
+  const hazeH = 64;
+  const hazeCanvas = createCanvas(hazeW, hazeH);
   if (hazeCanvas) {
     const [hc, hCtx] = hazeCanvas;
-    const img = hCtx.createImageData(fieldSize, fieldSize);
+    const img = hCtx.createImageData(hazeW, hazeH);
     const data = img.data;
-    const baseOpacity = baseOpacities[power - 1] ?? 0.2;
-    for (let y = 0; y < fieldSize; y++) {
-      for (let x = 0; x < fieldSize; x++) {
-        const nx = originX === 0 ? x / fieldSize : 1 - x / fieldSize;
-        const ny = originY === 0 ? y / fieldSize : 1 - y / fieldSize;
-        const dist = Math.hypot(nx * 0.92, ny * 1.08);
-        const edgeBoost = Math.max(Math.exp(-nx * 3.4), Math.exp(-ny * 3.2)) * 0.35;
-        const envelope = Math.max(0, 1 - dist / Math.max(0.35, reachScale * 0.92)) + edgeBoost;
-        const spec = field[y * fieldSize + x]!;
-        // Thresholded FFT moisture pockets leave realistic warm gaps inside frosting
-        const pocket = Math.max(0, (spec - 0.32) / 0.68);
-        const density = Math.min(1, envelope * (0.35 + 1.15 * pocket)) * baseOpacity;
-        const idx = (y * fieldSize + x) * 4;
-        data[idx] = dark ? 228 : 244;
-        data[idx + 1] = dark ? 243 : 250;
-        data[idx + 2] = 255;
+    const baseOpacity = baseOpacities[power - 1] ?? 0.16;
+    for (let y = 0; y < hazeH; y++) {
+      const uY = y / (hazeH - 1);
+      const ny = originY === 0 ? uY : 1 - uY;
+      const farFadeY = 1 - smoothstep(0.52, 0.95, ny);
+      for (let x = 0; x < hazeW; x++) {
+        const uX = x / (hazeW - 1);
+        const nx = originX === 0 ? uX : 1 - uX;
+        const farFadeX = 1 - smoothstep(0.52, 0.95, nx);
+        const dist = Math.hypot(nx * 0.94, ny * 1.06);
+        const edgeAlongX = Math.exp(-ny * 5.0) * (1 - smoothstep(0.32, 0.92, nx));
+        const edgeAlongY = Math.exp(-nx * 5.0) * (1 - smoothstep(0.32, 0.92, ny));
+        const edgeBoost = Math.max(edgeAlongX, edgeAlongY) * 0.28;
+        const envelope = (Math.max(0, 1 - dist / Math.max(0.32, reachScale * 0.88)) + edgeBoost) * farFadeX * farFadeY;
+        const spec = sampleBilinearField(field, fieldSize, uX, uY);
+        const pocket = Math.max(0, (spec - 0.30) / 0.70);
+        const density = Math.min(1, envelope * (0.34 + 1.08 * pocket)) * baseOpacity;
+        const idx = (y * hazeW + x) * 4;
+        data[idx] = dark ? 226 : 192;
+        data[idx + 1] = dark ? 243 : 228;
+        data[idx + 2] = dark ? 255 : 252;
         data[idx + 3] = Math.round(density * 255);
       }
     }
@@ -312,9 +351,9 @@ function renderCornerFrost(
   }
 
   // Nucleate primary + detached satellite dendritic fronds preferentially on FFT peaks
-  const habitNeedleBias = variantIdx === 1 || variantIdx === 4 ? 1.25 : 0.95;
-  const frondCount = (frondCounts[power - 1] ?? 12) + (variantIdx % 2 === 0 ? 2 : 0);
-  const crystalScale = crystalAlphas[power - 1] ?? 0.56;
+  const habitNeedleBias = variantIdx === 1 || variantIdx === 4 ? 1.18 : 0.92;
+  const frondCount = (frondCounts[power - 1] ?? 11) + (variantIdx % 2 === 0 ? 2 : 0);
+  const crystalScale = crystalAlphas[power - 1] ?? 0.58;
   for (let i = 0; i < frondCount; i++) {
     const mode = i % 3;
     let sx: number;
@@ -324,7 +363,7 @@ function renderCornerFrost(
 
     if (mode < 2) {
       const alongTopOrBottom = i % 2 === 0;
-      const edgeDist = Math.pow(rng(), 1.3) * (alongTopOrBottom ? 225 : 155) * reachScale;
+      const edgeDist = Math.pow(rng(), 1.35) * (alongTopOrBottom ? 190 : 132) * reachScale;
       sx = alongTopOrBottom ? originX + dirX * edgeDist : originX;
       sy = alongTopOrBottom ? originY : originY + dirY * edgeDist;
       const gx = Math.min(fieldSize - 1, Math.max(0, Math.floor((sx / W) * fieldSize)));
@@ -333,18 +372,17 @@ function renderCornerFrost(
 
       const inwardCenterAngle = Math.atan2(dirY * (0.42 + rng() * 0.85), dirX * (0.42 + rng() * 0.85));
       const edgeBiasAngle = alongTopOrBottom
-        ? Math.atan2(dirY, (rng() - 0.5) * 1.2)
-        : Math.atan2((rng() - 0.5) * 1.2, dirX);
-      angle = edgeDist < 42 ? inwardCenterAngle : edgeBiasAngle;
-      prox = 1 - Math.min(1, edgeDist / 230);
+        ? Math.atan2(dirY, (rng() - 0.5) * 1.15)
+        : Math.atan2((rng() - 0.5) * 1.15, dirX);
+      angle = edgeDist < 40 ? inwardCenterAngle : edgeBiasAngle;
+      prox = 1 - Math.min(1, edgeDist / 210);
     } else {
-      // Isolated interior frost star nucleated along FFT moisture maxima
-      let bestX = rng() * W * 0.65;
-      let bestY = rng() * H * 0.65;
+      let bestX = originX + dirX * rng() * W * 0.48;
+      let bestY = originY + dirY * rng() * H * 0.48;
       let bestVal = -1;
       for (let t = 0; t < 4; t++) {
-        const cx = rng() * W * 0.72 * reachScale;
-        const cy = rng() * H * 0.72 * reachScale;
+        const cx = rng() * W * 0.58 * reachScale;
+        const cy = rng() * H * 0.58 * reachScale;
         const px = originX + dirX * cx;
         const py = originY + dirY * cy;
         const gx = Math.min(fieldSize - 1, Math.max(0, Math.floor((px / W) * fieldSize)));
@@ -360,44 +398,48 @@ function renderCornerFrost(
       sx = bestX;
       sy = bestY;
       angle = rng() * Math.PI * 2;
-      prox = 0.58;
+      prox = 0.56;
     }
 
-    const len = (18 + rng() * 64) * reachScale * habitNeedleBias * (0.45 + 0.55 * prox);
+    const len = (16 + rng() * 52) * reachScale * habitNeedleBias * (0.45 + 0.55 * prox);
     const alpha = (0.28 + rng() * 0.42) * crystalScale;
-    drawDendrite(ctx, sx, sy, angle, len, 0.52 + power * 0.14, 0, Math.min(0.92, alpha), dark, rng);
+    drawDendrite(ctx, sx, sy, angle, len, 0.50 + power * 0.13, 0, Math.min(0.92, alpha), dark, rng);
   }
 
-  // Hoarfrost micro-stipple sampled against the 2D FFT field
-  const stippleCount = stippleCounts[power - 1] ?? 480;
+  // Hoarfrost micro-stipple sampled against the 2D FFT field, bounded inside feather region
+  const stippleCount = stippleCounts[power - 1] ?? 420;
   for (let i = 0; i < stippleCount; i++) {
     const u = rng();
     const edgeMode = rng();
     let px: number;
     let py: number;
     if (edgeMode < 0.5) {
-      const r = Math.pow(u, 1.5) * 245 * reachScale;
+      const r = Math.pow(u, 1.55) * 205 * reachScale;
       const th = rng() * (Math.PI / 2);
       px = originX + dirX * Math.cos(th) * r;
-      py = originY + dirY * Math.sin(th) * r * 0.8;
+      py = originY + dirY * Math.sin(th) * r * 0.78;
     } else if (edgeMode < 0.78) {
-      px = originX + dirX * rng() * W * 0.94;
-      py = originY + dirY * Math.pow(rng(), 2.15) * 62 * reachScale;
+      px = originX + dirX * rng() * W * 0.84;
+      py = originY + dirY * Math.pow(rng(), 2.2) * 52 * reachScale;
     } else {
-      px = originX + dirX * Math.pow(rng(), 2.15) * 60 * reachScale;
-      py = originY + dirY * rng() * H * 0.9;
+      px = originX + dirX * Math.pow(rng(), 2.2) * 52 * reachScale;
+      py = originY + dirY * rng() * H * 0.84;
     }
 
     if (px < 0 || px >= W || py < 0 || py >= H) continue;
+    const nx = Math.abs(px - originX) / W;
+    const ny = Math.abs(py - originY) / H;
+    if (nx > 0.88 || ny > 0.88) continue;
+
     const gx = Math.min(fieldSize - 1, Math.max(0, Math.floor((px / W) * fieldSize)));
     const gy = Math.min(fieldSize - 1, Math.max(0, Math.floor((py / H) * fieldSize)));
     const fVal = field[gy * fieldSize + gx]!;
     if (fVal < 0.34 && rng() < 0.72) continue;
 
-    const dx = Math.abs(px - originX) / W;
-    const dy = Math.abs(py - originY) / H;
-    const falloff = Math.max(0.08, 1 - Math.sqrt(dx * dx + dy * dy) * 0.92);
+    const edgeFade = (1 - smoothstep(0.50, 0.88, nx)) * (1 - smoothstep(0.50, 0.88, ny));
+    const falloff = Math.max(0, 1 - Math.hypot(nx, ny) * 0.98) * edgeFade;
     const a = (0.12 + rng() * 0.56) * falloff * (0.45 + fVal * 0.75) * (0.55 + power * 0.12);
+    if (a <= 0.01) continue;
     const sz = rng() > 0.82 ? 1.5 : rng() > 0.42 ? 1.0 : 0.7;
 
     ctx.fillStyle =
@@ -406,6 +448,41 @@ function renderCornerFrost(
         : `rgba(186, 230, 253, ${Math.min(0.86, a).toFixed(3)})`;
     ctx.fillRect(px, py, sz, sz);
   }
+
+  // Destination-in feather mask guarantees zero hard rectangular boundaries on any card size
+  const farX = originX === 0 ? W : 0;
+  const farY = originY === 0 ? H : 0;
+  ctx.save();
+  ctx.globalCompositeOperation = 'destination-in';
+
+  const maskX = ctx.createLinearGradient(originX, 0, farX, 0);
+  maskX.addColorStop(0, 'rgba(255,255,255,1)');
+  maskX.addColorStop(0.56, 'rgba(255,255,255,1)');
+  maskX.addColorStop(0.80, 'rgba(255,255,255,0.42)');
+  maskX.addColorStop(0.96, 'rgba(255,255,255,0)');
+  maskX.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = maskX;
+  ctx.fillRect(0, 0, W, H);
+
+  const maskY = ctx.createLinearGradient(0, originY, 0, farY);
+  maskY.addColorStop(0, 'rgba(255,255,255,1)');
+  maskY.addColorStop(0.56, 'rgba(255,255,255,1)');
+  maskY.addColorStop(0.80, 'rgba(255,255,255,0.42)');
+  maskY.addColorStop(0.96, 'rgba(255,255,255,0)');
+  maskY.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = maskY;
+  ctx.fillRect(0, 0, W, H);
+
+  const maskR = ctx.createRadialGradient(originX, originY, 0, originX, originY, Math.hypot(W, H) * 0.92);
+  maskR.addColorStop(0, 'rgba(255,255,255,1)');
+  maskR.addColorStop(0.52, 'rgba(255,255,255,1)');
+  maskR.addColorStop(0.80, 'rgba(255,255,255,0.40)');
+  maskR.addColorStop(0.97, 'rgba(255,255,255,0)');
+  maskR.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = maskR;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.restore();
 
   return canvas.toDataURL('image/png');
 }
@@ -424,48 +501,98 @@ function renderTopEdgeFrost(
   const seed = hashSeed(`${globalSeed}:top:v${variantIdx}:p${power}`);
   const rng = createSeededRng(seed);
   const patchWave = generateTurbulenceSeries1D(64, seed + 29, 2.0);
+  const fieldSize = 64;
+  const field = generateSpectralField2D(fieldSize, {
+    seed: seed + 109,
+    beta: 2.15,
+    anisotropy: 1.5,
+    windAngleRad: ((variantIdx * 23 - 12) * Math.PI) / 180,
+  });
 
-  const topReaches = [6, 16, 28, 42] as const;
-  const topAlphas = [0.028, 0.068, 0.12, 0.19] as const;
-  for (let i = 0; i < 64; i++) {
-    const mod = Math.max(0.15, (patchWave[i]! + 1) * 0.5);
-    const reachY = (topReaches[power - 1] ?? 16) * (0.35 + mod * 0.95);
-    const x0 = (i / 64) * W;
-    const x1 = W / 64 + 1;
-    const mist = ctx.createLinearGradient(0, 0, 0, reachY);
-    const topAlpha = (topAlphas[power - 1] ?? 0.068) * (0.4 + mod * 0.85);
-    mist.addColorStop(
-      0,
-      dark ? `rgba(224, 242, 254, ${topAlpha.toFixed(3)})` : `rgba(255, 255, 255, ${(topAlpha * 1.2).toFixed(3)})`,
-    );
-    mist.addColorStop(1, 'rgba(224, 242, 254, 0)');
-    ctx.fillStyle = mist;
-    ctx.fillRect(x0, 0, x1, reachY);
+  // Smooth continuous offscreen mist buffer (eliminates discrete vertical bar striping)
+  const mistW = 128;
+  const mistH = 32;
+  const mistCanvas = createCanvas(mistW, mistH);
+  const topReaches = [9, 17, 26, 36] as const;
+  const topAlphas = [0.032, 0.072, 0.125, 0.195] as const;
+  const baseReach = topReaches[power - 1] ?? 17;
+  const baseAlpha = topAlphas[power - 1] ?? 0.072;
+
+  if (mistCanvas) {
+    const [mc, mCtx] = mistCanvas;
+    const img = mCtx.createImageData(mistW, mistH);
+    const data = img.data;
+    for (let y = 0; y < mistH; y++) {
+      const vY = y / (mistH - 1);
+      const yPx = vY * H;
+      const bottomFade = 1 - smoothstep(0.68, 0.94, vY);
+      for (let x = 0; x < mistW; x++) {
+        const uX = x / mistW;
+        const mod = Math.max(0.18, (samplePeriodic1D(patchWave, uX) + 1) * 0.5);
+        const reachY = baseReach * (0.38 + mod * 0.92);
+        const vertT = Math.min(1, yPx / Math.max(2, reachY));
+        const vertDecay = Math.pow(Math.max(0, 1 - vertT), 1.35);
+        const spec = sampleBilinearField(field, fieldSize, uX, vY, true);
+        const a = baseAlpha * (0.45 + mod * 0.72) * (0.68 + 0.52 * spec) * vertDecay * bottomFade * (dark ? 1 : 1.18);
+        const idx = (y * mistW + x) * 4;
+        data[idx] = dark ? 224 : 204;
+        data[idx + 1] = dark ? 242 : 234;
+        data[idx + 2] = 255;
+        data[idx + 3] = Math.round(Math.min(1, a) * 255);
+      }
+    }
+    mCtx.putImageData(img, 0, 0);
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(mc, 0, 0, W, H);
+    ctx.restore();
   }
 
-  const fronds = ([8, 20, 34, 52] as const)[power - 1] ?? 20;
+  // Wrap dendritic fronds near x=0 and x=W so repeat-x tiling has no cut branches
+  const fronds = ([8, 18, 30, 44] as const)[power - 1] ?? 18;
   for (let i = 0; i < fronds; i++) {
     const x = rng() * W;
-    const pIdx = Math.min(63, Math.floor((x / W) * 64));
-    const mod = Math.max(0.12, (patchWave[pIdx]! + 1) * 0.5);
+    const uX = x / W;
+    const mod = Math.max(0.12, (samplePeriodic1D(patchWave, uX) + 1) * 0.5);
     if (mod < 0.25 && rng() < 0.7) continue;
-    const len = (5 + rng() * 16) * (0.45 + mod * 0.8) * (0.38 + power * 0.2);
+    const len = (5 + rng() * 14) * (0.45 + mod * 0.8) * (0.38 + power * 0.18);
     const ang = Math.PI / 2 + (rng() - 0.5) * 1.05;
-    const alpha = (0.12 + rng() * 0.34) * (0.35 + power * 0.16) * (0.5 + mod * 0.7);
-    drawDendrite(ctx, x, 0, ang, len, 0.45 + power * 0.08, 0, Math.min(0.84, alpha), dark, rng);
+    const alpha = Math.min(0.84, (0.14 + rng() * 0.34) * (0.35 + power * 0.16) * (0.5 + mod * 0.7));
+    const lw = 0.45 + power * 0.08;
+    const branchSeed = hashSeed(`${seed}:f:${i}`);
+    drawDendrite(ctx, x, 0, ang, len, lw, 0, alpha, dark, createSeededRng(branchSeed));
+    if (x < 48) {
+      drawDendrite(ctx, x + W, 0, ang, len, lw, 0, alpha, dark, createSeededRng(branchSeed));
+    } else if (x > W - 48) {
+      drawDendrite(ctx, x - W, 0, ang, len, lw, 0, alpha, dark, createSeededRng(branchSeed));
+    }
   }
 
-  const dots = ([95, 340, 820, 1450] as const)[power - 1] ?? 340;
+  const dots = ([90, 320, 760, 1320] as const)[power - 1] ?? 320;
   for (let i = 0; i < dots; i++) {
     const x = rng() * W;
-    const pIdx = Math.min(63, Math.floor((x / W) * 64));
-    const mod = Math.max(0.15, (patchWave[pIdx]! + 1) * 0.5);
-    const y = Math.pow(rng(), 2.1) * (14 + power * 11) * (0.45 + mod * 0.75);
+    const mod = Math.max(0.15, (samplePeriodic1D(patchWave, x / W) + 1) * 0.5);
+    const maxY = 14 + power * 10;
+    const y = Math.pow(rng(), 2.15) * maxY * (0.45 + mod * 0.75);
+    if (y >= H - 2) continue;
     const sz = rng() > 0.8 ? 1.3 : 0.8;
-    const a = (0.08 + rng() * 0.45) * mod * (1 - y / (24 + power * 10));
-    ctx.fillStyle = `rgba(241, 248, 255, ${Math.max(0.03, a).toFixed(3)})`;
+    const a = (0.08 + rng() * 0.45) * mod * Math.max(0, 1 - y / (maxY + 4));
+    ctx.fillStyle = `rgba(241, 248, 255, ${Math.max(0, a).toFixed(3)})`;
     ctx.fillRect(x, y, sz, sz);
   }
+
+  // Soft bottom fade prevents clipping at H=64
+  ctx.save();
+  ctx.globalCompositeOperation = 'destination-in';
+  const vMask = ctx.createLinearGradient(0, 0, 0, H);
+  vMask.addColorStop(0, 'rgba(255,255,255,1)');
+  vMask.addColorStop(0.54, 'rgba(255,255,255,1)');
+  vMask.addColorStop(0.78, 'rgba(255,255,255,0.35)');
+  vMask.addColorStop(0.96, 'rgba(255,255,255,0)');
+  vMask.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = vMask;
+  ctx.fillRect(0, 0, W, H);
+  ctx.restore();
 
   return canvas.toDataURL('image/png');
 }
@@ -598,6 +725,7 @@ export function applyProceduralSurfaceAssets(
   power: PowerLevel,
   dark: boolean,
   globalSeed = 1,
+  options?: { hideStaticSnowTile?: boolean },
 ): void {
   if (mode === 'none') {
     for (const v of SURFACE_VAR_NAMES) root.style.removeProperty(v);
@@ -614,7 +742,11 @@ export function applyProceduralSurfaceAssets(
 
   if (mode === 'frost') {
     root.style.setProperty('--wfx-snow-cap-url', assets.snowCapUrl);
-    root.style.setProperty('--wfx-snow-tile-url', assets.snowTileUrl);
+    if (options?.hideStaticSnowTile) {
+      root.style.setProperty('--wfx-snow-tile-url', 'none');
+    } else {
+      root.style.setProperty('--wfx-snow-tile-url', assets.snowTileUrl);
+    }
     root.style.setProperty('--wfx-frost-cap-h', `${assets.capHeightPx}px`);
     root.style.setProperty('--wfx-frost-cap-top', `-${Math.max(3, assets.capHeightPx - 2)}px`);
     root.style.removeProperty('--wfx-icicle-url');
@@ -641,6 +773,8 @@ export function applyElementFrostVariation(
   dark: boolean,
   windDeg = 18,
   globalSeed = 1,
+  elWidth?: number,
+  elHeight?: number,
 ): void {
   const assets = getOrBuildAssets(power, dark, globalSeed);
   const h = hashSeed(`${globalSeed}:${elKey}`);
@@ -657,12 +791,15 @@ export function applyElementFrostVariation(
   const wx = Math.sin(rad);
   const wy = -Math.cos(rad);
 
+  const maxW = typeof elWidth === 'number' && elWidth > 0 ? Math.max(24, Math.round(elWidth * 0.46)) : Infinity;
+  const maxH = typeof elHeight === 'number' && elHeight > 0 ? Math.max(18, Math.round(elHeight * 0.52)) : Infinity;
+
   const cornerSize = (dirX: number, dirY: number, minScale: number): [number, number] => {
     const alignment = (dirX * wx + dirY * wy) * 0.34;
-    const scale = Math.max(minScale, Math.min(1.48, 0.72 + rng() * 0.54 + alignment));
+    const scale = Math.max(minScale, Math.min(1.36, 0.72 + rng() * 0.48 + alignment));
     const skipOnLight = power <= 2 && rng() < 0.22;
     if (skipOnLight) return [0, 0];
-    return [Math.round(142 * scale), Math.round(98 * scale)];
+    return [Math.min(maxW, Math.round(138 * scale)), Math.min(maxH, Math.round(94 * scale))];
   };
 
   const [tlW, tlH] = cornerSize(-1, -1, 0.55);
@@ -672,7 +809,7 @@ export function applyElementFrostVariation(
 
   const topShift = Math.round(rng() * 256);
   const snowShift = Math.round(rng() * 256);
-  const elOpacity = (0.62 + rng() * 0.44).toFixed(3);
+  const elOpacity = (0.62 + rng() * 0.36).toFixed(3);
 
   el.style.setProperty('--wfx-el-frost-top', vTop.frostTopUrl);
   el.style.setProperty('--wfx-el-frost-tl', tlW > 0 ? vTl.frostTlUrl : 'none');
@@ -716,38 +853,51 @@ export function sensorFreezeBadgeLabel(tempF: number | undefined | null): string
   return null;
 }
 
-export function getSensorFrostStyle(
-  tempF: number | undefined | null,
+export function getSensorFrostStyleForPower(
+  fp: PowerLevel,
   dark = true,
   seed?: string | number,
   globalSeed = 1,
-): Record<string, string> | undefined {
-  const fp = sensorFrostPower(tempF);
-  if (fp === 0) return undefined;
+  elWidth?: number,
+  elHeight?: number,
+): Record<string, string> {
   const assets = getOrBuildAssets(fp, dark, globalSeed);
-  const rng = createSeededRng(hashSeed(`${globalSeed}:sensor:${seed ?? tempF ?? 0}:${fp}`));
+  const rng = createSeededRng(hashSeed(`${globalSeed}:sensor:${seed ?? 'el'}:${fp}`));
 
   const vTop = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
   const vTl = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
   const vTr = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
   const vBl = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
+  const vBr = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
 
-  const trW = Math.round(92 + rng() * 68);
-  const trH = Math.round(64 + rng() * 48);
-  const blW = Math.round(88 + rng() * 72);
-  const blH = Math.round(62 + rng() * 46);
-  const tlW = Math.round(76 + rng() * 64);
-  const tlH = Math.round(54 + rng() * 42);
+  const sizeScale = 0.72 + fp * 0.11;
+  const clampW = typeof elWidth === 'number' && elWidth > 0 ? Math.max(24, Math.round(elWidth * 0.48)) : Infinity;
+  const clampH = typeof elHeight === 'number' && elHeight > 0 ? Math.max(18, Math.round(elHeight * 0.52)) : Infinity;
+
+  const tlW = Math.min(clampW, Math.round((86 + rng() * 54) * sizeScale));
+  const tlH = Math.min(clampH, Math.round((60 + rng() * 38) * sizeScale));
+  const trW = Math.min(clampW, Math.round((96 + rng() * 58) * sizeScale));
+  const trH = Math.min(clampH, Math.round((66 + rng() * 42) * sizeScale));
+  const blW = Math.min(clampW, Math.round((92 + rng() * 58) * sizeScale));
+  const blH = Math.min(clampH, Math.round((64 + rng() * 40) * sizeScale));
+  const brW = Math.min(clampW, Math.round((88 + rng() * 54) * sizeScale));
+  const brH = Math.min(clampH, Math.round((62 + rng() * 38) * sizeScale));
   const topShift = Math.round(rng() * 240);
 
-  const sensorOps = [0.16, 0.36, 0.62, 0.88] as const;
-  const baseOp = sensorOps[fp - 1] ?? 0.36;
+  const showTl = fp >= 2 || rng() < 0.75;
+  const showTr = true;
+  const showBl = fp >= 2 || rng() < 0.75;
+  const showBr = fp >= 3 || (fp === 2 ? rng() < 0.85 : rng() < 0.45);
+
+  const sensorOps = [0.22, 0.44, 0.68, 0.86] as const;
+  const baseOp = sensorOps[fp - 1] ?? 0.44;
 
   return {
     '--wfx-s-frost-top': vTop.frostTopUrl,
-    '--wfx-s-frost-tl': rng() < (fp === 1 ? 0.35 : 0.75) ? vTl.frostTlUrl : 'none',
-    '--wfx-s-frost-tr': vTr.frostTrUrl,
-    '--wfx-s-frost-bl': fp >= 2 || rng() < 0.5 ? vBl.frostBlUrl : 'none',
+    '--wfx-s-frost-tl': showTl ? vTl.frostTlUrl : 'none',
+    '--wfx-s-frost-tr': showTr ? vTr.frostTrUrl : 'none',
+    '--wfx-s-frost-bl': showBl ? vBl.frostBlUrl : 'none',
+    '--wfx-s-frost-br': showBr ? vBr.frostBrUrl : 'none',
     '--wfx-s-snow-tile': assets.snowTileUrl,
     '--wfx-s-tl-w': `${tlW}px`,
     '--wfx-s-tl-h': `${tlH}px`,
@@ -755,7 +905,110 @@ export function getSensorFrostStyle(
     '--wfx-s-tr-h': `${trH}px`,
     '--wfx-s-bl-w': `${blW}px`,
     '--wfx-s-bl-h': `${blH}px`,
+    '--wfx-s-br-w': `${brW}px`,
+    '--wfx-s-br-h': `${brH}px`,
     '--wfx-s-top-x': `-${topShift}px`,
-    '--wfx-s-frost-op': Math.max(0.08, Math.min(0.95, baseOp + (rng() - 0.5) * 0.08)).toFixed(3),
+    '--wfx-s-frost-op': Math.max(0.12, Math.min(0.92, baseOp + (rng() - 0.5) * 0.08)).toFixed(3),
   };
+}
+
+export function getSensorFrostStyle(
+  tempF: number | undefined | null,
+  dark = true,
+  seed?: string | number,
+  globalSeed = 1,
+  elWidth?: number,
+  elHeight?: number,
+): Record<string, string> | undefined {
+  const fp = sensorFrostPower(tempF);
+  if (fp === 0) return undefined;
+  return getSensorFrostStyleForPower(fp, dark, seed ?? tempF ?? 0, globalSeed, elWidth, elHeight);
+}
+
+const RUNTIME_SENSOR_MAP: Record<string, string> = {
+  '--wfx-s-frost-top': '--wfx-rt-s-frost-top',
+  '--wfx-s-frost-tl': '--wfx-rt-s-frost-tl',
+  '--wfx-s-frost-tr': '--wfx-rt-s-frost-tr',
+  '--wfx-s-frost-bl': '--wfx-rt-s-frost-bl',
+  '--wfx-s-frost-br': '--wfx-rt-s-frost-br',
+  '--wfx-s-tl-w': '--wfx-rt-s-tl-w',
+  '--wfx-s-tl-h': '--wfx-rt-s-tl-h',
+  '--wfx-s-tr-w': '--wfx-rt-s-tr-w',
+  '--wfx-s-tr-h': '--wfx-rt-s-tr-h',
+  '--wfx-s-bl-w': '--wfx-rt-s-bl-w',
+  '--wfx-s-bl-h': '--wfx-rt-s-bl-h',
+  '--wfx-s-br-w': '--wfx-rt-s-br-w',
+  '--wfx-s-br-h': '--wfx-rt-s-br-h',
+  '--wfx-s-top-x': '--wfx-rt-s-top-x',
+  '--wfx-s-frost-op': '--wfx-rt-s-frost-op',
+};
+
+const RT_SENSOR_STATE = new WeakMap<HTMLElement, { key: string; seedId: number }>();
+const RT_ACTIVE_SENSOR_ELS = new Set<HTMLElement>();
+let nextRtSensorSeed = 1;
+
+export function clearRuntimeSensorFrost(el: HTMLElement): void {
+  for (const rtProp of Object.values(RUNTIME_SENSOR_MAP)) {
+    el.style.removeProperty(rtProp);
+  }
+  el.removeAttribute('data-wfx-pos-rel');
+  RT_SENSOR_STATE.delete(el);
+  RT_ACTIVE_SENSOR_ELS.delete(el);
+}
+
+/**
+ * Upgrade all sensor/card elements marked with `[data-wfx-temp-frost]` or `[data-sensor-frost]`
+ * using `--wfx-rt-s-*` variables that persist even if host code re-renders legacy `--wfx-s-*` vars.
+ */
+export function syncSensorFrostElements(dark: boolean, globalSeed = 1): void {
+  if (typeof document === 'undefined') return;
+  const nodes = document.querySelectorAll('[data-wfx-temp-frost], [data-sensor-frost]');
+  const seen = new Set<HTMLElement>();
+
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes[i];
+    if (!(el instanceof HTMLElement)) continue;
+    const raw = el.getAttribute('data-wfx-temp-frost') ?? el.getAttribute('data-sensor-frost');
+    const parsed = raw ? Number(raw) : 0;
+    if (parsed !== 1 && parsed !== 2 && parsed !== 3 && parsed !== 4) continue;
+    const fp = parsed as PowerLevel;
+
+    seen.add(el);
+    let rec = RT_SENSOR_STATE.get(el);
+    if (!rec) {
+      rec = { key: '', seedId: nextRtSensorSeed++ };
+      RT_SENSOR_STATE.set(el, rec);
+    }
+
+    const rect = el.getBoundingClientRect();
+    const wBucket = Math.round(rect.width / 24);
+    const hBucket = Math.round(rect.height / 24);
+    const key = `${fp}:${dark ? 'd' : 'l'}:${globalSeed}:${wBucket}x${hBucket}`;
+
+    if (rec.key !== key) {
+      rec.key = key;
+      const styleMap = getSensorFrostStyleForPower(
+        fp,
+        dark,
+        `rt-${rec.seedId}`,
+        globalSeed,
+        rect.width > 0 ? rect.width : undefined,
+        rect.height > 0 ? rect.height : undefined,
+      );
+      for (const [srcProp, rtProp] of Object.entries(RUNTIME_SENSOR_MAP)) {
+        const val = styleMap[srcProp];
+        if (val !== undefined) el.style.setProperty(rtProp, val);
+      }
+      if (getComputedStyle(el).position === 'static') {
+        el.setAttribute('data-wfx-pos-rel', '1');
+      }
+    }
+    RT_ACTIVE_SENSOR_ELS.add(el);
+  }
+
+  for (const el of RT_ACTIVE_SENSOR_ELS) {
+    if (!seen.has(el) || !el.isConnected) {
+      clearRuntimeSensorFrost(el);
+    }
+  }
 }

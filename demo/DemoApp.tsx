@@ -656,6 +656,7 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
 
       <footer style={{ marginTop: 'auto', borderTop: '1px solid var(--lab-border)' }}>
         <FooterBasin
+          demo
           brand={{
             fleetLabel: 'LAB RIG #04',
             primaryColor: '#1e293b',

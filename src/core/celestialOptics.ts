@@ -109,9 +109,9 @@ function skyScreenCoords(azimuthDeg: number, elevationDeg: number): { screenX: n
   // Map azimuth 60..300 deg smoothly across [0.08, 0.92]
   const azCentered = Math.sin((azimuthDeg - 180) * DEG2RAD);
   const screenX = clamp(0.5 + azCentered * 0.42, 0.06, 0.94);
-  // Map elevation -10..75 deg into upper viewport band
+  // Map elevation -8..70 deg into upper sky viewport band
   const elevNorm = clamp((elevationDeg + 8) / 78, 0, 1);
-  const screenY = clamp(0.76 - elevNorm * 0.68, 0.06, 0.88);
+  const screenY = clamp(0.42 - elevNorm * 0.34, 0.06, 0.44);
   return {
     screenX: Number(screenX.toFixed(4)),
     screenY: Number(screenY.toFixed(4)),

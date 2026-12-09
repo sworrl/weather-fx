@@ -6,6 +6,7 @@
 package weatherfx
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -16,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"os"
@@ -49,6 +51,8 @@ type Policy struct {
 	MaintenanceWindow       MaintenanceWindow `json:"maintenanceWindow"`
 	HolidayDisplay          string            `json:"holidayDisplay"`
 	Repo                    string            `json:"repo"`
+	ManifestURL             string            `json:"manifestUrl,omitempty"`
+	NotifyWebhookURL        string            `json:"notifyWebhookUrl,omitempty"`
 	UpdatedBy               string            `json:"updatedBy,omitempty"`
 	UpdatedAt               int64             `json:"updatedAt,omitempty"`
 }
@@ -71,20 +75,26 @@ type Manifest struct {
 }
 
 type State struct {
-	Policy            Policy `json:"policy"`
-	ActiveVersion     string `json:"activeVersion"`
-	ActiveSHA         string `json:"activeSha"`
-	PreviousVersion   string `json:"previousVersion"`
-	PreviousSHA       string `json:"previousSha"`
-	RemoteVersion     string `json:"remoteVersion"`
-	RemoteSHA         string `json:"remoteSha"`
-	LastCheckAt       int64  `json:"lastCheckAt"`
-	LastUpdateAt      int64  `json:"lastUpdateAt"`
-	LastCheckStatus   string `json:"lastCheckStatus"`
-	LastReason        string `json:"lastReason"`
-	LastTrigger       string `json:"lastTrigger"`
-	WebhookConfigured bool   `json:"webhookConfigured"`
-	TokenConfigured   bool   `json:"tokenConfigured"`
+	Policy            Policy   `json:"policy"`
+	ActiveVersion     string   `json:"activeVersion"`
+	ActiveSHA         string   `json:"activeSha"`
+	ActiveJSSHA256    string   `json:"activeJsSha256,omitempty"`
+	ActiveCSSSHA256   string   `json:"activeCssSha256,omitempty"`
+	PreviousVersion   string   `json:"previousVersion"`
+	PreviousSHA       string   `json:"previousSha"`
+	PreviousJSSHA256  string   `json:"previousJsSha256,omitempty"`
+	PreviousCSSSHA256 string   `json:"previousCssSha256,omitempty"`
+	RemoteVersion     string   `json:"remoteVersion"`
+	RemoteSHA         string   `json:"remoteSha"`
+	QuarantinedSHAs   []string `json:"quarantinedShas,omitempty"`
+	RateLimitResetAt  int64    `json:"rateLimitResetAt,omitempty"`
+	LastCheckAt       int64    `json:"lastCheckAt"`
+	LastUpdateAt      int64    `json:"lastUpdateAt"`
+	LastCheckStatus   string   `json:"lastCheckStatus"`
+	LastReason        string   `json:"lastReason"`
+	LastTrigger       string   `json:"lastTrigger"`
+	WebhookConfigured bool     `json:"webhookConfigured"`
+	TokenConfigured   bool     `json:"tokenConfigured"`
 }
 
 type Decision struct {
@@ -96,23 +106,37 @@ type Decision struct {
 }
 
 type Config struct {
-	DataDir       string
-	Repo          string
-	GitHubAPIBase string
-	GitHubToken   string
-	WebhookSecret string
-	HTTPClient    *http.Client
-	DefaultPolicy *Policy
+	DataDir          string
+	Repo             string
+	GitHubAPIBase    string
+	GitHubToken      string
+	WebhookSecret    string
+	NotifyWebhookURL string
+	PolicyFilePath   string
+	FailureThreshold int
+	HTTPClient       *http.Client
+	DefaultPolicy    *Policy
+}
+
+type clientFailureHit struct {
+	clientKey string
+	at        int64
 }
 
 type Manager struct {
-	mu            sync.Mutex
-	baseDir       string
-	httpClient    *http.Client
-	githubAPIBase string
-	githubToken   string
-	webhookSecret string
-	state         State
+	mu               sync.Mutex
+	applyMu          sync.Mutex
+	baseDir          string
+	httpClient       *http.Client
+	githubAPIBase    string
+	githubToken      string
+	webhookSecret    string
+	notifyWebhookURL string
+	policyFilePath   string
+	failureThreshold int
+	etags            map[string]string
+	failureHits      map[string][]clientFailureHit
+	state            State
 }
 
 var (
@@ -166,6 +190,8 @@ func NormalizePolicy(in Policy) Policy {
 		in.Branch = def.Branch
 	}
 	in.PinnedRef = strings.TrimSpace(in.PinnedRef)
+	in.ManifestURL = strings.TrimSpace(in.ManifestURL)
+	in.NotifyWebhookURL = strings.TrimSpace(in.NotifyWebhookURL)
 	in.Repo = strings.TrimSpace(in.Repo)
 	if in.Repo == "" || !strings.Contains(in.Repo, "/") {
 		in.Repo = def.Repo
@@ -217,9 +243,27 @@ func NewManager(cfg Config) (*Manager, error) {
 	if secret == "" {
 		secret = strings.TrimSpace(os.Getenv("WEATHER_FX_WEBHOOK_SECRET"))
 	}
+	notifyURL := strings.TrimSpace(cfg.NotifyWebhookURL)
+	if notifyURL == "" {
+		notifyURL = strings.TrimSpace(os.Getenv("WEATHER_FX_NOTIFY_WEBHOOK"))
+	}
+	policyFile := strings.TrimSpace(cfg.PolicyFilePath)
+	if policyFile == "" {
+		policyFile = strings.TrimSpace(os.Getenv("WEATHER_FX_POLICY_FILE"))
+	}
+	failThresh := cfg.FailureThreshold
+	if failThresh <= 0 {
+		failThresh = 3
+	}
 	defPolicy := DefaultPolicy()
 	if cfg.DefaultPolicy != nil {
 		defPolicy = NormalizePolicy(*cfg.DefaultPolicy)
+	}
+	if envManifest := strings.TrimSpace(os.Getenv("WEATHER_FX_MANIFEST_URL")); envManifest != "" && defPolicy.ManifestURL == "" {
+		defPolicy.ManifestURL = envManifest
+	}
+	if notifyURL != "" && defPolicy.NotifyWebhookURL == "" {
+		defPolicy.NotifyWebhookURL = notifyURL
 	}
 	if strings.TrimSpace(cfg.Repo) != "" {
 		defPolicy.Repo = strings.TrimSpace(cfg.Repo)
@@ -227,11 +271,16 @@ func NewManager(cfg Config) (*Manager, error) {
 	}
 
 	m := &Manager{
-		baseDir:       baseDir,
-		httpClient:    client,
-		githubAPIBase: strings.TrimRight(apiBase, "/"),
-		githubToken:   token,
-		webhookSecret: secret,
+		baseDir:          baseDir,
+		httpClient:       client,
+		githubAPIBase:    strings.TrimRight(apiBase, "/"),
+		githubToken:      token,
+		webhookSecret:    secret,
+		notifyWebhookURL: notifyURL,
+		policyFilePath:   policyFile,
+		failureThreshold: failThresh,
+		etags:            make(map[string]string),
+		failureHits:      make(map[string][]clientFailureHit),
 		state: State{
 			Policy:            defPolicy,
 			WebhookConfigured: secret != "",
@@ -239,7 +288,35 @@ func NewManager(cfg Config) (*Manager, error) {
 		},
 	}
 	m.loadState()
+	m.syncPolicyFileIfNewer()
 	return m, nil
+}
+
+func (m *Manager) syncPolicyFileIfNewer() {
+	if m.policyFilePath == "" {
+		return
+	}
+	info, err := os.Stat(m.policyFilePath)
+	if err != nil {
+		return
+	}
+	mtime := info.ModTime().Unix()
+	if mtime <= m.state.Policy.UpdatedAt {
+		return
+	}
+	raw, err := os.ReadFile(m.policyFilePath)
+	if err != nil {
+		return
+	}
+	var p Policy
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return
+	}
+	norm := NormalizePolicy(p)
+	norm.UpdatedAt = mtime
+	norm.UpdatedBy = "policy-file"
+	m.state.Policy = norm
+	_ = m.saveStateLocked()
 }
 
 func envOr(k, fallback string) string {
@@ -475,35 +552,110 @@ type ghRelease struct {
 	Assets     []ghReleaseAsset `json:"assets"`
 }
 
-func (m *Manager) ghGet(ctx context.Context, rawURL, accept string) ([]byte, error) {
+var errNotModified = errors.New("not modified (ETag 304)")
+
+func (m *Manager) ghGetConditional(ctx context.Context, rawURL, accept string, useETag bool) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", "falcontechnix-weather-fx-updater-go")
-	if m.githubToken != "" {
+	if m.githubToken != "" && strings.HasPrefix(rawURL, m.githubAPIBase) {
 		req.Header.Set("Authorization", "Bearer "+m.githubToken)
+	}
+	if useETag {
+		m.mu.Lock()
+		etag := m.etags[rawURL]
+		m.mu.Unlock()
+		if etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
 	}
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, "", errNotModified
+	}
+	if rem := resp.Header.Get("X-RateLimit-Remaining"); rem == "0" {
+		if resetStr := resp.Header.Get("X-RateLimit-Reset"); resetStr != "" {
+			if resetUnix, parseErr := strconv.ParseInt(resetStr, 10, 64); parseErr == nil && resetUnix > 0 {
+				m.mu.Lock()
+				m.state.RateLimitResetAt = resetUnix
+				m.mu.Unlock()
+			}
+		}
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("github HTTP %d for %s: %s", resp.StatusCode, rawURL, strings.TrimSpace(string(body)))
+		if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
+			if sec, parseErr := strconv.ParseInt(retryAfter, 10, 64); parseErr == nil && sec > 0 {
+				m.mu.Lock()
+				m.state.RateLimitResetAt = time.Now().Unix() + sec
+				m.mu.Unlock()
+			}
+		}
+		return nil, "", fmt.Errorf("github HTTP %d for %s: %s", resp.StatusCode, rawURL, strings.TrimSpace(string(body)))
 	}
-	return body, nil
+	nextTag := ""
+	if useETag {
+		nextTag = strings.TrimSpace(resp.Header.Get("ETag"))
+	}
+	return body, nextTag, nil
 }
 
-func (m *Manager) fetchReleaseCandidate(ctx context.Context, policy Policy, explicitRef string) (ghRelease, Manifest, map[string]ghReleaseAsset, error) {
+func (m *Manager) ghGet(ctx context.Context, rawURL, accept string) ([]byte, error) {
+	b, _, err := m.ghGetConditional(ctx, rawURL, accept, false)
+	return b, err
+}
+
+func resolveAssetRelativeURL(baseFileURL, rel string) string {
+	u, err := url.Parse(baseFileURL)
+	if err != nil {
+		return rel
+	}
+	ref, err := url.Parse(rel)
+	if err != nil {
+		return rel
+	}
+	return u.ResolveReference(ref).String()
+}
+
+func (m *Manager) fetchReleaseCandidate(ctx context.Context, policy Policy, explicitRef string, useETag bool) (ghRelease, Manifest, map[string]ghReleaseAsset, string, string, error) {
+	if policy.ManifestURL != "" && explicitRef == "" {
+		mb, etag, err := m.ghGetConditional(ctx, policy.ManifestURL, "application/json", useETag)
+		if err != nil {
+			return ghRelease{}, Manifest{}, nil, "", "", err
+		}
+		var manifest Manifest
+		if err := json.Unmarshal(mb, &manifest); err != nil {
+			return ghRelease{}, Manifest{}, nil, "", "", fmt.Errorf("invalid manifest.json: %w", err)
+		}
+		jsRel := manifest.Assets.JS
+		if jsRel == "" {
+			jsRel = "weather-fx-runtime.js"
+		}
+		cssRel := manifest.Assets.CSS
+		if cssRel == "" {
+			cssRel = "weather-fx-runtime.css"
+		}
+		assetMap := map[string]ghReleaseAsset{
+			"weather-fx-runtime.js":  {Name: "weather-fx-runtime.js", URL: resolveAssetRelativeURL(policy.ManifestURL, jsRel)},
+			"weather-fx-runtime.css": {Name: "weather-fx-runtime.css", URL: resolveAssetRelativeURL(policy.ManifestURL, cssRel)},
+		}
+		return ghRelease{TagName: manifest.Version, Prerelease: manifest.Prerelease}, manifest, assetMap, policy.ManifestURL, etag, nil
+	}
+
 	parts := strings.SplitN(policy.Repo, "/", 2)
 	if len(parts) != 2 {
-		return ghRelease{}, Manifest{}, nil, errors.New("invalid repo")
+		return ghRelease{}, Manifest{}, nil, "", "", errors.New("invalid repo")
 	}
 	owner, repo := url.PathEscape(parts[0]), url.PathEscape(parts[1])
 
@@ -532,13 +684,13 @@ func (m *Manager) fetchReleaseCandidate(ctx context.Context, policy Policy, expl
 	}
 
 	relURL := fmt.Sprintf("%s/repos/%s/%s/releases/tags/%s", m.githubAPIBase, owner, repo, url.PathEscape(tag))
-	b, err := m.ghGet(ctx, relURL, "application/vnd.github+json")
+	b, etag, err := m.ghGetConditional(ctx, relURL, "application/vnd.github+json", useETag)
 	if err != nil {
-		return ghRelease{}, Manifest{}, nil, err
+		return ghRelease{}, Manifest{}, nil, "", "", err
 	}
 	var rel ghRelease
 	if err := json.Unmarshal(b, &rel); err != nil {
-		return ghRelease{}, Manifest{}, nil, err
+		return ghRelease{}, Manifest{}, nil, "", "", err
 	}
 	assetMap := make(map[string]ghReleaseAsset, len(rel.Assets))
 	for _, a := range rel.Assets {
@@ -546,7 +698,7 @@ func (m *Manager) fetchReleaseCandidate(ctx context.Context, policy Policy, expl
 	}
 	mAsset, ok := assetMap["manifest.json"]
 	if !ok {
-		return rel, Manifest{}, assetMap, errors.New("release missing manifest.json asset")
+		return rel, Manifest{}, assetMap, "", "", errors.New("release missing manifest.json asset")
 	}
 	mURL := mAsset.URL
 	if mURL == "" {
@@ -554,13 +706,13 @@ func (m *Manager) fetchReleaseCandidate(ctx context.Context, policy Policy, expl
 	}
 	mb, err := m.ghGet(ctx, mURL, "application/octet-stream")
 	if err != nil {
-		return rel, Manifest{}, assetMap, err
+		return rel, Manifest{}, assetMap, "", "", err
 	}
 	var manifest Manifest
 	if err := json.Unmarshal(mb, &manifest); err != nil {
-		return rel, Manifest{}, assetMap, fmt.Errorf("invalid manifest.json: %w", err)
+		return rel, Manifest{}, assetMap, "", "", fmt.Errorf("invalid manifest.json: %w", err)
 	}
-	return rel, manifest, assetMap, nil
+	return rel, manifest, assetMap, relURL, etag, nil
 }
 
 func sha256Hex(b []byte) string {
@@ -568,11 +720,75 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func containsSHA(list []string, sha string) bool {
+	for _, s := range list {
+		if strings.EqualFold(s, sha) {
+			return true
+		}
+	}
+	return false
+}
+
+func removeSHA(list []string, sha string) []string {
+	var out []string
+	for _, s := range list {
+		if !strings.EqualFold(s, sha) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (m *Manager) sendNotification(event, reason, version, sha string, policy Policy) {
+	target := policy.NotifyWebhookURL
+	if target == "" {
+		target = m.notifyWebhookURL
+	}
+	if target == "" {
+		return
+	}
+	short := sha
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	payload := map[string]any{
+		"content":   fmt.Sprintf("[weather-fx] %s v%s (%s): %s", event, version, short, reason),
+		"event":     event,
+		"version":   version,
+		"commitSha": sha,
+		"reason":    reason,
+		"repo":      policy.Repo,
+		"timestamp": time.Now().UTC().Format(time.RFC3339),
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+		if reqErr != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, doErr := m.httpClient.Do(req)
+		if doErr == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+}
+
 func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply bool, explicitRef string) (map[string]any, error) {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+
 	m.mu.Lock()
 	policy := m.state.Policy
 	activeVer := m.state.ActiveVersion
 	activeSHA := m.state.ActiveSHA
+	quarantined := append([]string(nil), m.state.QuarantinedSHAs...)
+	rateReset := m.state.RateLimitResetAt
 	m.mu.Unlock()
 
 	if !forceApply && !IsTriggerPermitted(policy, trigger) {
@@ -582,9 +798,31 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 			"reason":  "trigger disabled by policy",
 		}, nil
 	}
+	if !forceApply && trigger == "poll" && rateReset > time.Now().Unix() {
+		return map[string]any{
+			"ok":      true,
+			"applied": false,
+			"reason":  "rate-limit backoff active",
+		}, nil
+	}
 
-	rel, manifest, assetMap, err := m.fetchReleaseCandidate(ctx, policy, explicitRef)
+	rel, manifest, assetMap, etagURL, pendingETag, err := m.fetchReleaseCandidate(ctx, policy, explicitRef, !forceApply)
 	if err != nil {
+		if errors.Is(err, errNotModified) {
+			m.mu.Lock()
+			m.state.LastCheckAt = time.Now().Unix()
+			m.state.LastCheckStatus = "up_to_date"
+			m.state.LastReason = "not modified (ETag 304)"
+			m.state.LastTrigger = trigger
+			_ = m.saveStateLocked()
+			m.mu.Unlock()
+			return map[string]any{
+				"ok":        true,
+				"applied":   false,
+				"hasUpdate": false,
+				"reason":    "not modified (ETag 304)",
+			}, nil
+		}
 		m.mu.Lock()
 		m.state.LastCheckAt = time.Now().Unix()
 		m.state.LastCheckStatus = "error"
@@ -592,12 +830,37 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 		m.state.LastTrigger = trigger
 		_ = m.saveStateLocked()
 		m.mu.Unlock()
+		m.sendNotification("error", err.Error(), activeVer, activeSHA, policy)
 		return nil, err
+	}
+
+	shaKey := strings.ToLower(strings.TrimSpace(manifest.CommitSHA))
+	if !forceApply && shaKey != "" && containsSHA(quarantined, shaKey) {
+		m.mu.Lock()
+		m.state.RemoteVersion = manifest.Version
+		m.state.RemoteSHA = manifest.CommitSHA
+		m.state.LastCheckAt = time.Now().Unix()
+		m.state.LastCheckStatus = "quarantined"
+		m.state.LastReason = "skipping quarantined commit " + shaKey[:min(7, len(shaKey))]
+		m.state.LastTrigger = trigger
+		_ = m.saveStateLocked()
+		m.mu.Unlock()
+		return map[string]any{
+			"ok":        true,
+			"applied":   false,
+			"hasUpdate": false,
+			"version":   manifest.Version,
+			"commitSha": manifest.CommitSHA,
+			"reason":    "skipping quarantined commit " + shaKey[:min(7, len(shaKey))],
+		}, nil
 	}
 
 	decision := EvaluateDecision(policy, activeVer, activeSHA, manifest, rel.TagName, time.Now())
 	if !forceApply && !decision.ShouldApply {
 		m.mu.Lock()
+		if etagURL != "" && pendingETag != "" {
+			m.etags[etagURL] = pendingETag
+		}
 		m.state.RemoteVersion = manifest.Version
 		m.state.RemoteSHA = manifest.CommitSHA
 		m.state.LastCheckAt = time.Now().Unix()
@@ -610,6 +873,9 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 		m.state.LastTrigger = trigger
 		_ = m.saveStateLocked()
 		m.mu.Unlock()
+		if decision.ShouldNotify && decision.HasUpdate {
+			m.sendNotification("update_available", decision.Reason, manifest.Version, manifest.CommitSHA, policy)
+		}
 		return map[string]any{
 			"ok":        true,
 			"applied":   false,
@@ -620,7 +886,6 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 		}, nil
 	}
 
-	shaKey := strings.ToLower(strings.TrimSpace(manifest.CommitSHA))
 	if !hexSHARe.MatchString(shaKey) {
 		return nil, fmt.Errorf("invalid manifest commitSha %q", manifest.CommitSHA)
 	}
@@ -649,40 +914,62 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 		return nil, errors.New("downloaded bundle failed minimum size check")
 	}
 
+	gotJS := sha256Hex(jsBytes)
+	gotCSS := sha256Hex(cssBytes)
 	if policy.RequireVerifiedChecksum {
-		gotJS := sha256Hex(jsBytes)
-		gotCSS := sha256Hex(cssBytes)
-		if manifest.SHA256.JS != "" && !strings.EqualFold(gotJS, manifest.SHA256.JS) {
+		if strings.TrimSpace(manifest.SHA256.JS) == "" || strings.TrimSpace(manifest.SHA256.CSS) == "" {
+			return nil, errors.New("manifest missing required sha256 checksums")
+		}
+		if !strings.EqualFold(gotJS, manifest.SHA256.JS) {
 			return nil, fmt.Errorf("JS SHA-256 mismatch: got %s want %s", gotJS, manifest.SHA256.JS)
 		}
-		if manifest.SHA256.CSS != "" && !strings.EqualFold(gotCSS, manifest.SHA256.CSS) {
+		if !strings.EqualFold(gotCSS, manifest.SHA256.CSS) {
 			return nil, fmt.Errorf("CSS SHA-256 mismatch: got %s want %s", gotCSS, manifest.SHA256.CSS)
 		}
 	}
 
+	stageDir := filepath.Join(m.baseDir, "releases", fmt.Sprintf(".staging-%s-%d", shaKey, time.Now().UnixNano()))
 	relDir := filepath.Join(m.baseDir, "releases", shaKey)
-	if err := os.MkdirAll(relDir, 0o750); err != nil {
+	if err := os.MkdirAll(stageDir, 0o750); err != nil {
 		return nil, err
 	}
 	mb, _ := json.MarshalIndent(manifest, "", "  ")
-	if err := os.WriteFile(filepath.Join(relDir, "manifest.json"), mb, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(stageDir, "manifest.json"), mb, 0o644); err != nil {
+		_ = os.RemoveAll(stageDir)
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(relDir, "weather-fx-runtime.js"), jsBytes, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(stageDir, "weather-fx-runtime.js"), jsBytes, 0o644); err != nil {
+		_ = os.RemoveAll(stageDir)
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(relDir, "weather-fx-runtime.css"), cssBytes, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(stageDir, "weather-fx-runtime.css"), cssBytes, 0o644); err != nil {
+		_ = os.RemoveAll(stageDir)
+		return nil, err
+	}
+	_ = os.RemoveAll(relDir)
+	if err := os.Rename(stageDir, relDir); err != nil {
+		_ = os.RemoveAll(stageDir)
 		return nil, err
 	}
 
 	now := time.Now().Unix()
 	m.mu.Lock()
+	if etagURL != "" && pendingETag != "" {
+		m.etags[etagURL] = pendingETag
+	}
 	if m.state.ActiveSHA != "" && m.state.ActiveSHA != shaKey {
 		m.state.PreviousSHA = m.state.ActiveSHA
 		m.state.PreviousVersion = m.state.ActiveVersion
+		m.state.PreviousJSSHA256 = m.state.ActiveJSSHA256
+		m.state.PreviousCSSSHA256 = m.state.ActiveCSSSHA256
 	}
 	m.state.ActiveSHA = shaKey
 	m.state.ActiveVersion = manifest.Version
+	m.state.ActiveJSSHA256 = gotJS
+	m.state.ActiveCSSSHA256 = gotCSS
+	if forceApply {
+		m.state.QuarantinedSHAs = removeSHA(m.state.QuarantinedSHAs, shaKey)
+	}
 	m.state.RemoteSHA = shaKey
 	m.state.RemoteVersion = manifest.Version
 	m.state.LastCheckAt = now
@@ -695,6 +982,7 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 	m.mu.Unlock()
 
 	m.pruneReleases(shaKey, prevKeep, 5)
+	m.sendNotification("updated", "activated "+shaKey[:min(7, len(shaKey))], manifest.Version, shaKey, policy)
 	return map[string]any{
 		"ok":        true,
 		"applied":   true,
@@ -704,9 +992,7 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 	}, nil
 }
 
-func (m *Manager) Rollback() (map[string]any, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *Manager) rollbackLocked() (map[string]any, error) {
 	if m.state.PreviousSHA == "" {
 		return nil, errors.New("no previous release available for rollback")
 	}
@@ -716,10 +1002,16 @@ func (m *Manager) Rollback() (map[string]any, error) {
 	}
 	curSHA := m.state.ActiveSHA
 	curVer := m.state.ActiveVersion
+	curJS := m.state.ActiveJSSHA256
+	curCSS := m.state.ActiveCSSSHA256
 	m.state.ActiveSHA = m.state.PreviousSHA
 	m.state.ActiveVersion = m.state.PreviousVersion
+	m.state.ActiveJSSHA256 = m.state.PreviousJSSHA256
+	m.state.ActiveCSSSHA256 = m.state.PreviousCSSSHA256
 	m.state.PreviousSHA = curSHA
 	m.state.PreviousVersion = curVer
+	m.state.PreviousJSSHA256 = curJS
+	m.state.PreviousCSSSHA256 = curCSS
 	m.state.LastUpdateAt = time.Now().Unix()
 	m.state.LastCheckStatus = "rolled_back"
 	m.state.LastReason = "rolled back to " + m.state.ActiveSHA[:min(7, len(m.state.ActiveSHA))]
@@ -732,6 +1024,93 @@ func (m *Manager) Rollback() (map[string]any, error) {
 		"commitSha": m.state.ActiveSHA,
 		"reason":    m.state.LastReason,
 	}, nil
+}
+
+func (m *Manager) Rollback() (map[string]any, error) {
+	m.mu.Lock()
+	res, err := m.rollbackLocked()
+	pol := m.state.Policy
+	ver := m.state.ActiveVersion
+	sha := m.state.ActiveSHA
+	reason := m.state.LastReason
+	m.mu.Unlock()
+	if err == nil {
+		m.sendNotification("rolled_back", reason, ver, sha, pol)
+	}
+	return res, err
+}
+
+func (m *Manager) ReportClientFailure(sha, reason, clientKey string) map[string]any {
+	cleanSHA := strings.ToLower(strings.TrimSpace(sha))
+	if cleanSHA == "" {
+		return map[string]any{"ok": true, "ignored": "empty sha"}
+	}
+	if clientKey == "" {
+		clientKey = "anon"
+	}
+	now := time.Now().Unix()
+
+	m.mu.Lock()
+	if !strings.EqualFold(m.state.ActiveSHA, cleanSHA) {
+		m.mu.Unlock()
+		return map[string]any{"ok": true, "ignored": "sha not currently active"}
+	}
+	hits := m.failureHits[cleanSHA]
+	cutoff := now - 300
+	var recent []clientFailureHit
+	seenClient := false
+	for _, h := range hits {
+		if h.at >= cutoff {
+			recent = append(recent, h)
+			if h.clientKey == clientKey {
+				seenClient = true
+			}
+		}
+	}
+	if !seenClient {
+		recent = append(recent, clientFailureHit{clientKey: clientKey, at: now})
+	}
+	m.failureHits[cleanSHA] = recent
+	count := len(recent)
+	shouldRollback := count >= m.failureThreshold && m.state.Policy.AutoRollback && m.state.PreviousSHA != ""
+	var rbRes map[string]any
+	var rbErr error
+	var pol Policy
+	var activeVer, activeSHA string
+	if shouldRollback {
+		if !containsSHA(m.state.QuarantinedSHAs, cleanSHA) {
+			m.state.QuarantinedSHAs = append(m.state.QuarantinedSHAs, cleanSHA)
+			if len(m.state.QuarantinedSHAs) > 20 {
+				m.state.QuarantinedSHAs = m.state.QuarantinedSHAs[len(m.state.QuarantinedSHAs)-20:]
+			}
+		}
+		rbRes, rbErr = m.rollbackLocked()
+		if rbErr == nil {
+			m.state.LastReason = fmt.Sprintf("auto-rolled back from %s (%d client failures: %s)", cleanSHA[:min(7, len(cleanSHA))], count, reason)
+			_ = m.saveStateLocked()
+		}
+		pol = m.state.Policy
+		activeVer = m.state.ActiveVersion
+		activeSHA = m.state.ActiveSHA
+		delete(m.failureHits, cleanSHA)
+	}
+	m.mu.Unlock()
+
+	if shouldRollback && rbErr == nil {
+		m.sendNotification("auto_rolled_back", fmt.Sprintf("quarantined %s: %s", cleanSHA[:min(7, len(cleanSHA))], reason), activeVer, activeSHA, pol)
+		return map[string]any{
+			"ok":           true,
+			"autoRollback": true,
+			"quarantined":  cleanSHA,
+			"rolledBackTo": rbRes,
+		}
+	}
+	return map[string]any{
+		"ok":           true,
+		"autoRollback": false,
+		"failures":     count,
+		"threshold":    m.failureThreshold,
+	}
 }
 
 func (m *Manager) pruneReleases(keepA, keepB string, maxKeep int) {
@@ -797,8 +1176,24 @@ func VerifyWebhookSignature(secret string, body []byte, headerSig string) bool {
 }
 
 func (m *Manager) StartPoller(ctx context.Context) {
+	// Immediate startup check (3s after boot) so fresh servers activate without waiting an interval
+	startupTimer := time.NewTimer(3 * time.Second)
+	select {
+	case <-ctx.Done():
+		startupTimer.Stop()
+		return
+	case <-startupTimer.C:
+		st := m.Status()
+		if st.Policy.Enabled && (st.Policy.Trigger == "poll" || st.Policy.Trigger == "both") && st.ActiveSHA == "" {
+			if _, err := m.CheckOrApply(ctx, "poll", false, ""); err != nil {
+				slog.Warn("weather-fx startup poll failed", "err", err)
+			}
+		}
+	}
+
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
+	var jitterSec int64
 	for {
 		select {
 		case <-ctx.Done():
@@ -808,8 +1203,9 @@ func (m *Manager) StartPoller(ctx context.Context) {
 			if !st.Policy.Enabled || (st.Policy.Trigger != "poll" && st.Policy.Trigger != "both") {
 				continue
 			}
-			interval := time.Duration(st.Policy.PollIntervalMinutes) * time.Minute
+			interval := time.Duration(st.Policy.PollIntervalMinutes)*time.Minute + time.Duration(jitterSec)*time.Second
 			if st.LastCheckAt == 0 || time.Since(time.Unix(st.LastCheckAt, 0)) >= interval {
+				jitterSec = int64(rand.Intn(45))
 				if _, err := m.CheckOrApply(ctx, "poll", false, ""); err != nil {
 					slog.Warn("weather-fx scheduled poll failed", "err", err)
 				}
@@ -925,13 +1321,40 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, adminToken string) {
 }
 
 func (m *Manager) HandleRuntime(w http.ResponseWriter, r *http.Request) {
+	sub := strings.TrimPrefix(r.URL.Path, "/weather-fx-runtime/")
+	if sub == "report-failure" {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var body struct {
+			CommitSHA string `json:"commitSha"`
+			Reason    string `json:"reason"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+			return
+		}
+		clientKey := r.Header.Get("X-Forwarded-For")
+		if clientKey == "" {
+			clientKey = r.RemoteAddr
+		}
+		res := m.ReportClientFailure(body.CommitSHA, body.Reason, clientKey)
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	sub := strings.TrimPrefix(r.URL.Path, "/weather-fx-runtime/")
 	if sub == "manifest.json" {
 		st := m.Status()
+		jsURL := ""
+		cssURL := ""
+		if st.ActiveSHA != "" {
+			jsURL = "/weather-fx-runtime/" + st.ActiveSHA + "/weather-fx-runtime.js"
+			cssURL = "/weather-fx-runtime/" + st.ActiveSHA + "/weather-fx-runtime.css"
+		}
 		resp := map[string]any{
 			"active":         st.ActiveSHA != "",
 			"version":        st.ActiveVersion,
@@ -939,10 +1362,18 @@ func (m *Manager) HandleRuntime(w http.ResponseWriter, r *http.Request) {
 			"shortSha":       st.ActiveSHA[:min(8, len(st.ActiveSHA))],
 			"holidayDisplay": st.Policy.HolidayDisplay,
 			"updatedAt":      st.LastUpdateAt,
+			"assets": map[string]any{
+				"js":  jsURL,
+				"css": cssURL,
+			},
+			"sha256": map[string]any{
+				"js":  st.ActiveJSSHA256,
+				"css": st.ActiveCSSSHA256,
+			},
 		}
 		if st.ActiveSHA != "" {
-			resp["jsUrl"] = "/weather-fx-runtime/" + st.ActiveSHA + "/weather-fx-runtime.js"
-			resp["cssUrl"] = "/weather-fx-runtime/" + st.ActiveSHA + "/weather-fx-runtime.css"
+			resp["jsUrl"] = jsURL
+			resp["cssUrl"] = cssURL
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -1027,6 +1458,19 @@ func (m *Manager) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
+	}
+	if evt == "push" {
+		if applied, _ := res["applied"].(bool); !applied {
+			// Push fires before CI finishes building latest-runtime; schedule a delayed recheck
+			go func() {
+				timer := time.NewTimer(45 * time.Second)
+				defer timer.Stop()
+				<-timer.C
+				bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				_, _ = m.CheckOrApply(bgCtx, "webhook", false, "")
+			}()
+		}
 	}
 	writeJSON(w, http.StatusOK, res)
 }

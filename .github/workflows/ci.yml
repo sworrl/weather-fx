@@ -61,18 +61,69 @@ jobs:
             TITLE="Weather-FX ${GITHUB_REF_NAME}"
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
+            # Upload payload assets before manifest.json so pollers never fetch a mismatched manifest
             gh release upload "$TAG" \
-              dist/runtime/manifest.json \
               dist/runtime/weather-fx-runtime.js \
               dist/runtime/weather-fx-runtime.css \
               dist/runtime/weather-fx-runtime.tar.gz \
               --clobber
+            gh release upload "$TAG" \
+              dist/runtime/manifest.json \
+              --clobber
           else
             gh release create "$TAG" \
-              dist/runtime/manifest.json \
               dist/runtime/weather-fx-runtime.js \
               dist/runtime/weather-fx-runtime.css \
               dist/runtime/weather-fx-runtime.tar.gz \
+              dist/runtime/manifest.json \
               --title "$TITLE" \
               --notes "Automated verified runtime build for commit ${GITHUB_SHA}."
           fi
+
+  backend-tests-and-binaries:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache-dependency-path: backends/go/go.mod
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test Go updater backend
+        working-directory: backends/go
+        run: go test -v ./...
+
+      - name: Test Rust updater backend
+        working-directory: backends/rust
+        run: cargo test
+
+      - name: Cross-compile static Go sidecars
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        working-directory: backends/go
+        run: |
+          mkdir -p ../../dist/sidecars
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../../dist/sidecars/weather-fx-server-linux-amd64 ./cmd/weather-fx-server
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../../dist/sidecars/weather-fx-server-linux-arm64 ./cmd/weather-fx-server
+          (cd ../../dist/sidecars && sha256sum weather-fx-server-linux-amd64 weather-fx-server-linux-arm64 > sidecars.sha256)
+
+      - name: Upload sidecar binaries to release
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest-runtime"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          gh release upload "$TAG" \
+            dist/sidecars/weather-fx-server-linux-amd64 \
+            dist/sidecars/weather-fx-server-linux-arm64 \
+            dist/sidecars/sidecars.sha256 \
+            --clobber

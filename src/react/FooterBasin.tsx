@@ -14,7 +14,9 @@ export interface FooterBasinProps {
   brand?: BasinBrandConfig | undefined;
   /** Basin height in CSS pixels. Default: 156. */
   height?: number | undefined;
-  /** Show quick demo-fill buttons ('Pile Snow', 'Pool Rain', 'Freeze Ice', 'Drift Leaves'). Default: true. */
+  /** Show interactive demo/admin basin bar even when dry, plus quick fill triggers. Default: false. */
+  demo?: boolean | undefined;
+  /** Show quick demo-fill buttons ('Pile Snow', 'Pool Rain', 'Freeze Ice', 'Drift Leaves'). Default: false. */
   showDemoFills?: boolean | undefined;
   /** Extra CSS class name on the basin container. */
   className?: string | undefined;
@@ -40,7 +42,8 @@ const DEMO_FILLS: { id: DemoFillKind; label: string }[] = [
 export function FooterBasin({
   brand,
   height = 156,
-  showDemoFills = true,
+  demo,
+  showDemoFills,
   className = '',
 }: FooterBasinProps = {}) {
   const {
@@ -53,6 +56,7 @@ export function FooterBasin({
     effectiveTempF,
     humidityPct,
     registerBasinSink,
+    demoMode,
     commercialLicenseKey,
   } = useAtmosphere();
   const isDark = useIsDark();
@@ -182,60 +186,74 @@ export function FooterBasin({
     engineRef.current?.triggerClear();
   };
 
+  const isDemo = Boolean(demo ?? showDemoFills ?? demoMode);
+  const showDemoFillBtns = Boolean((showDemoFills ?? demo ?? demoMode) && isDemo);
+  const showBar = isDemo || hud.hasContent || hud.clearing;
+  const isPrecipCondition =
+    condition === 'snow' ||
+    condition === 'sleet' ||
+    condition === 'rain' ||
+    condition === 'freezing_rain' ||
+    condition === 'storm' ||
+    condition === 'hail';
+  const basinVisible = isDemo || isPrecipCondition || hud.hasContent || hud.clearing;
+
   return (
     <div
       data-wfx-footer-basin
       className={`wfx-basin ${className}`.trim()}
-      style={{ height: `${height}px` }}
+      style={{ height: basinVisible ? `${height}px` : '0px' }}
     >
       <canvas ref={canvasRef} aria-hidden="true" className="wfx-basin-canvas" />
 
-      <div className="wfx-basin-bar">
-        <div className="wfx-basin-pill">
-          <span className="wfx-basin-status">
-            <span
-              aria-hidden
-              className={`wfx-basin-dot ${
-                hud.clearing ? 'wfx-basin-dot--clearing' : hud.hasContent ? 'wfx-basin-dot--active' : ''
-              }`}
-            />
-            {hud.clearing && hud.stageLabel ? (
-              <span className="wfx-basin-stage">{hud.stageLabel}</span>
-            ) : (
-              <span>{hud.depthLabel}</span>
+      {showBar && (
+        <div className="wfx-basin-bar">
+          <div className="wfx-basin-pill">
+            <span className="wfx-basin-status">
+              <span
+                aria-hidden
+                className={`wfx-basin-dot ${
+                  hud.clearing ? 'wfx-basin-dot--clearing' : hud.hasContent ? 'wfx-basin-dot--active' : ''
+                }`}
+              />
+              {hud.clearing && hud.stageLabel ? (
+                <span className="wfx-basin-stage">{hud.stageLabel}</span>
+              ) : (
+                <span>{hud.depthLabel}</span>
+              )}
+            </span>
+
+            <button
+              type="button"
+              data-wfx-ignore
+              data-wfx-basin-clear
+              disabled={hud.clearing}
+              onClick={handleClear}
+              className="wfx-basin-btn"
+            >
+              {hud.clearing ? 'Clearing...' : hud.buttonLabel}
+            </button>
+
+            {showDemoFillBtns && !hud.clearing && (
+              <div className="wfx-basin-fills">
+                {DEMO_FILLS.map((d) => (
+                  <button
+                    key={d.id}
+                    type="button"
+                    data-wfx-ignore
+                    onClick={() => engineRef.current?.triggerDemoFill(d.id)}
+                    className={`wfx-basin-fill-btn ${
+                      hud.mode === d.id && hud.hasContent ? 'wfx-basin-fill-btn--active' : ''
+                    }`}
+                  >
+                    {d.label}
+                  </button>
+                ))}
+              </div>
             )}
-          </span>
-
-          <button
-            type="button"
-            data-wfx-ignore
-            data-wfx-basin-clear
-            disabled={hud.clearing}
-            onClick={handleClear}
-            className="wfx-basin-btn"
-          >
-            {hud.clearing ? 'Clearing...' : hud.buttonLabel}
-          </button>
-
-          {showDemoFills && !hud.clearing && (
-            <div className="wfx-basin-fills">
-              {DEMO_FILLS.map((d) => (
-                <button
-                  key={d.id}
-                  type="button"
-                  data-wfx-ignore
-                  onClick={() => engineRef.current?.triggerDemoFill(d.id)}
-                  className={`wfx-basin-fill-btn ${
-                    hud.mode === d.id && hud.hasContent ? 'wfx-basin-fill-btn--active' : ''
-                  }`}
-                >
-                  {d.label}
-                </button>
-              ))}
-            </div>
-          )}
+          </div>
         </div>
-      </div>
+      )}
       <AttributionFooter commercialLicenseKey={commercialLicenseKey} />
     </div>
   );

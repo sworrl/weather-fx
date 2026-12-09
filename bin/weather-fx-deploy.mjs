@@ -96,6 +96,9 @@ function buildEnvExample(cfg) {
     `WEATHER_FX_POLICY_FILE=/etc/weather-fx/policy.json`,
     `WEATHER_FX_WEBHOOK_SECRET=${cfg.webhookSecret}`,
     `WEATHER_FX_ADMIN_TOKEN=${cfg.adminToken}`,
+    '# Optional direct manifest URL (bypasses GitHub API rate limits) and notification webhook:',
+    'WEATHER_FX_MANIFEST_URL=',
+    'WEATHER_FX_NOTIFY_WEBHOOK=',
     '# Required only if your source repository is private:',
     'WEATHER_FX_GITHUB_TOKEN=',
     '',
@@ -205,6 +208,7 @@ WantedBy=multi-user.target
 set -euo pipefail
 source /etc/weather-fx.env
 npx --yes @falcontechnix/weather-fx weather-fx-update \\
+  --apply \\
   --repo "\${WEATHER_FX_REPO}" \\
   --out /var/www/html/${cfg.domain.replace(/[^a-zA-Z0-9.-]/g, '')}/weather-fx-runtime \\
   --policy /etc/weather-fx/policy.json
@@ -267,6 +271,7 @@ function buildFrontendRuntimeLoader(cfg) {
   return `// SPDX-License-Identifier: AGPL-3.0-only
 import * as React from 'react';
 import * as ReactDOM from 'react-dom';
+import * as jsxRuntime from 'react/jsx-runtime';
 import * as BundledWeatherFx from '@falcontechnix/weather-fx';
 import type { HolidayDisplayMode } from '@falcontechnix/weather-fx';
 
@@ -280,10 +285,25 @@ export interface LoadedWeatherFx {
 
 const REGISTRY_KEY = '__WFX_HOST_REACT__';
 
+function reportFailure(commitSha: string, version: string, reason: string): void {
+  try {
+    void fetch('/weather-fx-runtime/report-failure', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ commitSha, version, reason: reason.slice(0, 240) }),
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    /* ignore */
+  }
+}
+
 export async function loadWeatherFxRuntime(): Promise<LoadedWeatherFx> {
   const g = globalThis as Record<string, unknown>;
-  g[REGISTRY_KEY] = { react: React, reactDom: ReactDOM };
+  g[REGISTRY_KEY] = { React, ReactDOM, jsxRuntime };
 
+  let manifestCommitSha = '';
+  let manifestVersion = 'runtime';
   try {
     const res = await fetch('/weather-fx-runtime/manifest.json', { cache: 'no-store' });
     if (!res.ok) {
@@ -297,14 +317,20 @@ export async function loadWeatherFxRuntime(): Promise<LoadedWeatherFx> {
       active?: boolean;
       jsUrl?: string;
       cssUrl?: string;
+      assets?: { js?: string; css?: string };
       holidayDisplay?: HolidayDisplayMode;
       version?: string;
+      commitSha?: string;
     };
+    manifestCommitSha = manifest.commitSha ?? '';
+    manifestVersion = manifest.version ?? 'runtime';
     const holidayDisplay: HolidayDisplayMode = manifest.holidayDisplay ?? '${cfg.holidayDisplay}';
-    if (!manifest.active || !manifest.jsUrl) {
+    const jsTarget = manifest.jsUrl ?? manifest.assets?.js;
+    const cssTarget = manifest.cssUrl ?? manifest.assets?.css;
+    if (manifest.active === false || !jsTarget) {
       return { mod: BundledWeatherFx, holidayDisplay, version: 'bundled' };
     }
-    if (manifest.cssUrl && typeof document !== 'undefined') {
+    if (cssTarget && typeof document !== 'undefined') {
       const id = 'wfx-runtime-css';
       let link = document.getElementById(id) as HTMLLinkElement | null;
       if (!link) {
@@ -313,11 +339,24 @@ export async function loadWeatherFxRuntime(): Promise<LoadedWeatherFx> {
         link.rel = 'stylesheet';
         document.head.appendChild(link);
       }
-      if (link.href !== manifest.cssUrl) link.href = manifest.cssUrl;
+      if (link.href !== cssTarget) link.href = cssTarget;
     }
-    const loaded = (await import(/* @vite-ignore */ manifest.jsUrl)) as WeatherFxModule;
-    return { mod: loaded, holidayDisplay, version: manifest.version ?? 'runtime' };
-  } catch {
+    const loaded = (await import(/* @vite-ignore */ jsTarget)) as WeatherFxModule;
+    if (
+      typeof loaded?.AtmosphereProvider !== 'function' ||
+      typeof loaded?.AtmosphereLayer !== 'function'
+    ) {
+      throw new Error('Runtime bundle failed export smoke check');
+    }
+    return { mod: loaded, holidayDisplay, version: manifestVersion };
+  } catch (err) {
+    if (manifestCommitSha) {
+      reportFailure(
+        manifestCommitSha,
+        manifestVersion,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
     return {
       mod: BundledWeatherFx,
       holidayDisplay: '${cfg.holidayDisplay}',
@@ -331,7 +370,7 @@ export async function loadWeatherFxRuntime(): Promise<LoadedWeatherFx> {
 function buildChecklist(cfg, outDir) {
   const buildStep =
     cfg.backend === 'go'
-      ? `Build Go sidecar binary:\n   \`cd backends/go && GOOS=linux GOARCH=amd64 go build -o weather-fx-server ./cmd/weather-fx-server\``
+      ? `Download pre-built \`weather-fx-server-linux-amd64\` (or \`arm64\`) from GitHub Releases (verify via \`sidecars.sha256\`), or build from source:\n   \`cd backends/go && GOOS=linux GOARCH=amd64 go build -o weather-fx-server ./cmd/weather-fx-server\``
       : cfg.backend === 'rust'
         ? `Build Rust sidecar binary:\n   \`cd backends/rust && cargo build --release\``
         : `Copy \`update-weather-fx.sh\` to \`/usr/local/bin/update-weather-fx.sh\` (\`chmod +x\`) and enable \`weather-fx-updater.timer\`.`;

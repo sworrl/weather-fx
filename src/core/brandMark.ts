@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { detectAttributionDarkMode, registerFtAttribution } from './attributionRegistry';
+
 export const WFX_BRAND_NAME = 'Weather-FX';
 export const WFX_BRAND_ADDENDUM = 'by Falcon Technix';
 export const WFX_BRAND_FULL = 'Weather-FX by Falcon Technix';
@@ -165,4 +167,48 @@ export function verifyCommercialLicenseKey(
   if (!hostname) return true;
   const cleanHost = hostname.toUpperCase().replace(/[^A-Z0-9]/g, '');
   return cleanHost.includes(hostTag) || hostTag === 'FALCONTECHNIX';
+}
+
+export interface WeatherFxAttributionOptions {
+  commercialLicenseKey?: string | undefined;
+  isDark?: boolean | undefined;
+}
+
+export interface AttributionHandle {
+  updateTheme: (nextDark: boolean) => void;
+  unregister: () => void;
+}
+
+/**
+ * Registers Weather-FX into the shared Falcon Technix sister attribution pill
+ * (`__FT_ATTRIBUTION_REGISTRY__`). Safe to call from React, Svelte, or vanilla apps.
+ */
+export function registerWeatherFxAttribution(
+  options: WeatherFxAttributionOptions = {},
+): AttributionHandle {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return { updateTheme: () => {}, unregister: () => {} };
+  }
+  if (verifyCommercialLicenseKey(options.commercialLicenseKey, window.location.hostname)) {
+    return { updateTheme: () => {}, unregister: () => {} };
+  }
+
+  const dark = options.isDark ?? detectAttributionDarkMode();
+  return registerFtAttribution(
+    {
+      id: 'weather-fx',
+      order: 10,
+      name: WFX_BRAND_NAME,
+      brandUrl: WFX_BRAND_URL,
+      repoUrl: WFX_REPO_URL,
+      licenseLabel: 'AGPL-3.0',
+      accentDark: '#38bdf8',
+      accentLight: '#0369a1',
+      borderDark: 'rgba(56, 189, 248, 0.24)',
+      borderLight: 'rgba(2, 132, 199, 0.22)',
+      legacyHostAttr: 'data-wfx-attribution-host',
+      getIconSvg: (iconTheme) => getBrandIconSvg('sm', { theme: iconTheme }),
+    },
+    dark,
+  );
 }

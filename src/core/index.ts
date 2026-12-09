@@ -13,3 +13,4 @@ export * from './surfacePhysics';
 export * from './footerBasinEngine';
 export * from './updatePolicy';
 export * from './brandMark';
+export * from './attributionRegistry';

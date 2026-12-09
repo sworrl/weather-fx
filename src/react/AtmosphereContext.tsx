@@ -144,6 +144,7 @@ export interface AtmosphereContextValue {
   dismissBadge: () => void;
   registerBasinSink: (sink: ((evt: BasinDepositEvent) => void) | null) => void;
   emitBasinDeposit: (evt: BasinDepositEvent) => void;
+  demoMode: boolean;
   commercialLicenseKey?: string | undefined;
 }
 
@@ -169,6 +170,8 @@ export interface AtmosphereProviderProps {
   holidayWintryBoost?: boolean | undefined;
   /** Disable remote Open-Meteo polling (useful for offline demos or tests). */
   disableRemoteWeather?: boolean | undefined;
+  /** Enable interactive demo controls (e.g. dry basin fills / demo toolbar). Default: false. */
+  demo?: boolean | undefined;
   /** Optional Falcon Technix commercial dual-license key for white-label footer configuration. */
   commercialLicenseKey?: string | undefined;
 }
@@ -247,6 +250,7 @@ function readQueryParams(): {
   event: SpecialEventId[] | 'auto' | 'none' | null;
   holidayDisplay: HolidayDisplayMode | null;
   night: number | undefined;
+  demo: boolean | null;
 } {
   if (typeof window === 'undefined') {
     return {
@@ -260,6 +264,7 @@ function readQueryParams(): {
       event: null,
       holidayDisplay: null,
       night: undefined,
+      demo: null,
     };
   }
   const sp = new URLSearchParams(window.location.search);
@@ -294,7 +299,14 @@ function readQueryParams(): {
   const rawHolidayDisplay = sp.get('holidayDisplay')?.toLowerCase().trim() ?? sp.get('holiday')?.toLowerCase().trim();
   const holidayDisplay = isValidHolidayDisplayMode(rawHolidayDisplay) ? rawHolidayDisplay : null;
 
-  return { wx, power, intensity, humidity, windDir, aerosol, optics, event, holidayDisplay, night };
+  const rawDemo = (sp.get('wfxDemo') ?? sp.get('wfx_demo'))?.toLowerCase().trim();
+  const demo = rawDemo === '1' || rawDemo === 'true'
+    ? true
+    : rawDemo === '0' || rawDemo === 'false'
+      ? false
+      : null;
+
+  return { wx, power, intensity, humidity, windDir, aerosol, optics, event, holidayDisplay, night, demo };
 }
 
 export function AtmosphereProvider({
@@ -309,6 +321,7 @@ export function AtmosphereProvider({
   holidayCategories,
   holidayWintryBoost = false,
   disableRemoteWeather = false,
+  demo = false,
   commercialLicenseKey,
 }: AtmosphereProviderProps) {
   const modeKey = `${storagePrefix}-atmosphere-mode`;
@@ -376,6 +389,8 @@ export function AtmosphereProvider({
   });
 
   const [nightOverride] = useState<number | undefined>(() => readQueryParams().night);
+  const [queryDemo] = useState<boolean | null>(() => readQueryParams().demo);
+  const demoMode = Boolean(queryDemo ?? demo);
   const [intensityOverride, setIntensityOverrideState] = useState<number | 'auto'>(() => {
     const q = readQueryParams();
     if (q.intensity != null) return q.intensity;
@@ -1048,7 +1063,9 @@ export function AtmosphereProvider({
           ? surface.frostPower
           : 1;
 
-    applyProceduralSurfaceAssets(root, surfMode, surfPower, isDark, spectralSeed);
+    applyProceduralSurfaceAssets(root, surfMode, surfPower, isDark, spectralSeed, {
+      hideStaticSnowTile: condition === 'snow' || condition === 'sleet',
+    });
 
     if (enabled && surface.frostPower > 0) {
       const lv = Math.max(0.05, Math.min(1, surface.frostLevel));
@@ -1190,6 +1207,7 @@ export function AtmosphereProvider({
       dismissBadge,
       registerBasinSink,
       emitBasinDeposit,
+      demoMode,
       commercialLicenseKey,
     }),
     [
@@ -1259,6 +1277,7 @@ export function AtmosphereProvider({
       dismissBadge,
       registerBasinSink,
       emitBasinDeposit,
+      demoMode,
       commercialLicenseKey,
     ],
   );

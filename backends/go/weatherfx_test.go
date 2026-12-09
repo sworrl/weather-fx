@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -162,5 +164,156 @@ func TestPullVerifyInstallRollbackAndHTTP(t *testing.T) {
 	}
 	if st := mgr.Status(); st.ActiveVersion != "1.1.0" {
 		t.Fatalf("expected rollback to 1.1.0, got %s", st.ActiveVersion)
+	}
+}
+
+func TestHardenedChecksEtagQuarantineAndPolicyFileReload(t *testing.T) {
+	jsV1 := []byte(strings.Repeat("console.log('wfx-go-v1');", 10))
+	cssV1 := []byte(strings.Repeat(".wfx-pill{color:#fff;}", 4))
+	jsV2 := []byte(strings.Repeat("console.log('wfx-go-v2');", 10))
+	cssV2 := []byte(strings.Repeat(".wfx-pill{color:#0ff;}", 4))
+
+	activeTag := 1
+	omitChecksum := false
+	sawETag := false
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/sworrl/weather-fx/releases/tags/latest-runtime":
+			etag := `"etag-v1"`
+			if activeTag == 2 {
+				etag = `"etag-v2"`
+			}
+			if r.Header.Get("If-None-Match") == etag {
+				sawETag = true
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(ghRelease{
+				TagName: "latest-runtime",
+				Assets: []ghReleaseAsset{
+					{Name: "manifest.json", URL: srv.URL + "/assets/manifest.json"},
+					{Name: "weather-fx-runtime.js", URL: srv.URL + "/assets/weather-fx-runtime.js"},
+					{Name: "weather-fx-runtime.css", URL: srv.URL + "/assets/weather-fx-runtime.css"},
+				},
+			})
+		case "/assets/manifest.json":
+			var m Manifest
+			if activeTag == 1 {
+				m.Version = "1.1.0"
+				m.CommitSHA = "1111222233334444aaaa5555"
+				m.ShortSHA = "11112222"
+				m.SHA256.JS = sha256Hex(jsV1)
+				m.SHA256.CSS = sha256Hex(cssV1)
+			} else {
+				m.Version = "1.2.0"
+				m.CommitSHA = "6666777788889999bbbb0000"
+				m.ShortSHA = "66667777"
+				if !omitChecksum {
+					m.SHA256.JS = sha256Hex(jsV2)
+					m.SHA256.CSS = sha256Hex(cssV2)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(m)
+		case "/assets/weather-fx-runtime.js":
+			if activeTag == 1 {
+				_, _ = w.Write(jsV1)
+			} else {
+				_, _ = w.Write(jsV2)
+			}
+		case "/assets/weather-fx-runtime.css":
+			if activeTag == 1 {
+				_, _ = w.Write(cssV1)
+			} else {
+				_, _ = w.Write(cssV2)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	policyPath := filepath.Join(tmpDir, "policy.json")
+	_ = os.WriteFile(policyPath, []byte(`{"enabled":true,"mode":"auto-latest","trigger":"both","channel":"main","branch":"main","pollIntervalMinutes":15,"requireVerifiedChecksum":true,"autoRollback":true,"holidayDisplay":"pill","repo":"sworrl/weather-fx"}`), 0o644)
+
+	mgr, err := NewManager(Config{
+		DataDir:          filepath.Join(tmpDir, "data"),
+		GitHubAPIBase:    srv.URL,
+		PolicyFilePath:   policyPath,
+		FailureThreshold: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	if mgr.Status().Policy.HolidayDisplay != "pill" {
+		t.Fatalf("expected policy file sync on startup, got %s", mgr.Status().Policy.HolidayDisplay)
+	}
+
+	// Install v1
+	if _, err := mgr.CheckOrApply(context.Background(), "poll", false, ""); err != nil {
+		t.Fatalf("v1 install failed: %v", err)
+	}
+	// Repeat poll sends If-None-Match and receives 304 Not Modified
+	res304, err := mgr.CheckOrApply(context.Background(), "poll", false, "")
+	if err != nil || !sawETag || res304["applied"] != false {
+		t.Fatalf("expected ETag 304 short-circuit, got res=%v err=%v sawETag=%v", res304, err, sawETag)
+	}
+
+	// Empty checksum must fail closed when RequireVerifiedChecksum is true
+	activeTag = 2
+	omitChecksum = true
+	if _, err := mgr.CheckOrApply(context.Background(), "manual", true, ""); err == nil {
+		t.Fatal("expected fail-closed error when manifest checksums are missing")
+	}
+	omitChecksum = false
+
+	// Install v2, then trigger 2 client failures via HTTP beacon to auto-rollback & quarantine v2
+	if _, err := mgr.CheckOrApply(context.Background(), "poll", false, ""); err != nil {
+		t.Fatalf("v2 install failed: %v", err)
+	}
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux, "tok")
+
+	mRec := httptest.NewRecorder()
+	mux.ServeHTTP(mRec, httptest.NewRequest(http.MethodGet, "/weather-fx-runtime/manifest.json", nil))
+	if !strings.Contains(mRec.Body.String(), `"assets"`) || !strings.Contains(mRec.Body.String(), `"sha256"`) {
+		t.Fatalf("expected unified manifest schema with assets and sha256, got: %s", mRec.Body.String())
+	}
+
+	for _, ip := range []string{"10.0.0.1", "10.0.0.2"} {
+		req := httptest.NewRequest(http.MethodPost, "/weather-fx-runtime/report-failure", strings.NewReader(`{"commitSha":"6666777788889999bbbb0000","reason":"smoke fail"}`))
+		req.Header.Set("X-Forwarded-For", ip)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("report-failure returned %d", rec.Code)
+		}
+	}
+
+	st := mgr.Status()
+	if st.ActiveVersion != "1.1.0" || !containsSHA(st.QuarantinedSHAs, "6666777788889999bbbb0000") {
+		t.Fatalf("expected auto-rollback to 1.1.0 and quarantine of v2, got: %+v", st)
+	}
+
+	// Subsequent poll returns ETag 304 (does not re-install v2); restarted manager without ETag skips quarantined SHA
+	res304Again, err := mgr.CheckOrApply(context.Background(), "poll", false, "")
+	if err != nil || res304Again["applied"] != false {
+		t.Fatalf("expected non-apply on quarantined ETag 304, got: %v err=%v", res304Again, err)
+	}
+	restarted, err := NewManager(Config{
+		DataDir:        filepath.Join(tmpDir, "data"),
+		GitHubAPIBase:  srv.URL,
+		PolicyFilePath: policyPath,
+	})
+	if err != nil {
+		t.Fatalf("restart NewManager failed: %v", err)
+	}
+	resSkip, err := restarted.CheckOrApply(context.Background(), "poll", false, "")
+	if err != nil || resSkip["applied"] != false || !strings.Contains(resSkip["reason"].(string), "quarantined") {
+		t.Fatalf("expected quarantined SHA to be skipped after restart, got: %v err=%v", resSkip, err)
 	}
 }

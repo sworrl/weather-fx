@@ -18,7 +18,7 @@ import {
   sampleRaindropDiameterMm,
   selectCrystalHabitWeights,
 } from '../core/atmosphericPhysics';
-import type { PowerLevel } from '../core/frostGenerator';
+import { syncSensorFrostElements, type PowerLevel } from '../core/frostGenerator';
 import { CurlWindField } from '../core/spectralNoise';
 import {
   EVENT_CATALOG,
@@ -1055,6 +1055,38 @@ export function AtmosphereLayer({
   }, [sloughSignal]);
 
   useEffect(() => {
+    if (typeof document === 'undefined') return;
+    let rafId = 0;
+    const scheduleSync = () => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        syncSensorFrostElements(isDarkTheme, spectralSeed);
+      });
+    };
+
+    syncSensorFrostElements(isDarkTheme, spectralSeed);
+
+    const obs = typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(() => scheduleSync())
+      : null;
+    if (obs && document.body) {
+      obs.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-wfx-temp-frost', 'data-sensor-frost'],
+      });
+    }
+    window.addEventListener('resize', scheduleSync, { passive: true });
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      obs?.disconnect();
+      window.removeEventListener('resize', scheduleSync);
+    };
+  }, [isDarkTheme, spectralSeed]);
+
+  useEffect(() => {
     const canvas = canvasRef.current;
     const surfaceCanvas = surfaceCanvasRef.current;
     if (!canvas || !surfaceCanvas) return;
@@ -1542,38 +1574,6 @@ export function AtmosphereLayer({
           ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
           ctx.fill();
         }
-      }
-
-      // Real synodic moon phase disc when moon is above horizon on clear/partly cloudy nights
-      const curLunar = lunarRef.current;
-      if (!solarRef.current.isDay && curLunar.elevationDeg > 2 && cloudPct < 80) {
-        const mx = curLunar.screenX * W;
-        const my = curLunar.screenY * H;
-        const mr = isMobile ? 11 : 14;
-        const visAlpha = Math.max(0.18, (1 - cloudPct / 95) * (0.35 + curLunar.illumination * 0.55));
-        const glow = ctx.createRadialGradient(mx, my, mr * 0.4, mx, my, mr * 3.4);
-        glow.addColorStop(0, `rgba(224, 242, 254, ${(visAlpha * 0.35).toFixed(3)})`);
-        glow.addColorStop(1, 'rgba(224, 242, 254, 0)');
-        ctx.fillStyle = glow;
-        ctx.beginPath();
-        ctx.arc(mx, my, mr * 3.4, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(mx, my, mr, 0, Math.PI * 2);
-        ctx.clip();
-        ctx.fillStyle = `rgba(241, 245, 249, ${visAlpha.toFixed(3)})`;
-        ctx.fillRect(mx - mr, my - mr, mr * 2, mr * 2);
-        // Phase shadow offset
-        const shadowOffset = (curLunar.phaseFrac - 0.5) * mr * 3.2;
-        if (curLunar.illumination < 0.94) {
-          ctx.fillStyle = isDark ? 'rgba(9, 15, 28, 0.88)' : 'rgba(30, 41, 59, 0.82)';
-          ctx.beginPath();
-          ctx.arc(mx + shadowOffset, my, mr * 1.05, 0, Math.PI * 2);
-          ctx.fill();
-        }
-        ctx.restore();
       }
 
       // Meteor shower shooting stars during active astronomical windows

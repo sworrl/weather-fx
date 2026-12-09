@@ -28,6 +28,15 @@ struct ApplyBody {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportFailureBody {
+    #[serde(default)]
+    commit_sha: String,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct WorkflowRunEvent {
     #[serde(default)]
     action: String,
@@ -62,6 +71,7 @@ pub fn build_router(manager: Arc<WeatherFxManager>, admin_token: Option<String>)
 
     let mut router = Router::new()
         .route("/weather-fx-runtime/manifest.json", get(handle_manifest))
+        .route("/weather-fx-runtime/report-failure", post(handle_report_failure))
         .route("/weather-fx-runtime/:sha/:file", get(handle_asset))
         .route("/webhooks/weather-fx", post(handle_webhook))
         .route("/healthz", get(|| async { (StatusCode::OK, "ok\n") }));
@@ -81,6 +91,14 @@ pub fn build_router(manager: Arc<WeatherFxManager>, admin_token: Option<String>)
 async fn handle_manifest(State(state): State<AppState>) -> Response {
     let st = state.manager.status().await;
     let short = &st.active_sha[..st.active_sha.len().min(8)];
+    let (js_url, css_url) = if !st.active_sha.is_empty() {
+        (
+            format!("/weather-fx-runtime/{}/weather-fx-runtime.js", st.active_sha),
+            format!("/weather-fx-runtime/{}/weather-fx-runtime.css", st.active_sha),
+        )
+    } else {
+        (String::new(), String::new())
+    };
     let mut payload = serde_json::json!({
         "active": !st.active_sha.is_empty(),
         "version": st.active_version,
@@ -88,10 +106,18 @@ async fn handle_manifest(State(state): State<AppState>) -> Response {
         "shortSha": short,
         "holidayDisplay": st.policy.holiday_display,
         "updatedAt": st.last_update_at,
+        "assets": {
+            "js": js_url,
+            "css": css_url,
+        },
+        "sha256": {
+            "js": st.active_js_sha256,
+            "css": st.active_css_sha256,
+        },
     });
     if !st.active_sha.is_empty() {
-        payload["jsUrl"] = serde_json::json!(format!("/weather-fx-runtime/{}/weather-fx-runtime.js", st.active_sha));
-        payload["cssUrl"] = serde_json::json!(format!("/weather-fx-runtime/{}/weather-fx-runtime.css", st.active_sha));
+        payload["jsUrl"] = serde_json::json!(js_url);
+        payload["cssUrl"] = serde_json::json!(css_url);
     }
     (
         StatusCode::OK,
@@ -99,6 +125,22 @@ async fn handle_manifest(State(state): State<AppState>) -> Response {
         Json(payload),
     )
         .into_response()
+}
+
+async fn handle_report_failure(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ReportFailureBody>,
+) -> Response {
+    let client_key = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("client");
+    let res = state
+        .manager
+        .report_client_failure(&body.commit_sha, &body.reason, client_key)
+        .await;
+    (StatusCode::OK, Json(res)).into_response()
 }
 
 async fn handle_asset(
@@ -177,7 +219,16 @@ async fn handle_webhook(
     }
 
     match state.manager.check_or_apply("webhook", false, "").await {
-        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Ok(res) => {
+            if evt == "push" && !res["applied"].as_bool().unwrap_or(false) {
+                let mgr = state.manager.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+                    let _ = mgr.check_or_apply("webhook", false, "").await;
+                });
+            }
+            (StatusCode::OK, Json(res)).into_response()
+        }
         Err(err) => (
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({"error": err})),

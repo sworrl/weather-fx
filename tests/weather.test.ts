@@ -1,9 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import {
   WEATHER_CATALOG,
   isValidWeatherCondition,
@@ -57,6 +60,7 @@ import {
   selectCrystalHabitWeights,
   getTimeSlot,
   getBrandIconSvg,
+  buildUnifiedAttributionMarkup,
   computeCommercialLicenseSignature,
   verifyCommercialLicenseKey,
   type ActiveCollider,
@@ -67,6 +71,7 @@ import {
   evaluateUpdateDecision,
   isTriggerPermitted,
   isWithinMaintenanceWindow,
+  normalizeRuntimeManifest,
   normalizeUpdatePolicy,
   type WeatherFxUpdatePolicy,
 } from '../dist/updater.js';
@@ -290,6 +295,45 @@ describe('branding, commercial key verification, and deployer CLI', () => {
     const validKey = `WFX-FT-EXAMPLE-A1B2-${sig}`;
     assert.equal(verifyCommercialLicenseKey(validKey, 'www.example.com'), true);
     assert.equal(verifyCommercialLicenseKey(validKey, 'other-domain.org'), false);
+
+    const wfxEntry = {
+      id: 'weather-fx',
+      order: 10,
+      name: 'Weather-FX',
+      brandUrl: 'https://falcontechnix.com/#weather-fx',
+      repoUrl: 'https://github.com/sworrl/weather-fx',
+      licenseLabel: 'AGPL-3.0',
+      accentDark: '#38bdf8',
+      accentLight: '#0369a1',
+      borderDark: 'rgba(56, 189, 248, 0.24)',
+      borderLight: 'rgba(2, 132, 199, 0.22)',
+      getIconSvg: (t: 'dark' | 'light') => getBrandIconSvg('sm', { theme: t }),
+    };
+    const frxEntry = {
+      id: 'falcon-reach',
+      order: 20,
+      name: 'FalconReach',
+      brandUrl: 'https://falcontechnix.com/#falcon-reach',
+      repoUrl: 'https://github.com/sworrl/falcon-reach',
+      licenseLabel: 'AGPL-3.0',
+      accentDark: '#ffb454',
+      accentLight: '#b45309',
+      borderDark: 'rgba(216, 150, 67, 0.28)',
+      borderLight: 'rgba(217, 119, 6, 0.24)',
+      getIconSvg: (t: 'dark' | 'light') => `<svg data-frx="${t}"></svg>`,
+    };
+
+    const singleHtml = buildUnifiedAttributionMarkup([wfxEntry], true);
+    assert.ok(singleHtml.includes('class="bar"'));
+    assert.ok(!singleHtml.includes('class="bar bar--mingled"'));
+    assert.ok(singleHtml.includes('href="https://github.com/sworrl/weather-fx"'));
+
+    const mingledHtml = buildUnifiedAttributionMarkup([frxEntry, wfxEntry], true);
+    assert.ok(mingledHtml.includes('class="bar bar--mingled"'));
+    assert.ok(mingledHtml.indexOf('Weather-FX') < mingledHtml.indexOf('FalconReach'));
+    assert.equal((mingledHtml.match(/by Falcon Technix/g) ?? []).length, 1);
+    assert.equal((mingledHtml.match(/class="lic"/g) ?? []).length, 1);
+    assert.ok(mingledHtml.includes('href="https://github.com/sworrl"'));
   });
 
   it('scaffolds Go and Rust deployment bundles cleanly via weather-fx-deploy CLI', () => {
@@ -304,6 +348,9 @@ describe('branding, commercial key verification, and deployer CLI', () => {
       );
       assert.ok(existsSync(join(goDir, 'weather-fx-deploy', 'weatherfx_mount.go.example')));
       assert.ok(existsSync(join(goDir, 'weather-fx-deploy', 'Caddyfile.weather-fx')));
+      const goLoader = readFileSync(join(goDir, 'weather-fx-deploy', 'weatherFxRuntime.ts'), 'utf8');
+      assert.ok(goLoader.includes('{ React, ReactDOM, jsxRuntime }'));
+      assert.ok(goLoader.includes('/weather-fx-runtime/report-failure'));
       const goPolicy = JSON.parse(readFileSync(join(goDir, 'weather-fx-deploy', 'policy.json'), 'utf8'));
       assert.equal(goPolicy.mode, 'auto-minor');
 
@@ -317,6 +364,149 @@ describe('branding, commercial key verification, and deployer CLI', () => {
     } finally {
       rmSync(goDir, { recursive: true, force: true });
       rmSync(rustDir, { recursive: true, force: true });
+    }
+  });
+
+  it('normalizes sidecar manifests and runs static --out apply, ETag 304, and rollback via weather-fx-update CLI', async () => {
+    const sidecarNormalized = normalizeRuntimeManifest({
+      active: true,
+      version: '1.2.3',
+      commitSha: 'aaaa1111bbbb2222cccc3333',
+      jsUrl: '/weather-fx-runtime/aaaa1111bbbb2222cccc3333/weather-fx-runtime.js',
+      cssUrl: '/weather-fx-runtime/aaaa1111bbbb2222cccc3333/weather-fx-runtime.css',
+      sha256: { js: 'abc', css: 'def' },
+    });
+    assert.ok(sidecarNormalized);
+    assert.equal(sidecarNormalized.assets.js, '/weather-fx-runtime/aaaa1111bbbb2222cccc3333/weather-fx-runtime.js');
+    assert.equal(normalizeRuntimeManifest({ active: false, commitSha: 'aaaa1111' }), null);
+
+    const jsV1 = 'console.log("wfx-static-v1");'.repeat(10);
+    const cssV1 = '.wfx-pill{color:#fff;}'.repeat(4);
+    const jsV2 = 'console.log("wfx-static-v2");'.repeat(10);
+    const cssV2 = '.wfx-pill{color:#38bdf8;}'.repeat(4);
+    const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
+
+    let ver = 1;
+    let sawIfNoneMatch = false;
+    const srv = createServer((req, res) => {
+      if (req.url === '/repos/sworrl/weather-fx/releases/tags/latest-runtime') {
+        const curEtag = `"rel-v${ver}"`;
+        if (req.headers['if-none-match'] === curEtag) {
+          sawIfNoneMatch = true;
+          res.writeHead(304);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json', ETag: curEtag });
+        res.end(
+          JSON.stringify({
+            tag_name: 'latest-runtime',
+            assets: [
+              { name: 'manifest.json', url: `${baseUrl}/assets/manifest.json` },
+              { name: 'weather-fx-runtime.js', url: `${baseUrl}/assets/weather-fx-runtime.js` },
+              { name: 'weather-fx-runtime.css', url: `${baseUrl}/assets/weather-fx-runtime.css` },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.url === '/assets/manifest.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify(
+            ver === 1
+              ? {
+                  version: '1.1.0',
+                  commitSha: 'aaaa1111bbbb2222cccc3333',
+                  shortSha: 'aaaa1111',
+                  branch: 'main',
+                  prerelease: false,
+                  assets: { js: 'weather-fx-runtime.js', css: 'weather-fx-runtime.css' },
+                  sha256: { js: sha256(jsV1), css: sha256(cssV1) },
+                }
+              : {
+                  version: '1.2.0',
+                  commitSha: 'dddd4444eeee5555ffff6666',
+                  shortSha: 'dddd4444',
+                  branch: 'main',
+                  prerelease: false,
+                  assets: { js: 'weather-fx-runtime.js', css: 'weather-fx-runtime.css' },
+                  sha256: { js: sha256(jsV2), css: sha256(cssV2) },
+                },
+          ),
+        );
+        return;
+      }
+      if (req.url === '/assets/weather-fx-runtime.js') {
+        res.writeHead(200, { 'Content-Type': 'application/javascript' });
+        res.end(ver === 1 ? jsV1 : jsV2);
+        return;
+      }
+      if (req.url === '/assets/weather-fx-runtime.css') {
+        res.writeHead(200, { 'Content-Type': 'text/css' });
+        res.end(ver === 1 ? cssV1 : cssV2);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+    const addr = srv.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const staticDir = mkdtempSync(join(tmpdir(), 'wfx-static-'));
+    const policyPath = join(staticDir, 'policy.json');
+    writeFileSync(policyPath, JSON.stringify({ ...DEFAULT_UPDATE_POLICY, mode: 'auto-latest' }));
+    const updateCli = resolve(import.meta.dirname, '..', 'bin', 'weather-fx-update.mjs');
+    const execFileAsync = promisify(execFile);
+
+    try {
+      const { stdout: raw1 } = await execFileAsync(
+        process.execPath,
+        [updateCli, '--apply', '--json', '--out', staticDir, '--policy', policyPath, '--api-base', baseUrl],
+        { encoding: 'utf8' },
+      );
+      const out1 = JSON.parse(raw1);
+      assert.equal(out1.applied, true);
+      const m1 = JSON.parse(readFileSync(join(staticDir, 'manifest.json'), 'utf8'));
+      assert.equal(m1.active, true);
+      assert.equal(m1.commitSha, 'aaaa1111bbbb2222cccc3333');
+      assert.ok(existsSync(join(staticDir, 'aaaa1111bbbb2222cccc3333', 'weather-fx-runtime.js')));
+
+      // Second check with same ETag returns 304 Not Modified cleanly
+      const { stdout: raw304 } = await execFileAsync(
+        process.execPath,
+        [updateCli, '--apply', '--json', '--out', staticDir, '--policy', policyPath, '--api-base', baseUrl],
+        { encoding: 'utf8' },
+      );
+      const out304 = JSON.parse(raw304);
+      assert.equal(out304.applied, false);
+      assert.equal(sawIfNoneMatch, true);
+
+      // Upgrade to v2 and rollback to v1
+      ver = 2;
+      const { stdout: raw2 } = await execFileAsync(
+        process.execPath,
+        [updateCli, '--apply', '--json', '--out', staticDir, '--policy', policyPath, '--api-base', baseUrl],
+        { encoding: 'utf8' },
+      );
+      const out2 = JSON.parse(raw2);
+      assert.equal(out2.applied, true);
+      assert.equal(JSON.parse(readFileSync(join(staticDir, 'manifest.json'), 'utf8')).version, '1.2.0');
+
+      const { stdout: rawRb } = await execFileAsync(
+        process.execPath,
+        [updateCli, '--rollback', '--json', '--out', staticDir, '--policy', policyPath],
+        { encoding: 'utf8' },
+      );
+      const outRb = JSON.parse(rawRb);
+      assert.equal(outRb.rolledBack, true);
+      assert.equal(JSON.parse(readFileSync(join(staticDir, 'manifest.json'), 'utf8')).version, '1.1.0');
+    } finally {
+      srv.closeAllConnections();
+      srv.close();
+      rmSync(staticDir, { recursive: true, force: true });
     }
   });
 });
@@ -404,6 +594,36 @@ describe('frostGenerator sensor thresholds & non-uniformity', () => {
       styleA['--wfx-s-top-x'] !== styleB['--wfx-s-top-x'] ||
       styleA['--wfx-s-frost-op'] !== styleB['--wfx-s-frost-op'];
     assert.ok(differs);
+  });
+
+  it('populates all 4 corners including br, clamps to card dimensions, and overrides legacy site CSS', () => {
+    const deepFreeze = getSensorFrostStyle(-10.1, true, 'jb-l2-10', 2026);
+    assert.ok(deepFreeze);
+    assert.ok(deepFreeze['--wfx-s-frost-tl']);
+    assert.ok(deepFreeze['--wfx-s-frost-tr']);
+    assert.ok(deepFreeze['--wfx-s-frost-bl']);
+    assert.ok(deepFreeze['--wfx-s-frost-br']);
+    assert.ok(deepFreeze['--wfx-s-frost-br'] !== 'none');
+    assert.ok(deepFreeze['--wfx-s-br-w'] && deepFreeze['--wfx-s-br-h']);
+
+    const compact = getSensorFrostStyle(-10.1, true, 'jb-l2-10', 2026, 150, 95);
+    assert.ok(compact);
+    for (const k of ['--wfx-s-tl-w', '--wfx-s-tr-w', '--wfx-s-bl-w', '--wfx-s-br-w'] as const) {
+      assert.ok(parseInt(compact[k]!, 10) <= 72, `${k} exceeded 48% of 150px`);
+    }
+    for (const k of ['--wfx-s-tl-h', '--wfx-s-tr-h', '--wfx-s-bl-h', '--wfx-s-br-h'] as const) {
+      assert.ok(parseInt(compact[k]!, 10) <= 49, `${k} exceeded 52% of 95px`);
+    }
+
+    const css = readFileSync(resolve(import.meta.dirname, '..', 'src', 'styles.css'), 'utf8');
+    assert.ok(css.includes('html .jb-sensor-frost[data-sensor-frost]::before'));
+    assert.ok(css.includes('--wfx-rt-s-frost-br'));
+    assert.ok(css.includes("[data-wfx-frosted='surface']"));
+    assert.ok(css.includes(':not(.fixed):not(.sticky):not(.absolute)'));
+
+    const basinSrc = readFileSync(resolve(import.meta.dirname, '..', 'src', 'react', 'FooterBasin.tsx'), 'utf8');
+    assert.ok(!basinSrc.includes('showDemoFills = true'));
+    assert.ok(basinSrc.includes('const showBar = isDemo || hud.hasContent || hud.clearing;'));
   });
 });
 
