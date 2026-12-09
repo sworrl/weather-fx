@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAtmosphere } from './AtmosphereContext';
 import { useIsDark } from './useIsDark';
+import { WeatherPill, type WeatherPillProps } from './WeatherPill';
 import {
   computeConvectiveLightningRate,
   computeEvaporationRate,
@@ -90,6 +91,8 @@ export interface AtmosphereLayerProps {
   locationLabel?: string | undefined;
   /** Render the bottom-left Atmosphere Studio badge & controls when active/previewing. Default: true. */
   showStudioBadge?: boolean | undefined;
+  /** Optional toggleable top-right floating Weather Pill & forecast/radar screen. Default: false. */
+  showWeatherPill?: boolean | WeatherPillProps | undefined;
   /** Optional callback receiving live physics telemetry (~4 Hz). */
   onTelemetry?: ((telemetry: AtmosphereTelemetry) => void) | undefined;
 }
@@ -941,6 +944,7 @@ export function AtmosphereLayer({
   colliderOptions,
   locationLabel,
   showStudioBadge = true,
+  showWeatherPill = false,
   onTelemetry,
 }: AtmosphereLayerProps = {}) {
   const {
@@ -2285,6 +2289,12 @@ export function AtmosphereLayer({
       )}
       <canvas ref={surfaceCanvasRef} aria-hidden="true" className="wfx-surface-canvas" />
       <canvas ref={canvasRef} aria-hidden="true" className="wfx-air-canvas" />
+
+      {showWeatherPill && (
+        <div className="wfx-floating-pill-wrap">
+          <WeatherPill {...(typeof showWeatherPill === 'object' ? showWeatherPill : {})} />
+        </div>
+      )}
 
       {showBadge && (
         <div className="wfx-badge-wrap">

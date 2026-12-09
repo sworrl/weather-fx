@@ -70,6 +70,12 @@ import {
   buildUnifiedAttributionMarkup,
   computeCommercialLicenseSignature,
   verifyCommercialLicenseKey,
+  resolveGeoConsensus,
+  shouldMergeHostAndViewer,
+  looksLikeVpn,
+  abbreviateCity,
+  formatCityRegion,
+  describeWmoCode,
   type ActiveCollider,
 } from '../dist/core.js';
 import {
@@ -1088,5 +1094,50 @@ describe('realistic atmospheric thermodynamics, ephemeris, optics, and basin cou
     assert.equal(pickLeafSpecies(0, false), 'maple');
     assert.equal(pickLeafSpecies(1, false), 'oak');
     assert.equal(pickLeafSpecies(0, true), 'sakura');
+  });
+
+  it('resolves multi-source GeoIP consensus, detects VPNs, merges host/viewer, and maps WMO weather codes', () => {
+    // 2 of 3 candidates agree in Austin TX; outlier in Dallas is trimmed cleanly
+    const agreed = resolveGeoConsensus([
+      { source: 'cf', lat: 30.2672, lon: -97.7431, city: 'Austin', region: 'Texas', country: 'US', postal: '78701', org: 'AT&T Fiber', priority: 1 },
+      { source: 'ipinfo', lat: 30.285, lon: -97.73, city: 'Austin', region: 'Texas', country: 'US', org: 'AT&T', priority: 2 },
+      { source: 'ipwho', lat: 32.7767, lon: -96.797, city: 'Dallas', region: 'Texas', country: 'US', org: 'Outlier', priority: 3 },
+    ]);
+    assert.ok(agreed);
+    assert.equal(agreed.source, 'consensus');
+    assert.equal(agreed.confidence, 'medium');
+    assert.equal(agreed.abbr, 'AUS');
+    assert.equal(agreed.name, 'Austin, TX');
+    assert.equal(agreed.isVpn, false);
+
+    // Wide disagreement flags low confidence & uncertain while honoring highest priority
+    const split = resolveGeoConsensus([
+      { source: 'cf', lat: 40.3467, lon: -79.8885, city: 'Dravosburg', region: 'Pennsylvania', country: 'US', org: 'NordVPN', priority: 1 },
+      { source: 'ipinfo', lat: 34.0522, lon: -118.2437, city: 'Los Angeles', region: 'California', country: 'US', priority: 2 },
+    ]);
+    assert.ok(split);
+    assert.equal(split.confidence, 'low');
+    assert.equal(split.uncertain, true);
+    assert.equal(split.isVpn, true);
+
+    assert.equal(looksLikeVpn('AS24940 Hetzner Online GmbH'), true);
+    assert.equal(looksLikeVpn('AS7922 Comcast Cable Communications'), false);
+    assert.equal(abbreviateCity('Dravosburg', 'US'), 'DRA');
+    assert.equal(formatCityRegion('Austin', 'Texas', 'US'), 'Austin, TX');
+
+    // Merge when on host LAN or same city/ZIP, separate when across states
+    assert.equal(
+      shouldMergeHostAndViewer(agreed, { ...agreed, source: 'lan' }),
+      true,
+    );
+    assert.equal(
+      shouldMergeHostAndViewer(agreed, split),
+      false,
+    );
+
+    // WMO day vs night icons & WeatherPill React exports
+    assert.equal(describeWmoCode(0, true).kind, 'clear_day');
+    assert.equal(describeWmoCode(0, false).kind, 'clear_night');
+    assert.equal(describeWmoCode(73, true).label, 'Snow');
   });
 });

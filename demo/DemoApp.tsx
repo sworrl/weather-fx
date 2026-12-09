@@ -10,6 +10,7 @@ import {
   HOLIDAY_DISPLAY_MODES,
   WEATHER_CATALOG,
   WeatherFxBrandMark,
+  WeatherPill,
   getClearingMethodsForMode,
   getSensorFrostStyle,
   sensorFreezeBadgeLabel,
@@ -21,6 +22,8 @@ import {
   type HolidayCategory,
   type HolidayDisplayMode,
   type PowerLevel,
+  type WeatherPillDisplayMode,
+  type WeatherPillStyle,
 } from '../src';
 
 interface ThermalZone {
@@ -154,6 +157,8 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
   const isDark = useIsDark();
   const [sensorOffset, setSensorOffset] = useState(0);
   const [holidayCat, setHolidayCat] = useState<'all' | HolidayCategory>('all');
+  const [pillDisplay, setPillDisplay] = useState<WeatherPillDisplayMode | 'off'>('both');
+  const [pillStyle, setPillStyle] = useState<WeatherPillStyle>('embossed');
 
   const toggleTheme = () => {
     const root = document.documentElement;
@@ -189,6 +194,13 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <WeatherPill
+            enabled={pillDisplay !== 'off'}
+            displayMode={pillDisplay === 'off' ? 'both' : pillDisplay}
+            pillStyle={pillStyle}
+            autoMerge={false}
+            showAtmosphereControls
+          />
           <span className="lab-mono" style={{ fontSize: 11.5, color: 'var(--lab-accent)', paddingRight: 4 }}>
             FFT SEED #{spectralSeed} · {telemetry.windMph} MPH ({telemetry.gustFactor}x)
           </span>
@@ -287,7 +299,7 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
             <p className="lab-section-label lab-mono">
               Basin Height Before Clear{deviceMotionActive ? ' (Motion Active)' : ''}
             </p>
-            <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
+            <div style={{ display: 'flex', gap: 6, marginBottom: 14, flexWrap: 'wrap' }}>
               {BASIN_FILL_LEVELS.map((lv) => {
                 const active = basinLevel === lv.id;
                 return (
@@ -304,6 +316,31 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
                   </button>
                 );
               })}
+            </div>
+            <p className="lab-section-label lab-mono">Top Weather Pill &amp; Dual Location</p>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginBottom: 14 }}>
+              {(['both', 'host', 'viewer', 'off'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  data-wfx-ignore
+                  onClick={() => setPillDisplay(m)}
+                  className={`lab-chip ${pillDisplay === m ? 'lab-chip--on' : ''}`}
+                >
+                  {m}
+                </button>
+              ))}
+              {(['embossed', 'glass'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  data-wfx-ignore
+                  onClick={() => setPillStyle(st)}
+                  className={`lab-chip ${pillStyle === st ? 'lab-chip--event' : ''}`}
+                >
+                  {st}
+                </button>
+              ))}
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginBottom: 8 }}>
               {(

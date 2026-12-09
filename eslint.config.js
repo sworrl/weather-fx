@@ -25,7 +25,15 @@ export default tseslint.config(
       ],
       'react-refresh/only-export-components': [
         'error',
-        { allowConstantExport: true, allowExportNames: ['useAtmosphere'] },
+        {
+          allowConstantExport: true,
+          allowExportNames: [
+            'useAtmosphere',
+            'useOptionalAtmosphere',
+            'useWeatherLocation',
+            'useOptionalWeatherLocation',
+          ],
+        },
       ],
     },
   },

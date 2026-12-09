@@ -177,3 +177,201 @@ export async function fetchLiveWeather(opts: WeatherFetchOptions): Promise<Weath
     fetchedAt: Date.now(),
   };
 }
+
+export type WmoIconKind =
+  | 'clear_day'
+  | 'clear_night'
+  | 'mostly_clear_day'
+  | 'mostly_clear_night'
+  | 'partly_cloudy'
+  | 'cloudy'
+  | 'fog'
+  | 'shower'
+  | 'rain'
+  | 'freezing_rain'
+  | 'light_snow'
+  | 'heavy_snow'
+  | 'thunderstorm';
+
+export interface WmoDescriptor {
+  kind: WmoIconKind;
+  gifFile: string;
+  label: string;
+}
+
+const WMO_MAP: Record<number, { kind: WmoIconKind; gifFile: string; label: string }> = {
+  0: { kind: 'clear_day', gifFile: 'Sunny.gif', label: 'Clear' },
+  1: { kind: 'mostly_clear_day', gifFile: 'Mostly-Clear.gif', label: 'Mainly Clear' },
+  2: { kind: 'partly_cloudy', gifFile: 'Partly-Cloudy.gif', label: 'Partly Cloudy' },
+  3: { kind: 'cloudy', gifFile: 'Cloudy.gif', label: 'Cloudy' },
+  45: { kind: 'fog', gifFile: 'Cloudy.gif', label: 'Fog' },
+  48: { kind: 'fog', gifFile: 'Cloudy.gif', label: 'Rime Fog' },
+  51: { kind: 'shower', gifFile: 'Shower.gif', label: 'Light Drizzle' },
+  53: { kind: 'shower', gifFile: 'Shower.gif', label: 'Drizzle' },
+  55: { kind: 'rain', gifFile: 'Rain.gif', label: 'Dense Drizzle' },
+  56: { kind: 'freezing_rain', gifFile: 'Freezing-Rain.gif', label: 'Freezing Drizzle' },
+  57: { kind: 'freezing_rain', gifFile: 'Freezing-Rain.gif', label: 'Heavy Freezing Drizzle' },
+  61: { kind: 'shower', gifFile: 'Shower.gif', label: 'Slight Rain' },
+  63: { kind: 'rain', gifFile: 'Rain.gif', label: 'Rain' },
+  65: { kind: 'rain', gifFile: 'Rain.gif', label: 'Heavy Rain' },
+  66: { kind: 'freezing_rain', gifFile: 'Freezing-Rain.gif', label: 'Freezing Rain' },
+  67: { kind: 'freezing_rain', gifFile: 'Freezing-Rain.gif', label: 'Heavy Freezing Rain' },
+  71: { kind: 'light_snow', gifFile: 'Light-Snow.gif', label: 'Light Snow' },
+  73: { kind: 'light_snow', gifFile: 'Light-Snow.gif', label: 'Snow' },
+  75: { kind: 'heavy_snow', gifFile: 'Heavy-Snow.gif', label: 'Heavy Snow' },
+  77: { kind: 'light_snow', gifFile: 'Light-Snow.gif', label: 'Snow Grains' },
+  80: { kind: 'shower', gifFile: 'Shower.gif', label: 'Rain Showers' },
+  81: { kind: 'rain', gifFile: 'Rain.gif', label: 'Rain Showers' },
+  82: { kind: 'rain', gifFile: 'Rain.gif', label: 'Violent Showers' },
+  85: { kind: 'light_snow', gifFile: 'Light-Snow.gif', label: 'Snow Showers' },
+  86: { kind: 'heavy_snow', gifFile: 'Heavy-Snow.gif', label: 'Heavy Snow Showers' },
+  95: { kind: 'thunderstorm', gifFile: 'Thunderstorm.gif', label: 'Thunderstorm' },
+  96: { kind: 'thunderstorm', gifFile: 'Thunderstorm.gif', label: 'Thunderstorm w/ Hail' },
+  99: { kind: 'thunderstorm', gifFile: 'Thunderstorm.gif', label: 'Severe Thunderstorm' },
+};
+
+export function describeWmoCode(code: number, isDay?: boolean): WmoDescriptor {
+  const base = WMO_MAP[code] ?? { kind: 'clear_day' as const, gifFile: 'Sunny.gif', label: 'Fair' };
+  if (isDay === false) {
+    if (code === 0) return { kind: 'clear_night', gifFile: 'Clear.gif', label: base.label };
+    if (code === 1) return { kind: 'mostly_clear_night', gifFile: 'Mostly-Clear.gif', label: base.label };
+  }
+  return base;
+}
+
+export interface ForecastCurrent {
+  tempF: number;
+  code: number;
+  humidity?: number | undefined;
+  wind?: number | undefined;
+  feels?: number | undefined;
+  uv?: number | undefined;
+  precipMm?: number | undefined;
+  isDay?: boolean | undefined;
+}
+
+export interface ForecastDay {
+  date: string;
+  day: string;
+  dateShort: string;
+  codeMax: number;
+  max: number;
+  min: number;
+}
+
+export interface ForecastBundle {
+  current: ForecastCurrent;
+  daily: ForecastDay[];
+  fetchedAt: number;
+}
+
+type RawForecastPayload = {
+  current?: {
+    temperature_2m?: number;
+    weather_code?: number;
+    relative_humidity_2m?: number;
+    wind_speed_10m?: number;
+    apparent_temperature?: number;
+    uv_index?: number;
+    precipitation?: number;
+    is_day?: number;
+  };
+  daily?: {
+    time?: string[];
+    weather_code?: number[];
+    temperature_2m_max?: number[];
+    temperature_2m_min?: number[];
+  };
+};
+
+/**
+ * Fetch 7-day forecast + current conditions for the WeatherPill/WeatherStar screens.
+ * Tries optional server proxy first and falls back directly to Open-Meteo.
+ */
+export async function fetchForecastWeather(opts: {
+  lat: number;
+  lon: number;
+  proxyUrl?: string | undefined;
+  timeoutMs?: number | undefined;
+}): Promise<ForecastBundle | null> {
+  const timeout = opts.timeoutMs ?? 8000;
+  let j: RawForecastPayload | null = null;
+
+  if (opts.proxyUrl) {
+    try {
+      const ctl = new AbortController();
+      const timer = globalThis.setTimeout(() => ctl.abort(), timeout);
+      const r = await fetch(opts.proxyUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'weather', lat: opts.lat, lon: opts.lon }),
+        signal: ctl.signal,
+      });
+      globalThis.clearTimeout(timer);
+      if (r.ok && (r.headers.get('Content-Type') || '').includes('application/json')) {
+        const d = (await r.json()) as RawForecastPayload;
+        if (d.current && d.daily) j = d;
+      }
+    } catch {
+      /* fall through to Open-Meteo */
+    }
+  }
+
+  if (!j) {
+    try {
+      const ctl = new AbortController();
+      const timer = globalThis.setTimeout(() => ctl.abort(), timeout);
+      const url =
+        `https://api.open-meteo.com/v1/forecast?latitude=${opts.lat}&longitude=${opts.lon}` +
+        `&current=temperature_2m,weather_code,relative_humidity_2m,wind_speed_10m,apparent_temperature,uv_index,precipitation,is_day` +
+        `&daily=weather_code,temperature_2m_max,temperature_2m_min` +
+        `&temperature_unit=fahrenheit&wind_speed_unit=mph&forecast_days=8`;
+      const r = await fetch(url, { signal: ctl.signal });
+      globalThis.clearTimeout(timer);
+      if (r.ok) {
+        const d = (await r.json()) as RawForecastPayload;
+        if (d.current && d.daily) j = d;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  if (!j?.current || !j.daily?.time || !j.daily.weather_code || !j.daily.temperature_2m_max || !j.daily.temperature_2m_min) {
+    return null;
+  }
+
+  let code = typeof j.current.weather_code === 'number' ? j.current.weather_code : 0;
+  const precipMm = j.current.precipitation;
+  if (precipMm && precipMm > 0.05 && (code <= 3 || code === 45 || code === 48)) {
+    code = 63;
+  }
+
+  return {
+    current: {
+      tempF: Math.round(j.current.temperature_2m ?? 60),
+      code,
+      humidity: j.current.relative_humidity_2m,
+      wind: typeof j.current.wind_speed_10m === 'number' ? Math.round(j.current.wind_speed_10m) : undefined,
+      feels: typeof j.current.apparent_temperature === 'number' ? Math.round(j.current.apparent_temperature) : undefined,
+      uv: j.current.uv_index,
+      precipMm,
+      isDay: j.current.is_day === 1,
+    },
+    daily: j.daily.time.slice(1, 8).map((d, i) => ({
+      date: d,
+      day: new Date(d + 'T00:00:00')
+        .toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' })
+        .toUpperCase(),
+      dateShort: new Date(d + 'T00:00:00').toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        timeZone: 'UTC',
+      }),
+      codeMax: j.daily!.weather_code![i + 1] ?? 0,
+      max: Math.round(j.daily!.temperature_2m_max![i + 1] ?? 60),
+      min: Math.round(j.daily!.temperature_2m_min![i + 1] ?? 45),
+    })),
+    fetchedAt: Date.now(),
+  };
+}

@@ -86,11 +86,13 @@ import {
   type WeatherCondition,
   type WeatherRarity,
 } from '../core/weatherCatalog';
+import type { HostLocationConfig } from '../core/locationEngine';
 import {
   fetchLiveWeather,
   type WeatherLocationConfig,
   type WeatherSample,
 } from '../core/weatherFetcher';
+import { LocationProvider } from './LocationContext';
 import { useIsDark } from './useIsDark';
 
 export type OpticsOverride = 'auto' | 'none' | 'rainbow' | 'halo' | 'aurora';
@@ -203,6 +205,14 @@ export interface AtmosphereProviderProps {
   holidayWintryBoost?: boolean | undefined;
   /** Disable remote Open-Meteo polling (useful for offline demos or tests). */
   disableRemoteWeather?: boolean | undefined;
+  /** Explicit or query-based hosting site location for dual-pill / distance features. */
+  hostLocation?: HostLocationConfig | undefined;
+  /** Detect viewer location (LAN / GeoIP consensus / GPS / manual). Default: true. */
+  enableViewerLocation?: boolean | undefined;
+  /** Radius in miles to merge Host and Viewer pills. Default: 1.5. */
+  mergeRadiusMiles?: number | undefined;
+  /** Disable remote GeoIP/geocode requests in LocationProvider. Default: false. */
+  disableLocationLookup?: boolean | undefined;
   /** Enable interactive demo controls (e.g. dry basin fills / demo toolbar). Default: false. */
   demo?: boolean | undefined;
   /** Optional Falcon Technix commercial dual-license key for white-label footer configuration. */
@@ -360,6 +370,10 @@ export function AtmosphereProvider({
   holidayCategories,
   holidayWintryBoost = false,
   disableRemoteWeather = false,
+  hostLocation,
+  enableViewerLocation = true,
+  mergeRadiusMiles = 1.5,
+  disableLocationLookup = false,
   demo = false,
   commercialLicenseKey,
 }: AtmosphereProviderProps) {
@@ -1465,11 +1479,35 @@ export function AtmosphereProvider({
     ],
   );
 
-  return (
-    <AtmosphereReactContext.Provider value={value}>
-      {children}
-    </AtmosphereReactContext.Provider>
+  const resolvedHostConfig = useMemo<HostLocationConfig>(
+    () =>
+      hostLocation ?? {
+        name: location.name ?? 'Local Weather',
+        lat: location.lat,
+        lon: location.lon,
+        timeZone: location.timeZone,
+      },
+    [hostLocation, location.lat, location.lon, location.name, location.timeZone],
   );
+
+  return (
+    <LocationProvider
+      hostLocation={resolvedHostConfig}
+      enableViewerLocation={enableViewerLocation}
+      proxyUrl={proxyUrl}
+      storagePrefix={storagePrefix}
+      mergeRadiusMiles={mergeRadiusMiles}
+      disableRemoteLookup={disableLocationLookup ?? disableRemoteWeather}
+    >
+      <AtmosphereReactContext.Provider value={value}>
+        {children}
+      </AtmosphereReactContext.Provider>
+    </LocationProvider>
+  );
+}
+
+export function useOptionalAtmosphere(): AtmosphereContextValue | null {
+  return useContext(AtmosphereReactContext);
 }
 
 export function useAtmosphere(): AtmosphereContextValue {

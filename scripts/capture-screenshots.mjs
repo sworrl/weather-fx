@@ -211,6 +211,16 @@ try {
       `,
       afterLoadWaitMs: 450,
     },
+    {
+      file: 'weather-pill-forecast.png',
+      url: `http://localhost:${PORT}/?wx=snow&power=3&event=none`,
+      waitMs: 2600,
+      afterLoad: `
+        window.scrollTo(0, 0);
+        document.querySelector('.wfx-wp-wrap button:not(:disabled)')?.click();
+      `,
+      afterLoadWaitMs: 650,
+    },
   ];
 
   for (const shot of shots) {

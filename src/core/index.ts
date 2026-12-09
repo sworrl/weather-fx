@@ -4,6 +4,7 @@ export * from './spectralNoise';
 export * from './celestialOptics';
 export * from './atmosphericPhysics';
 export * from './weatherCatalog';
+export * from './locationEngine';
 export * from './holidayDataset';
 export * from './specialEvents';
 export * from './frostGenerator';
