@@ -32,6 +32,7 @@ import {
 } from '../core/celestialOptics';
 import {
   applyProceduralSurfaceAssets,
+  setFrostVariantCap,
   type PowerLevel,
   type SurfaceMode,
 } from '../core/frostGenerator';
@@ -48,14 +49,25 @@ import {
   type WeatherOverride,
 } from '../core/seasonalTheme';
 import {
+  detectHolidayContext,
   detectSpecialEvents,
   isValidHolidayDisplayMode,
   parseSpecialEventParam,
   type HolidayCategory,
+  type HolidayContext,
   type HolidayDisplayMode,
   type SpecialEventId,
   type SpecialEventInfo,
+  type UpcomingHolidayInfo,
 } from '../core/specialEvents';
+import {
+  AdaptivePerformanceGovernor,
+  TIER_ORDER,
+  type HardwareCapabilities,
+  type PerformanceProfile,
+  type PerformanceTier,
+  type PerformanceTierSetting,
+} from '../core/performanceTuner';
 import {
   getClearingMethodById,
   isValidClearingMethodId,
@@ -138,6 +150,15 @@ export interface AtmosphereContextValue {
   air: AirProperties;
   specialEvent: SpecialEventInfo | null;
   activeEvents: SpecialEventInfo[];
+  holidayContext: HolidayContext;
+  upcomingEvents: UpcomingHolidayInfo[];
+  relatedEvents: UpcomingHolidayInfo[];
+  performanceSetting: PerformanceTierSetting;
+  performanceTier: PerformanceTier;
+  performanceProfile: PerformanceProfile;
+  hardwareCaps: HardwareCapabilities;
+  setPerformanceSetting: (next: PerformanceTierSetting) => void;
+  performanceGovernor: AdaptivePerformanceGovernor;
   grad: { a: string; b: string; accent: string };
   enabled: boolean;
   mode: 'auto' | 'off';
@@ -215,6 +236,10 @@ export interface AtmosphereProviderProps {
   disableLocationLookup?: boolean | undefined;
   /** Enable interactive demo controls (e.g. dry basin fills / demo toolbar). Default: false. */
   demo?: boolean | undefined;
+  /** Hardware performance tier lock or `'auto'` hardware + FPS scaling. Default: `'auto'`. */
+  performanceTier?: PerformanceTierSetting | undefined;
+  /** Default performance tier when no URL/storage override exists. Default: `'auto'`. */
+  defaultPerformanceTier?: PerformanceTierSetting | undefined;
   /** Optional Falcon Technix commercial dual-license key for white-label footer configuration. */
   commercialLicenseKey?: string | undefined;
 }
@@ -295,6 +320,7 @@ function readQueryParams(): {
   basinLevel: BasinFillLevel | null;
   night: number | undefined;
   demo: boolean | null;
+  perf: PerformanceTierSetting | null;
 } {
   if (typeof window === 'undefined') {
     return {
@@ -310,6 +336,7 @@ function readQueryParams(): {
       basinLevel: null,
       night: undefined,
       demo: null,
+      perf: null,
     };
   }
   const sp = new URLSearchParams(window.location.search);
@@ -354,7 +381,15 @@ function readQueryParams(): {
       ? false
       : null;
 
-  return { wx, power, intensity, humidity, windDir, aerosol, optics, event, holidayDisplay, basinLevel, night, demo };
+  const rawPerf = (sp.get('wfxPerf') ?? sp.get('perf'))?.toLowerCase().trim();
+  const perf: PerformanceTierSetting | null =
+    rawPerf === 'auto'
+      ? 'auto'
+      : TIER_ORDER.includes(rawPerf as PerformanceTier)
+        ? (rawPerf as PerformanceTier)
+        : null;
+
+  return { wx, power, intensity, humidity, windDir, aerosol, optics, event, holidayDisplay, basinLevel, night, demo, perf };
 }
 
 export function AtmosphereProvider({
@@ -375,6 +410,8 @@ export function AtmosphereProvider({
   mergeRadiusMiles = 1.5,
   disableLocationLookup = false,
   demo = false,
+  performanceTier,
+  defaultPerformanceTier = 'auto',
   commercialLicenseKey,
 }: AtmosphereProviderProps) {
   const modeKey = `${storagePrefix}-atmosphere-mode`;
@@ -390,6 +427,50 @@ export function AtmosphereProvider({
   const basinLevelKey = `${storagePrefix}-basin-level`;
   const basinMethodKey = `${storagePrefix}-basin-method`;
   const badgeDismissedKey = `${storagePrefix}-event-badge-dismissed`;
+  const perfTierKey = `${storagePrefix}-perf-tier`;
+
+  const [performanceGovernor] = useState(() => {
+    let initialSetting: PerformanceTierSetting = performanceTier ?? defaultPerformanceTier ?? 'auto';
+    const q = readQueryParams();
+    if (q.perf) {
+      initialSetting = q.perf;
+    } else if (!performanceTier) {
+      try {
+        const saved = localStorage.getItem(perfTierKey);
+        if (saved === 'auto' || TIER_ORDER.includes(saved as PerformanceTier)) {
+          initialSetting = saved as PerformanceTierSetting;
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    return new AdaptivePerformanceGovernor(initialSetting);
+  });
+  const [perfSnap, setPerfSnap] = useState(() => performanceGovernor.getSnapshot());
+  useEffect(() => {
+    setFrostVariantCap(performanceGovernor.getProfile().frostVariants);
+    return performanceGovernor.subscribe(() => {
+      const next = performanceGovernor.getSnapshot();
+      setFrostVariantCap(next.profile.frostVariants);
+      setPerfSnap(next);
+    });
+  }, [performanceGovernor]);
+  useEffect(() => {
+    if (performanceTier !== undefined) {
+      performanceGovernor.setSetting(performanceTier);
+    }
+  }, [performanceTier, performanceGovernor]);
+  const setPerformanceSetting = useCallback(
+    (next: PerformanceTierSetting) => {
+      performanceGovernor.setSetting(next);
+      try {
+        localStorage.setItem(perfTierKey, next);
+      } catch {
+        /* ignore */
+      }
+    },
+    [performanceGovernor, perfTierKey],
+  );
 
   const [now, setNow] = useState(() => new Date());
   const [weather, setWeather] = useState<WeatherSample>({ available: false });
@@ -892,9 +973,16 @@ export function AtmosphereProvider({
   const season = useMemo(() => getSeason(now), [now]);
   const slot = useMemo(() => getTimeSlot(now, location.lat, location.lon), [now, location.lat, location.lon]);
 
-  const activeEvents = useMemo(() => {
-    if (!enabled) return [];
-    return detectSpecialEvents(
+  const holidayContext = useMemo<HolidayContext>(() => {
+    if (!enabled) {
+      return {
+        active: [],
+        upcoming: [],
+        related: [],
+        seasonLabel: '',
+      };
+    }
+    return detectHolidayContext(
       now,
       eventOverrides,
       nightOverride,
@@ -903,6 +991,9 @@ export function AtmosphereProvider({
     );
   }, [enabled, now, eventOverrides, nightOverride, location.timeZone, holidayCategories]);
 
+  const activeEvents = holidayContext.active;
+  const upcomingEvents = holidayContext.upcoming;
+  const relatedEvents = holidayContext.related;
   const specialEvent = activeEvents[0] ?? null;
 
   const toggleEventOverride = useCallback(
@@ -1352,6 +1443,15 @@ export function AtmosphereProvider({
       air,
       specialEvent,
       activeEvents,
+      holidayContext,
+      upcomingEvents,
+      relatedEvents,
+      performanceSetting: perfSnap.setting,
+      performanceTier: perfSnap.tier,
+      performanceProfile: perfSnap.profile,
+      hardwareCaps: perfSnap.caps,
+      setPerformanceSetting,
+      performanceGovernor,
       grad,
       enabled,
       mode,
@@ -1435,6 +1535,15 @@ export function AtmosphereProvider({
       air,
       specialEvent,
       activeEvents,
+      holidayContext,
+      upcomingEvents,
+      relatedEvents,
+      perfSnap.setting,
+      perfSnap.tier,
+      perfSnap.profile,
+      perfSnap.caps,
+      setPerformanceSetting,
+      performanceGovernor,
       grad,
       enabled,
       mode,

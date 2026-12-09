@@ -808,7 +808,14 @@ function isElementVisibleAndUnclipped(
   return true;
 }
 
-function isTopEdgeExposed(el: Element, rect: DOMRect, cs: CSSStyleDeclaration, W: number, H: number): boolean {
+function isTopEdgeExposed(
+  el: Element,
+  rect: DOMRect,
+  cs: CSSStyleDeclaration,
+  W: number,
+  H: number,
+  maxSamples = 6,
+): boolean {
   if (typeof document === 'undefined' || typeof document.elementsFromPoint !== 'function') {
     return true;
   }
@@ -819,16 +826,25 @@ function isTopEdgeExposed(el: Element, rect: DOMRect, cs: CSSStyleDeclaration, W
   const pointerNone = cs.pointerEvents === 'none';
   const y1 = Math.max(1, Math.min(H - 1, Math.min(rect.bottom - 2, rect.top + Math.min(8, rect.height * 0.25))));
   const y2 = Math.max(1, Math.min(H - 1, Math.min(rect.bottom - 2, rect.top + Math.min(20, rect.height * 0.45))));
-  const ys = y1 === y2 ? [y1] : [y1, y2];
-  const xs = [
-    Math.max(1, Math.min(W - 1, rect.left + rect.width * 0.22)),
-    Math.max(1, Math.min(W - 1, rect.left + rect.width * 0.5)),
-    Math.max(1, Math.min(W - 1, rect.left + rect.width * 0.78)),
-  ];
+  const ys = maxSamples <= 3 || y1 === y2 ? [y1] : [y1, y2];
+  const xs =
+    maxSamples <= 2
+      ? [
+          Math.max(1, Math.min(W - 1, rect.left + rect.width * 0.34)),
+          Math.max(1, Math.min(W - 1, rect.left + rect.width * 0.66)),
+        ]
+      : [
+          Math.max(1, Math.min(W - 1, rect.left + rect.width * 0.22)),
+          Math.max(1, Math.min(W - 1, rect.left + rect.width * 0.5)),
+          Math.max(1, Math.min(W - 1, rect.left + rect.width * 0.78)),
+        ];
 
+  let tested = 0;
   for (let yi = 0; yi < ys.length; yi++) {
     const sy = ys[yi]!;
     for (let xi = 0; xi < xs.length; xi++) {
+      if (tested >= maxSamples) return false;
+      tested++;
       const sx = xs[xi]!;
       const hits = document.elementsFromPoint(sx, sy);
       let topHit: Element | null = null;
@@ -925,6 +941,9 @@ export class SurfacePhysicsEngine {
   };
 
   private lastScanAt = 0;
+  private lastBoundsSyncAt = 0;
+  private colliderScanMs = 300;
+  private occlusionSamples = 6;
 
   constructor(options: SurfaceColliderOptions = {}) {
     this.customSelector = options.selector !== undefined;
@@ -958,6 +977,47 @@ export class SurfacePhysicsEngine {
     if (options.circleRingOutset !== undefined) this.circleRingOutset = options.circleRingOutset;
     if (options.excludeAncestor !== undefined) this.excludeAncestor = options.excludeAncestor;
     this.lastScanAt = 0;
+  }
+
+  public setPerformanceConfig(cfg: {
+    maxColliders?: number | undefined;
+    colliderScanMs?: number | undefined;
+    occlusionSamples?: number | undefined;
+  }): void {
+    if (cfg.maxColliders !== undefined) {
+      this.maxColliders = Math.max(2, Math.round(cfg.maxColliders));
+    }
+    if (cfg.colliderScanMs !== undefined) {
+      this.colliderScanMs = Math.max(80, Math.round(cfg.colliderScanMs));
+    }
+    if (cfg.occlusionSamples !== undefined) {
+      this.occlusionSamples = Math.max(1, Math.min(9, Math.round(cfg.occlusionSamples)));
+    }
+  }
+
+  /** Shift non-fixed collider bounds incrementally on wheel/scroll to avoid forced layout reads. */
+  public shiftBoundsByScroll(deltaY: number): void {
+    if (!Number.isFinite(deltaY) || deltaY === 0) return;
+    for (let i = 0; i < this.colliders.length; i++) {
+      const col = this.colliders[i]!;
+      if (col.fixed) continue;
+      col.top -= deltaY;
+      col.bottom -= deltaY;
+      col.cy -= deltaY;
+    }
+    for (let i = 0; i < this.fallingDrops.length; i++) {
+      this.fallingDrops[i]!.y -= deltaY;
+    }
+    for (let i = 0; i < this.iceShards.length; i++) {
+      this.iceShards[i]!.y -= deltaY;
+    }
+    for (let i = 0; i < this.sloughChunks.length; i++) {
+      this.sloughChunks[i]!.y -= deltaY;
+    }
+    for (let i = 0; i < this.puffs.length; i++) {
+      this.puffs[i]!.y -= deltaY;
+    }
+    computeTopClearances(this.colliders);
   }
 
   /** Sync non-uniform FFT frost variables across every discovered DOM collider. */
@@ -1049,7 +1109,12 @@ export class SurfacePhysicsEngine {
   }
 
   /** Advance bounds of every currently tracked collider in <0.1ms so animations stay scroll-locked. */
-  public syncBounds(): void {
+  public syncBounds(force = true, minIntervalMs = 0): void {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (!force && minIntervalMs > 0 && now - this.lastBoundsSyncAt < minIntervalMs) {
+      return;
+    }
+    this.lastBoundsSyncAt = now;
     for (let i = 0; i < this.colliders.length; i++) {
       const col = this.colliders[i]!;
       const rect = col.el.getBoundingClientRect();
@@ -1070,7 +1135,7 @@ export class SurfacePhysicsEngine {
   /** Discover visible DOM elements that participate in precipitation collisions. */
   public refreshColliders(W: number, H: number, force = false): void {
     const now = performance.now();
-    if (!force && now - this.lastScanAt < 300) {
+    if (!force && now - this.lastScanAt < this.colliderScanMs) {
       return;
     }
     this.lastScanAt = now;
@@ -1187,7 +1252,7 @@ export class SurfacePhysicsEngine {
       }
 
       if (!isElementVisibleAndUnclipped(el, rect, W, H, kind, visCache)) continue;
-      if (kind !== 'header' && !isTopEdgeExposed(el, rect, cs, W, H)) continue;
+      if (kind !== 'header' && !isTopEdgeExposed(el, rect, cs, W, H, this.occlusionSamples)) continue;
 
       const customOutset = el.getAttribute('data-wfx-ring-outset');
       const ringOutset =

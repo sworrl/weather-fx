@@ -14,6 +14,7 @@ import {
   computeOverrideSurface,
   deriveLiveWeatherAndPower,
   isValidHolidayDisplayMode,
+  detectHolidayContext,
   detectSpecialEvents,
   parseSpecialEventParam,
   HOLIDAY_DATASET,
@@ -57,6 +58,10 @@ import {
   BASIN_FILL_LEVELS,
   CLEARING_METHODS,
   FooterBasinEngine,
+  classifyHardwareTier,
+  snapDisplayHz,
+  AdaptivePerformanceGovernor,
+  type HardwareCapabilities,
   computeScreenMotionSample,
   computeOrientationTilt,
   evaluateMohrCoulombSlough,
@@ -1316,5 +1321,115 @@ describe('realistic atmospheric thermodynamics, ephemeris, optics, and basin cou
     assert.equal(maxSnowDepthAtBin(tightCard, midBin, 24) <= 7, true);
     tightCard.topClearance = 2;
     assert.equal(maxSnowDepthAtBin(tightCard, midBin, 24), 0);
+  });
+
+  it('classifies hardware tiers accurately from Raspberry Pi 3B to i3-7th-gen to 240Hz workstations', () => {
+    const baseCaps: HardwareCapabilities = {
+      cores: 4,
+      memoryGb: 8,
+      isMobile: false,
+      isRaspberryPi: false,
+      gpuVendor: 'Intel Inc.',
+      gpuRenderer: 'Intel HD Graphics 620',
+      isSoftwareGl: false,
+      isLowEndGpu: false,
+      isDiscreteHighGpu: false,
+      cpuBenchMs: 2.8,
+      displayHz: 60,
+      dpr: 1,
+      reducedMotion: false,
+      saveData: false,
+    };
+
+    assert.equal(classifyHardwareTier(baseCaps), 'balanced');
+    assert.equal(
+      classifyHardwareTier({
+        ...baseCaps,
+        isRaspberryPi: true,
+        memoryGb: 1,
+        gpuRenderer: 'Broadcom VC4',
+        isLowEndGpu: true,
+        cpuBenchMs: 18,
+      }),
+      'potato',
+    );
+    assert.equal(classifyHardwareTier({ ...baseCaps, reducedMotion: true }), 'potato');
+    assert.equal(
+      classifyHardwareTier({
+        ...baseCaps,
+        cores: 16,
+        memoryGb: 32,
+        gpuRenderer: 'NVIDIA GeForce RTX 4090',
+        isDiscreteHighGpu: true,
+        displayHz: 240,
+        cpuBenchMs: 0.85,
+      }),
+      'ultra',
+    );
+  });
+
+  it('snaps refresh rates and drives adaptive governor downshift and upshift', () => {
+    assert.equal(snapDisplayHz(59.94), 60);
+    assert.equal(snapDisplayHz(144.2), 144);
+    assert.equal(snapDisplayHz(239.7), 240);
+
+    const gov = new AdaptivePerformanceGovernor('auto', {
+      cores: 16,
+      memoryGb: 32,
+      isMobile: false,
+      isRaspberryPi: false,
+      gpuVendor: 'NVIDIA',
+      gpuRenderer: 'NVIDIA GeForce RTX 4090',
+      isSoftwareGl: false,
+      isLowEndGpu: false,
+      isDiscreteHighGpu: true,
+      cpuBenchMs: 0.8,
+      displayHz: 240,
+      dpr: 1,
+      reducedMotion: false,
+      saveData: false,
+    });
+    assert.equal(gov.getActiveTier(), 'ultra');
+
+    for (let i = 0; i < 65; i++) {
+      gov.recordFrame(42, 16);
+    }
+    assert.equal(gov.getActiveTier(), 'high');
+
+    for (let i = 0; i < 320; i++) {
+      gov.recordFrame(4.16, 0.7);
+    }
+    assert.equal(gov.getActiveTier(), 'ultra');
+  });
+
+  it('detectHolidayContext exposes overlapping active holidays and upcoming seasonal cluster members', () => {
+    // Dec 9, 2026 at 18:00 EST -> Hanukkah is active + Winter Solstice, Christmas, Kwanzaa upcoming & related
+    const dec9 = new Date('2026-12-09T23:00:00Z');
+    const ctx = detectHolidayContext(dec9, 'auto', undefined, 'America/New_York');
+    assert.ok(ctx.active.some((e) => e.id === 'hanukkah'));
+    assert.ok(ctx.upcoming.some((u) => u.event.id === 'christmas'));
+    assert.ok(ctx.upcoming.some((u) => u.event.id === 'kwanzaa'));
+    assert.ok(ctx.related.some((r) => r.event.id === 'christmas'));
+    assert.ok(ctx.related.some((r) => r.event.id === 'winter_solstice'));
+
+    // Multi-holiday simultaneous override
+    const multi = detectHolidayContext(dec9, ['hanukkah', 'christmas'], 5, 'America/New_York');
+    assert.equal(multi.active.length, 2);
+    assert.ok(multi.upcoming.every((u) => u.event.id !== 'hanukkah' && u.event.id !== 'christmas'));
+  });
+
+  it('FooterBasinEngine.isIdle() pauses idle ticks when dry and wakes on deposit', () => {
+    const basin = new FooterBasinEngine();
+    basin.resize(1200, 156);
+    assert.equal(basin.isIdle(), true);
+
+    basin.triggerDemoFill('snow');
+    assert.equal(basin.isIdle(), false);
+
+    basin.clearInstantReducedMotion();
+    for (let i = 0; i < 60; i++) {
+      basin.step(0.1);
+    }
+    assert.equal(basin.isIdle(), true);
   });
 });

@@ -8,6 +8,7 @@ import {
   EVENT_CATALOG,
   FooterBasin,
   HOLIDAY_DISPLAY_MODES,
+  TIER_ORDER,
   WEATHER_CATALOG,
   WeatherFxBrandMark,
   WeatherPill,
@@ -21,6 +22,7 @@ import {
   type ClearingMethodId,
   type HolidayCategory,
   type HolidayDisplayMode,
+  type PerformanceTierSetting,
   type PowerLevel,
   type WeatherPillDisplayMode,
   type WeatherPillStyle,
@@ -133,6 +135,13 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
     setOpticsOverride,
     air,
     eventOverrides,
+    holidayContext,
+    upcomingEvents,
+    performanceSetting,
+    performanceTier,
+    performanceProfile,
+    hardwareCaps,
+    setPerformanceSetting,
     spectralSeed,
     holidayDisplay,
     setWxOverride,
@@ -241,6 +250,33 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
                     className={`lab-chip ${active ? 'lab-chip--on' : ''}`}
                   >
                     {w.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <p className="lab-section-label lab-mono">
+              Hardware Performance ({performanceProfile.shortLabel} &middot; {hardwareCaps.displayHz}Hz &middot; {hardwareCaps.cores}c)
+            </p>
+            <div style={{ display: 'flex', gap: 5, marginBottom: 14, flexWrap: 'wrap' }}>
+              {(['auto', ...TIER_ORDER] as PerformanceTierSetting[]).map((t) => {
+                const active = performanceSetting === t;
+                const lbl =
+                  t === 'auto'
+                    ? `Auto (${performanceTier})`
+                    : t === 'potato'
+                      ? 'Pi / Min'
+                      : t.charAt(0).toUpperCase() + t.slice(1);
+                return (
+                  <button
+                    key={t}
+                    type="button"
+                    data-wfx-ignore
+                    onClick={() => setPerformanceSetting(t)}
+                    className={`lab-chip ${active ? 'lab-chip--on' : ''}`}
+                    style={{ fontSize: 11, padding: '4px 8px' }}
+                  >
+                    {lbl}
                   </button>
                 );
               })}
@@ -614,7 +650,15 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
               <div className="lab-kpi-strip lab-mono">
                 <div className="lab-kpi">
                   <div style={{ fontSize: 10, color: 'var(--lab-muted)' }}>RENDER FPS</div>
-                  <div style={{ fontSize: 18, fontWeight: 800 }}>{telemetry.fps}</div>
+                  <div style={{ fontSize: 18, fontWeight: 800 }}>
+                    {telemetry.fps}{' '}
+                    <span style={{ fontSize: 11, fontWeight: 600, opacity: 0.72 }}>
+                      / {telemetry.displayHz}Hz
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 10, opacity: 0.72 }}>
+                    {telemetry.perfLabel} &middot; {telemetry.frameWorkMs}ms
+                  </div>
                 </div>
                 <div className="lab-kpi">
                   <div style={{ fontSize: 10, color: 'var(--lab-muted)' }}>COLLIDERS</div>
@@ -648,6 +692,10 @@ function WorkbenchContent({ telemetry }: { telemetry: AtmosphereTelemetry }) {
                 <span>Dew Pt: {humidity.dewPointF}&deg;F (Spread {humidity.dewDepressionF}&deg;F)</span>
                 <span>Air: {air.pressureHpa} hPa &middot; {air.densityKgM3} kg/m&sup3;</span>
                 <span>Sun: {solar.elevationDeg}&deg; ({solar.twilightPhase}) &middot; Moon {Math.round(lunar.illumination * 100)}%</span>
+                <span>
+                  Holidays: {holidayContext.active.length} active
+                  {upcomingEvents.length > 0 ? ` / ${upcomingEvents.length} soon` : ''}
+                </span>
                 {aerosolRegime !== 'none' && <span>Aerosol: {aerosolRegime}</span>}
                 {telemetry.activeOptics.length > 0 && <span>Optics: {telemetry.activeOptics.join(', ')}</span>}
                 <span>Drop D0: {telemetry.medianDropMm} mm</span>
@@ -842,6 +890,11 @@ export function DemoApp() {
     activeOptics: [],
     heatIndexF: 27,
     windChillF: 20,
+    perfTier: 'balanced',
+    perfLabel: 'Balanced',
+    displayHz: 60,
+    frameWorkMs: 1.0,
+    dynamicScale: 1,
   });
 
   return (

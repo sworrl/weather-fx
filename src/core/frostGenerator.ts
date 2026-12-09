@@ -648,8 +648,15 @@ function renderIcicles(power: PowerLevel, dark: boolean, globalSeed: number): { 
   return { url: canvas.toDataURL('image/png'), displayH: ([5, 8, 12, 17] as const)[power - 1] ?? 8 };
 }
 
+let frostVariantCap = 6;
+
+export function setFrostVariantCap(cap: number): void {
+  frostVariantCap = Math.max(1, Math.min(VARIANT_COUNT, Math.round(cap)));
+}
+
 function getOrBuildAssets(power: PowerLevel, dark: boolean, globalSeed = 1): SurfaceCacheEntry {
-  const key = `${globalSeed}:${power}:${dark ? 'd' : 'l'}`;
+  const variantCount = Math.max(1, Math.min(VARIANT_COUNT, frostVariantCap));
+  const key = `${globalSeed}:${power}:${dark ? 'd' : 'l'}:v${variantCount}`;
   const cached = CACHE.get(key);
   if (cached) return cached;
 
@@ -664,7 +671,7 @@ function getOrBuildAssets(power: PowerLevel, dark: boolean, globalSeed = 1): Sur
   const icicle = renderIcicles(power, dark, globalSeed);
 
   const variants: FrostVariantTextures[] = [];
-  for (let v = 0; v < VARIANT_COUNT; v++) {
+  for (let v = 0; v < variantCount; v++) {
     variants.push({
       frostTopUrl: `url("${renderTopEdgeFrost(power, dark, v, globalSeed)}")`,
       frostTrUrl: `url("${renderCornerFrost('tr', power, dark, v, globalSeed)}")`,
@@ -780,11 +787,12 @@ export function applyElementFrostVariation(
   const h = hashSeed(`${globalSeed}:${elKey}`);
   const rng = createSeededRng(h);
 
-  const vTop = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
-  const vTl = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
-  const vTr = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
-  const vBl = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
-  const vBr = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
+  const vc = Math.max(1, assets.variants.length);
+  const vTop = assets.variants[Math.floor(rng() * vc)]!;
+  const vTl = assets.variants[Math.floor(rng() * vc)]!;
+  const vTr = assets.variants[Math.floor(rng() * vc)]!;
+  const vBl = assets.variants[Math.floor(rng() * vc)]!;
+  const vBr = assets.variants[Math.floor(rng() * vc)]!;
 
   // Windward vector: wind coming from windDeg emphasizes exposed corners over leeward corners
   const rad = (windDeg * Math.PI) / 180;
@@ -864,11 +872,12 @@ export function getSensorFrostStyleForPower(
   const assets = getOrBuildAssets(fp, dark, globalSeed);
   const rng = createSeededRng(hashSeed(`${globalSeed}:sensor:${seed ?? 'el'}:${fp}`));
 
-  const vTop = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
-  const vTl = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
-  const vTr = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
-  const vBl = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
-  const vBr = assets.variants[Math.floor(rng() * VARIANT_COUNT)]!;
+  const vc = Math.max(1, assets.variants.length);
+  const vTop = assets.variants[Math.floor(rng() * vc)]!;
+  const vTl = assets.variants[Math.floor(rng() * vc)]!;
+  const vTr = assets.variants[Math.floor(rng() * vc)]!;
+  const vBl = assets.variants[Math.floor(rng() * vc)]!;
+  const vBr = assets.variants[Math.floor(rng() * vc)]!;
 
   const sizeScale = 0.72 + fp * 0.11;
   const clampW = typeof elWidth === 'number' && elWidth > 0 ? Math.max(24, Math.round(elWidth * 0.48)) : Infinity;

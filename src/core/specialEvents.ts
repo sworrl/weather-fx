@@ -322,3 +322,212 @@ export function detectSpecialEvent(
 ): SpecialEventInfo | null {
   return detectSpecialEvents(now, overrideId, overrideNight, timeZone, options)[0] ?? null;
 }
+
+export interface SeasonalHolidayCluster {
+  id: string;
+  label: string;
+  relationNote: string;
+  members: readonly SpecialEventId[];
+}
+
+export const SEASONAL_HOLIDAY_CLUSTERS: readonly SeasonalHolidayCluster[] = [
+  {
+    id: 'winter_lights',
+    label: 'Winter Festival & Solstice Season',
+    relationNote: 'Shares winter light & holiday season',
+    members: [
+      'hanukkah',
+      'human_rights_day',
+      'winter_solstice',
+      'christmas_eve',
+      'christmas',
+      'kwanzaa',
+      'boxing_day',
+      'new_years_eve',
+      'newyear',
+      'epiphany',
+      'orthodox_christmas',
+    ],
+  },
+  {
+    id: 'spring_renewal',
+    label: 'Spring Renewal & Equinox Season',
+    relationNote: 'Shares spring renewal season',
+    members: ['vernal_equinox', 'holi', 'nowruz', 'passover', 'good_friday', 'easter', 'vesak', 'earth_day'],
+  },
+  {
+    id: 'summer_solstice',
+    label: 'Mid-Summer & Civic Season',
+    relationNote: 'Shares summer celebration season',
+    members: ['summer_solstice', 'juneteenth', 'canada_day', 'july4', 'bastille_day'],
+  },
+  {
+    id: 'autumn_harvest',
+    label: 'Autumn Harvest & Festival of Lights',
+    relationNote: 'Shares autumn harvest & festival season',
+    members: [
+      'autumnal_equinox',
+      'rosh_hashanah',
+      'yom_kippur',
+      'halloween',
+      'dia_de_los_muertos',
+      'diwali',
+      'guy_fawkes_night',
+      'thanksgiving',
+    ],
+  },
+  {
+    id: 'lunar_winter',
+    label: 'Late Winter Observances',
+    relationNote: 'Shares late winter season',
+    members: ['lunar', 'groundhog_day', 'valentine', 'presidents_day', 'stpatricks'],
+  },
+  {
+    id: 'ramadan_eid',
+    label: 'Ramadan & Eid Season',
+    relationNote: 'Part of Ramadan & Eid cycle',
+    members: ['ramadan', 'eid_al_fitr', 'eid_al_adha'],
+  },
+];
+
+export interface UpcomingHolidayInfo {
+  event: SpecialEventInfo;
+  startDate: CalendarDate;
+  endDate: CalendarDate;
+  daysUntil: number;
+  isRelatedToActive: boolean;
+  relationNote?: string | undefined;
+}
+
+export interface HolidayContext {
+  active: SpecialEventInfo[];
+  upcoming: UpcomingHolidayInfo[];
+  related: UpcomingHolidayInfo[];
+  seasonLabel: string;
+}
+
+export interface DetectHolidayContextOptions extends DetectSpecialEventsOptions {
+  lookaheadDays?: number | undefined;
+  maxUpcoming?: number | undefined;
+}
+
+function buildUpcomingEventInfo(id: SpecialEventId): SpecialEventInfo {
+  const meta = HOLIDAY_MAP[id];
+  return {
+    id,
+    label: id === 'hanukkah' ? 'Hanukkah' : meta.name,
+    shortLabel: meta.shortLabel,
+    category: meta.category,
+    motif: meta.motif,
+    accent: meta.accent,
+    accentSoft: meta.accentSoft,
+    glow: meta.glow,
+    sparkRgb: meta.sparkRgb,
+    fireworks: meta.fireworks,
+    wintryBoost: meta.wintryBoost,
+    dateRule: meta.dateRule,
+    established: meta.established,
+    history: meta.history,
+  };
+}
+
+function findClusterForId(id: SpecialEventId): SeasonalHolidayCluster | null {
+  for (const cluster of SEASONAL_HOLIDAY_CLUSTERS) {
+    if (cluster.members.includes(id)) return cluster;
+  }
+  return null;
+}
+
+export function detectHolidayContext(
+  now: Date,
+  overrideIds?: SpecialEventId[] | SpecialEventId | 'none' | 'auto' | null,
+  overrideNight?: number,
+  timeZone = 'America/New_York',
+  options?: DetectHolidayContextOptions,
+): HolidayContext {
+  const active = detectSpecialEvents(now, overrideIds, overrideNight, timeZone, options);
+  if (overrideIds === 'none') {
+    return {
+      active: [],
+      upcoming: [],
+      related: [],
+      seasonLabel: '',
+    };
+  }
+
+  const z = getZonedDateParts(now, timeZone);
+  const todayNum = utcDayNumber(z.year, z.month, z.day);
+  const lookaheadDays = Math.max(7, Math.min(90, options?.lookaheadDays ?? 28));
+  const maxUpcoming = Math.max(1, Math.min(16, options?.maxUpcoming ?? 8));
+  const allowedCategories = options?.categories;
+
+  const activeIds = new Set(active.map((ev) => ev.id));
+  const activeClusters = new Set<SeasonalHolidayCluster>();
+  for (const ev of active) {
+    const cluster = findClusterForId(ev.id);
+    if (cluster) activeClusters.add(cluster);
+  }
+
+  const seenUpcoming = new Set<SpecialEventId>();
+  const upcomingAll: UpcomingHolidayInfo[] = [];
+
+  for (const checkYear of [z.year, z.year + 1]) {
+    const occurrences = getHolidaysForYear(checkYear, allowedCategories);
+    for (const occ of occurrences) {
+      const id = occ.holiday.id;
+      if (activeIds.has(id) || seenUpcoming.has(id)) continue;
+      const startNum = utcDayNumber(occ.start.year, occ.start.month, occ.start.day);
+      const daysUntil = startNum - todayNum;
+      if (daysUntil <= 0 || daysUntil > lookaheadDays) continue;
+
+      seenUpcoming.add(id);
+      const occCluster = findClusterForId(id);
+      let isRelatedToActive = false;
+      let relationNote: string | undefined;
+
+      if (occCluster && activeClusters.has(occCluster)) {
+        isRelatedToActive = true;
+        relationNote = occCluster.relationNote;
+      } else if (active.length > 0 && daysUntil <= 10) {
+        isRelatedToActive = true;
+        relationNote = daysUntil === 1 ? 'Tomorrow' : `In ${daysUntil} days`;
+      } else if (occCluster) {
+        relationNote = occCluster.label;
+      }
+
+      upcomingAll.push({
+        event: buildUpcomingEventInfo(id),
+        startDate: occ.start,
+        endDate: occ.end,
+        daysUntil,
+        isRelatedToActive,
+        relationNote,
+      });
+    }
+  }
+
+  upcomingAll.sort((a, b) => {
+    if (a.daysUntil !== b.daysUntil) return a.daysUntil - b.daysUntil;
+    if (a.isRelatedToActive !== b.isRelatedToActive) return a.isRelatedToActive ? -1 : 1;
+    return a.event.label.localeCompare(b.event.label);
+  });
+
+  const upcoming = upcomingAll.slice(0, maxUpcoming);
+  const related = upcomingAll.filter((u) => u.isRelatedToActive).slice(0, maxUpcoming);
+
+  let seasonLabel = '';
+  const firstActiveCluster = activeClusters.values().next().value as SeasonalHolidayCluster | undefined;
+  if (firstActiveCluster) {
+    seasonLabel = firstActiveCluster.label;
+  } else if (upcoming[0]) {
+    const upCluster = findClusterForId(upcoming[0].event.id);
+    seasonLabel = upCluster ? upCluster.label : 'Upcoming Observances';
+  }
+
+  return {
+    active,
+    upcoming,
+    related,
+    seasonLabel,
+  };
+}

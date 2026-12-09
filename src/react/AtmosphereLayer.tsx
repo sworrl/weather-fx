@@ -13,7 +13,6 @@ import {
   koschmiederOpticalAlpha,
   logWindProfileFactor,
   marshallPalmerLambda,
-  raindropAxisRatio,
   raindropTerminalVelocityMs,
   sampleCrystalHabit,
   sampleRaindropDiameterMm,
@@ -33,6 +32,12 @@ import {
   type SpecialEventId,
   type SpecialEventInfo,
 } from '../core/specialEvents';
+import { drawPhotorealisticHolidayMotif } from '../core/holidayRenderer';
+import {
+  TIER_ORDER,
+  type PerformanceTier,
+  type PerformanceTierSetting,
+} from '../core/performanceTuner';
 import {
   SurfacePhysicsEngine,
   type BasinDepositEvent,
@@ -82,6 +87,11 @@ export interface AtmosphereTelemetry {
   activeOptics: string[];
   heatIndexF: number;
   windChillF: number;
+  perfTier: PerformanceTier;
+  perfLabel: string;
+  displayHz: number;
+  frameWorkMs: number;
+  dynamicScale: number;
 }
 
 export interface AtmosphereLayerProps {
@@ -650,277 +660,45 @@ function buildEphemeralMotif(
   };
 }
 
+const LOG_WIND_LUT = new Float32Array(65);
+for (let i = 0; i <= 64; i++) {
+  LOG_WIND_LUT[i] = logWindProfileFactor(Math.max(0.04, i / 64));
+}
+
+function sampleLogWindLut(normHeight: number): number {
+  const idx = Math.max(0, Math.min(64, (normHeight * 64 + 0.5) | 0));
+  return LOG_WIND_LUT[idx]!;
+}
+
 function drawEphemeralMotif(
   ctx: CanvasRenderingContext2D,
   m: EphemeralMotif,
   timeSec: number,
   isDark: boolean,
+  spritePx = 96,
+  highDetail = true,
 ) {
   const progress = Math.max(0, Math.min(1, m.age / m.life));
   const envelope = Math.pow(Math.sin(Math.PI * progress), 0.78);
-  const alpha = envelope * m.peakAlpha * (isDark ? 1.0 : 0.88);
+  const alpha = envelope * m.peakAlpha * (isDark ? 1.0 : 0.9);
   if (alpha <= 0.015) return;
 
-  ctx.save();
-  ctx.translate(m.x, m.y);
-  ctx.rotate(m.rot);
-  ctx.scale(m.scale, m.scale);
-  ctx.globalAlpha = alpha;
-
-  const flicker = 0.85 + 0.15 * Math.sin(timeSec * 5.4 + m.phase);
-
-  if (m.motif === 'menorah' || m.eventId === 'hanukkah') {
-    const lit = Math.max(1, Math.min(8, m.night ?? 4));
-    const aura = ctx.createRadialGradient(0, -6, 2, 0, -6, 36);
-    aura.addColorStop(0, 'rgba(56, 189, 248, 0.34)');
-    aura.addColorStop(0.55, 'rgba(251, 191, 36, 0.14)');
-    aura.addColorStop(1, 'rgba(56, 189, 248, 0)');
-    ctx.fillStyle = aura;
-    ctx.beginPath();
-    ctx.arc(0, -6, 36, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.strokeStyle = isDark ? 'rgba(186, 230, 253, 0.92)' : 'rgba(14, 116, 144, 0.92)';
-    ctx.lineCap = 'round';
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.moveTo(-7, 15);
-    ctx.lineTo(7, 15);
-    ctx.moveTo(0, 15);
-    ctx.lineTo(0, -9);
-    ctx.stroke();
-
-    for (const spread of [16, 12, 8, 4]) {
-      ctx.beginPath();
-      ctx.moveTo(-spread, -2);
-      ctx.quadraticCurveTo(0, spread * 0.45, spread, -2);
-      ctx.stroke();
-    }
-
-    const drawFlame = (fx: number, fy: number, rScale: number) => {
-      const g = ctx.createRadialGradient(fx, fy - 2.5, 0.4, fx, fy - 2.5, 6 * rScale);
-      g.addColorStop(0, `rgba(254, 243, 199, ${0.95 * flicker})`);
-      g.addColorStop(0.55, `rgba(251, 191, 36, ${0.65 * flicker})`);
-      g.addColorStop(1, 'rgba(251, 191, 36, 0)');
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.arc(fx, fy - 2.5, 6 * rScale, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#fde68a';
-      ctx.beginPath();
-      ctx.ellipse(fx, fy - 2.2, 1.3 * rScale, 2.5 * rScale * flicker, 0, 0, Math.PI * 2);
-      ctx.fill();
-    };
-
-    drawFlame(0, -10.5, 1.15);
-    const branchXs = [16, 12, 8, 4, -4, -8, -12, -16];
-    for (let i = 0; i < lit; i++) {
-      drawFlame(branchXs[i]!, -3.2, 0.9);
-    }
-
-    ctx.strokeStyle = 'rgba(125, 211, 252, 0.7)';
-    ctx.lineWidth = 1.0;
-    ctx.beginPath();
-    for (let s = 0; s < 2; s++) {
-      for (let k = 0; k < 3; k++) {
-        const a = (k * Math.PI * 2) / 3 + (s === 0 ? 0 : Math.PI / 3) - Math.PI / 2;
-        const rx = 20 + Math.cos(a) * 5.2;
-        const ry = -16 + Math.sin(a) * 5.2;
-        if (k === 0) ctx.moveTo(rx, ry);
-        else ctx.lineTo(rx, ry);
-      }
-      ctx.closePath();
-    }
-    ctx.stroke();
-  } else if (m.motif === 'tree_star') {
-    const aura = ctx.createRadialGradient(0, 0, 2, 0, 0, 34);
-    aura.addColorStop(0, 'rgba(253, 224, 71, 0.36)');
-    aura.addColorStop(0.5, 'rgba(52, 211, 153, 0.16)');
-    aura.addColorStop(1, 'rgba(225, 29, 72, 0)');
-    ctx.fillStyle = aura;
-    ctx.beginPath();
-    ctx.arc(0, 0, 34, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.strokeStyle = '#fde68a';
-    ctx.lineWidth = 1.4 * flicker;
-    for (let i = 0; i < 4; i++) {
-      const a = (i * Math.PI) / 4;
-      const len = i % 2 === 0 ? 15 : 8.5;
-      ctx.beginPath();
-      ctx.moveTo(-Math.cos(a) * len, -Math.sin(a) * len);
-      ctx.lineTo(Math.cos(a) * len, Math.sin(a) * len);
-      ctx.stroke();
-    }
-    ctx.fillStyle = '#f43f5e';
-    ctx.beginPath();
-    ctx.arc(-9, 10, 2.8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#34d399';
-    ctx.beginPath();
-    ctx.arc(9, 10, 2.8, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (
-    m.motif === 'firework_burst' ||
-    m.motif === 'tricolor_spark' ||
-    m.motif === 'bonfire_ember' ||
-    m.motif === 'patriotic_star'
-  ) {
-    const rays = 12;
-    const spread = 10 + Math.sin(progress * Math.PI) * 14;
-    for (let r = 0; r < rays; r++) {
-      const a = (r / rays) * Math.PI * 2 + m.phase * 0.25;
-      const col = `rgba(${m.sparkRgb[r % m.sparkRgb.length]!}, 0.9)`;
-      ctx.strokeStyle = col;
-      ctx.lineWidth = 1.3;
-      ctx.beginPath();
-      ctx.moveTo(Math.cos(a) * 3, Math.sin(a) * 3);
-      ctx.lineTo(Math.cos(a) * spread, Math.sin(a) * spread);
-      ctx.stroke();
-    }
-  } else if (m.motif === 'pumpkin') {
-    const aura = ctx.createRadialGradient(0, 0, 2, 0, 0, 30);
-    aura.addColorStop(0, 'rgba(249, 115, 22, 0.34)');
-    aura.addColorStop(0.6, 'rgba(167, 139, 250, 0.14)');
-    aura.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = aura;
-    ctx.beginPath();
-    ctx.arc(0, 0, 30, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#fbbf24';
-    ctx.beginPath();
-    ctx.arc(0, 0, 11, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.globalCompositeOperation = 'destination-out';
-    ctx.beginPath();
-    ctx.arc(4.5, -3, 9.5, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (m.motif === 'crescent_star') {
-    ctx.fillStyle = `rgba(${m.sparkRgb[0]}, 0.85)`;
-    ctx.beginPath();
-    ctx.arc(0, 0, 10.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.globalCompositeOperation = 'destination-out';
-    ctx.beginPath();
-    ctx.arc(4.5, -2.5, 9, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.fillStyle = `rgba(${m.sparkRgb[2]}, 0.95)`;
-    ctx.beginPath();
-    ctx.arc(6.5, -5.5, 2.3, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (m.motif === 'heart') {
-    const g = ctx.createRadialGradient(0, 0, 2, 0, 0, 28);
-    g.addColorStop(0, 'rgba(251, 113, 133, 0.36)');
-    g.addColorStop(1, 'rgba(251, 113, 133, 0)');
-    ctx.fillStyle = g;
-    ctx.beginPath();
-    ctx.arc(0, 0, 28, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = 'rgba(251, 113, 133, 0.82)';
-    ctx.beginPath();
-    ctx.moveTo(0, 9);
-    ctx.bezierCurveTo(-13, 1, -13, -10, 0, -4);
-    ctx.bezierCurveTo(13, -10, 13, 1, 0, 9);
-    ctx.fill();
-  } else if (m.motif === 'clover') {
-    ctx.fillStyle = 'rgba(52, 211, 153, 0.72)';
-    for (let k = 0; k < 4; k++) {
-      const a = (k * Math.PI) / 2 + Math.PI / 4;
-      ctx.beginPath();
-      ctx.arc(Math.cos(a) * 5.2, Math.sin(a) * 5.2, 4.4, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.strokeStyle = 'rgba(212, 167, 70, 0.85)';
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.moveTo(0, 2);
-    ctx.quadraticCurveTo(2, 12, 6, 15);
-    ctx.stroke();
-  } else if (m.motif === 'lantern') {
-    const aura = ctx.createRadialGradient(0, 0, 2, 0, 0, 32);
-    aura.addColorStop(0, 'rgba(239, 68, 68, 0.36)');
-    aura.addColorStop(0.6, 'rgba(251, 191, 36, 0.16)');
-    aura.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = aura;
-    ctx.beginPath();
-    ctx.arc(0, 0, 32, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = 'rgba(239, 68, 68, 0.85)';
-    ctx.strokeStyle = '#fbbf24';
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    ctx.ellipse(0, 0, 9, 12, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(0, 12);
-    ctx.lineTo(0, 19);
-    ctx.stroke();
-  } else if (m.motif === 'diya_lamp' || m.motif === 'candle_flame' || m.motif === 'kinara') {
-    const aura = ctx.createRadialGradient(0, -4, 2, 0, -4, 30);
-    aura.addColorStop(0, `rgba(${m.sparkRgb[1]}, 0.36)`);
-    aura.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = aura;
-    ctx.beginPath();
-    ctx.arc(0, -4, 30, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = `rgba(${m.sparkRgb[0]}, 0.88)`;
-    ctx.beginPath();
-    ctx.ellipse(0, 6, 10, 4.5, 0, 0, Math.PI);
-    ctx.fill();
-    ctx.fillStyle = `rgba(${m.sparkRgb[1]}, ${0.92 * flicker})`;
-    ctx.beginPath();
-    ctx.ellipse(0, -4, 3, 6 * flicker, 0, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (m.motif === 'sun_equinox' || m.motif === 'solstice_rays' || m.motif === 'crown_star') {
-    const aura = ctx.createRadialGradient(0, 0, 2, 0, 0, 30);
-    aura.addColorStop(0, `rgba(${m.sparkRgb[0]}, 0.34)`);
-    aura.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = aura;
-    ctx.beginPath();
-    ctx.arc(0, 0, 30, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = `rgba(${m.sparkRgb[0]}, 0.86)`;
-    ctx.beginPath();
-    ctx.arc(0, 0, 5.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = `rgba(${m.sparkRgb[1]}, 0.82)`;
-    ctx.lineWidth = 1.2;
-    for (let k = 0; k < 8; k++) {
-      const a = (k / 8) * Math.PI * 2 + timeSec * 0.25;
-      ctx.beginPath();
-      ctx.moveTo(Math.cos(a) * 8, Math.sin(a) * 8);
-      ctx.lineTo(Math.cos(a) * 14, Math.sin(a) * 14);
-      ctx.stroke();
-    }
-  } else if (m.motif === 'holi_powder' || m.motif === 'lotus_blossom' || m.motif === 'spring_blossom' || m.motif === 'marigold_petal') {
-    for (let k = 0; k < 6; k++) {
-      const a = (k / 6) * Math.PI * 2 + m.phase * 0.3;
-      ctx.fillStyle = `rgba(${m.sparkRgb[k % m.sparkRgb.length]!}, 0.72)`;
-      ctx.beginPath();
-      ctx.ellipse(Math.cos(a) * 7, Math.sin(a) * 7, 5.5, 3.2, a, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.fillStyle = `rgba(${m.sparkRgb[1]}, 0.9)`;
-    ctx.beginPath();
-    ctx.arc(0, 0, 3.2, 0, Math.PI * 2);
-    ctx.fill();
-  } else {
-    // autumn_leaf / earth_leaf / maple_leaf / poppy_wreath / olive_dove
-    ctx.fillStyle = `rgba(${m.sparkRgb[0]}, 0.82)`;
-    ctx.beginPath();
-    ctx.ellipse(0, 0, 12, 5.5, 0.3, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = `rgba(${m.sparkRgb[1]}, 0.78)`;
-    ctx.lineWidth = 1.1;
-    ctx.beginPath();
-    ctx.moveTo(-10, -3);
-    ctx.lineTo(10, 3);
-    ctx.stroke();
-  }
-
-  ctx.restore();
+  drawPhotorealisticHolidayMotif(ctx, {
+    motif: m.motif,
+    x: m.x,
+    y: m.y,
+    size: 22 * m.scale,
+    alpha,
+    timeSec,
+    seed: m.phase,
+    night: m.night,
+    dark: isDark,
+    accent: m.accent,
+    sparkRgb: m.sparkRgb,
+    rotation: m.rot,
+    spritePx,
+    highDetail,
+  });
 }
 
 const POWER_LEVELS: (PowerLevel | 'auto')[] = ['auto', 1, 2, 3, 4];
@@ -980,6 +758,15 @@ export function AtmosphereLayer({
     thermal,
     air,
     activeEvents,
+    holidayContext,
+    upcomingEvents,
+    relatedEvents,
+    performanceSetting,
+    performanceTier,
+    performanceProfile,
+    hardwareCaps,
+    setPerformanceSetting,
+    performanceGovernor,
     enabled,
     wxOverride,
     powerOverride,
@@ -1031,12 +818,30 @@ export function AtmosphereLayer({
   const surfaceTempRef = useRef(surfaceTempF);
   const visibilityRef = useRef(visibilityKm);
   const secondaryHazardsRef = useRef(secondaryHazards);
+  const perfProfileRef = useRef(performanceProfile);
+  const perfGovernorRef = useRef(performanceGovernor);
+  const resizeFnRef = useRef<(() => void) | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [holidayFilter, setHolidayFilter] = useState<'all' | HolidayCategory>('all');
 
   useEffect(() => {
     telemetryCbRef.current = onTelemetry;
   }, [onTelemetry]);
+  useEffect(() => {
+    const prevDprCap = perfProfileRef.current.dprCap;
+    perfProfileRef.current = performanceProfile;
+    perfGovernorRef.current = performanceGovernor;
+    if (physicsRef.current) {
+      physicsRef.current.setPerformanceConfig({
+        maxColliders: colliderOptions?.maxColliders ?? performanceProfile.maxColliders,
+        colliderScanMs: performanceProfile.colliderScanMs,
+        occlusionSamples: performanceProfile.occlusionSamples,
+      });
+    }
+    if (prevDprCap !== performanceProfile.dprCap) {
+      resizeFnRef.current?.();
+    }
+  }, [performanceProfile, performanceGovernor, colliderOptions]);
   useEffect(() => {
     emitBasinRef.current = emitBasinDeposit;
     getMotionRef.current = getDeviceMotion;
@@ -1139,19 +944,27 @@ export function AtmosphereLayer({
     if (!physicsRef.current) physicsRef.current = new SurfacePhysicsEngine(colliderOptions);
     else if (colliderOptions) physicsRef.current.configure(colliderOptions);
     const physics = physicsRef.current;
+    physics.setPerformanceConfig({
+      maxColliders: colliderOptions?.maxColliders ?? perfProfileRef.current.maxColliders,
+      colliderScanMs: perfProfileRef.current.colliderScanMs,
+      occlusionSamples: perfProfileRef.current.occlusionSamples,
+    });
 
     let W = 0;
     let H = 0;
     let bandTop = 0;
     let bandHeight = 0;
+    let currentDpr = 1;
+    let lastScrollY = window.scrollY;
 
     const syncAirSize = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-      const cw = canvas.clientWidth || window.innerWidth || 1280;
-      const ch = canvas.clientHeight || window.innerHeight || 720;
+      const dpr = Math.min(window.devicePixelRatio || 1, perfProfileRef.current.dprCap);
+      currentDpr = dpr;
+      const cw = window.innerWidth || canvas.clientWidth || 1280;
+      const ch = window.innerHeight || canvas.clientHeight || 720;
       const targetW = Math.round(cw * dpr);
       const targetH = Math.round(ch * dpr);
-      if (canvas.width !== targetW || canvas.height !== targetH) {
+      if (canvas.width !== targetW || canvas.height !== targetH || W !== cw || H !== ch) {
         canvas.width = targetW;
         canvas.height = targetH;
       }
@@ -1161,22 +974,25 @@ export function AtmosphereLayer({
     };
 
     const syncSurfaceBand = (forceResize = false) => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-      const vw = canvas.clientWidth || window.innerWidth || 1280;
-      const vh = canvas.clientHeight || window.innerHeight || 720;
-      const docH = Math.max(vh, document.documentElement.scrollHeight);
+      const dpr = Math.min(window.devicePixelRatio || 1, perfProfileRef.current.dprCap);
+      const vw = W || window.innerWidth || 1280;
+      const vh = H || window.innerHeight || 720;
       const scrollY = window.scrollY;
-      const maxTop = Math.max(0, docH - vh);
+      lastScrollY = scrollY;
       const pad = 240;
 
       const outOfBand =
         scrollY < bandTop + 40 || scrollY + vh > bandTop + bandHeight - 40;
 
-      if (forceResize || outOfBand || bandHeight === 0 || bandTop > maxTop) {
-        bandTop = Math.max(0, Math.min(maxTop, scrollY - pad));
-        bandHeight = Math.min(docH - bandTop, vh + pad * 2);
-        surfaceCanvas.style.top = `${bandTop}px`;
-        surfaceCanvas.style.height = `${bandHeight}px`;
+      if (forceResize || outOfBand || bandHeight === 0) {
+        const docH = Math.max(vh, document.documentElement.scrollHeight);
+        const maxTop = Math.max(0, docH - vh);
+        if (bandTop > maxTop || forceResize || outOfBand || bandHeight === 0) {
+          bandTop = Math.max(0, Math.min(maxTop, scrollY - pad));
+          bandHeight = Math.min(docH - bandTop, vh + pad * 2);
+          surfaceCanvas.style.top = `${bandTop}px`;
+          surfaceCanvas.style.height = `${bandHeight}px`;
+        }
       }
 
       const targetSW = Math.round(vw * dpr);
@@ -1195,10 +1011,10 @@ export function AtmosphereLayer({
 
     const drawSurfaceFrame = () => {
       physics.syncElementFrost(frostPower, isDarkTheme, windAngleDeg, spectralSeed);
-      physics.syncBounds();
-      const sRect = surfaceCanvas.getBoundingClientRect();
-      sCtx.clearRect(0, 0, sRect.width || W, sRect.height || bandHeight);
-      physics.render(sCtx, isDarkTheme, sRect.left, sRect.top, 'document');
+      physics.syncBounds(false, perfProfileRef.current.boundsSyncMs);
+      const sTop = bandTop - lastScrollY;
+      sCtx.clearRect(0, 0, W, bandHeight);
+      physics.render(sCtx, isDarkTheme, 0, sTop, 'document');
     };
 
     const resize = () => {
@@ -1207,6 +1023,7 @@ export function AtmosphereLayer({
       physics.refreshColliders(W, H, true);
       drawSurfaceFrame();
     };
+    resizeFnRef.current = resize;
     resize();
     window.addEventListener('resize', resize);
 
@@ -1223,8 +1040,14 @@ export function AtmosphereLayer({
       physics.triggerBurst(e.clientX, e.clientY, 1.0);
     };
     const onScroll = () => {
+      const nextY = window.scrollY;
+      const dy = nextY - lastScrollY;
+      lastScrollY = nextY;
+      if (dy !== 0) {
+        physics.shiftBoundsByScroll(dy);
+      }
       syncSurfaceBand(false);
-      physics.refreshColliders(W, H, true);
+      physics.refreshColliders(W, H, false);
       drawSurfaceFrame();
     };
     window.addEventListener('pointermove', onPointerMove, { passive: true });
@@ -1233,7 +1056,8 @@ export function AtmosphereLayer({
     window.addEventListener('scroll', onScroll, { passive: true });
 
     const isMobile = W < 640;
-    const dScale = isMobile ? 0.65 : 1.0;
+    const initPerf = perfProfileRef.current;
+    const dScale = Math.min(1.4, (isMobile ? 0.65 : 1.0) * initPerf.particleScale);
     const effInt = Math.max(0.05, Math.min(1, intensity));
     const expCurve = Math.pow(effInt, 1.45);
     const useLiveTemps = wxOverride === 'auto' && weather.available && weather.tempF !== undefined;
@@ -1521,25 +1345,45 @@ export function AtmosphereLayer({
     let rafId = 0;
     let lastT = 0;
     let timeSec = 0;
-    let fpsEma = 60;
+    let fpsEma = Math.max(60, perfGovernorRef.current.getDisplayHz());
+    let workMsEma = 1;
     let lastTelemetryAt = 0;
+
+    // Reusable zero-allocation batch buffers for 240fps hot paths
+    const dotWhiteDim: number[] = [];
+    const dotWhiteBright: number[] = [];
+    const dotIce: number[] = [];
+    const farRainSegs: number[] = [];
+    const midRainSegs: number[] = [];
+    const nearRainSegs: number[] = [];
 
     const step = (now: number) => {
       if (document.hidden) {
         rafId = 0;
         return;
       }
-      const dt = Math.min(0.1, Math.max(0.004, (now - (lastT || now)) / 1000));
+      const perf = perfProfileRef.current;
+      const govSnap = perfGovernorRef.current.getSnapshot();
+      const targetFps = Math.max(24, perf.targetFps);
+      const rawDeltaMs = lastT ? now - lastT : 16.67;
+      if (targetFps < 200 && lastT && rawDeltaMs < 1000 / targetFps - 0.8) {
+        rafId = requestAnimationFrame(step);
+        return;
+      }
+      const dt = Math.min(0.1, Math.max(0.002, rawDeltaMs / 1000));
       lastT = now;
       timeSec += dt;
-      fpsEma = fpsEma * 0.88 + Math.min(120, 1 / Math.max(0.004, dt)) * 0.12;
+      fpsEma = fpsEma * 0.88 + Math.min(480, 1 / Math.max(0.002, dt)) * 0.12;
+      const workStart = performance.now();
+
+      const scaleDenom = Math.max(0.12, initPerf.particleScale);
+      const scaleFactor = Math.min(1, (perf.particleScale * (govSnap.setting === 'auto' ? govSnap.dynamicScale : 1)) / scaleDenom);
 
       const isDark = isDarkTheme;
-      syncAirSize();
       ctx.clearRect(0, 0, W, H);
       physics.refreshColliders(W, H, false);
       physics.syncElementFrost(frostPower, isDark, windAngleDeg, spectralSeed);
-      physics.syncBounds();
+      physics.syncBounds(false, perf.boundsSyncMs);
 
       const centerWind = windField.sample(W * 0.5, H * 0.5, timeSec, baseWindMph, power);
       const motion = getMotionRef.current();
@@ -1648,12 +1492,18 @@ export function AtmosphereLayer({
       }
 
       if (flakes.length > 0) {
-        for (let i = 0; i < flakes.length; i++) {
+        const activeFlakeCount = Math.min(flakes.length, Math.max(6, Math.round(flakes.length * scaleFactor)));
+        const invH = 1 / Math.max(1, H);
+        dotWhiteDim.length = 0;
+        dotWhiteBright.length = 0;
+        dotIce.length = 0;
+
+        for (let i = 0; i < activeFlakeCount; i++) {
           const f = flakes[i]!;
           f.phase += dt * f.swayFreq;
           f.rot += f.rotSpeed * dt;
           const curl = windField.sample(f.x, f.y, timeSec, baseWindMph, power);
-          const ablFactor = logWindProfileFactor(Math.max(0.04, 1 - f.y / Math.max(1, H)));
+          const ablFactor = sampleLogWindLut(Math.max(0.04, 1 - f.y * invH));
           const force = physics.applyAirForce(f, dt, 1.0);
           const motionSnowVx = motionActive ? motion.tiltX * 190 + motion.joltX * 280 : 0;
           const motionSnowVy = motionActive ? motion.joltY * 140 : 0;
@@ -1692,7 +1542,7 @@ export function AtmosphereLayer({
             ctx.beginPath();
             ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
             ctx.fill();
-            if (f.depth > 0.72 && twinkle > 0.78) {
+            if (f.depth > 0.72 && twinkle > 0.78 && perf.tier !== 'potato') {
               ctx.strokeStyle = `rgba(240,249,255,${(a * 0.75).toFixed(3)})`;
               ctx.lineWidth = 0.7;
               ctx.beginPath();
@@ -1702,32 +1552,82 @@ export function AtmosphereLayer({
               ctx.lineTo(f.x, f.y + f.r * 2.2);
               ctx.stroke();
             }
-          } else if (f.depth > 0.52 && atlas[f.variant]) {
+          } else if (f.depth > 0.52 && atlas[f.variant] && perf.tier !== 'potato') {
             const sz = 6 + f.depth * (6.5 + power * 1.4);
-            ctx.save();
+            const cos = Math.cos(f.rot);
+            const sin = Math.sin(f.rot);
             ctx.globalAlpha = Math.min(0.92, baseA);
-            ctx.translate(f.x, f.y);
-            ctx.rotate(f.rot);
+            ctx.setTransform(
+              currentDpr * cos,
+              currentDpr * sin,
+              -currentDpr * sin,
+              currentDpr * cos,
+              currentDpr * f.x,
+              currentDpr * f.y,
+            );
             ctx.drawImage(atlas[f.variant]!, -sz * 0.5, -sz * 0.5, sz, sz);
-            ctx.restore();
+          } else if (f.iceBlue) {
+            dotIce.push(f.x, f.y, f.r);
+          } else if (baseA > 0.52) {
+            dotWhiteBright.push(f.x, f.y, f.r);
           } else {
-            ctx.beginPath();
-            ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
-            ctx.fillStyle = f.iceBlue
-              ? `rgba(${isDark ? '186,230,253' : '125,211,252'},${baseA.toFixed(3)})`
-              : `rgba(248,250,252,${baseA.toFixed(3)})`;
-            ctx.fill();
+            dotWhiteDim.push(f.x, f.y, f.r);
           }
+        }
+        ctx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
+        ctx.globalAlpha = 1;
+
+        if (dotWhiteDim.length > 0) {
+          ctx.fillStyle = 'rgba(248,250,252,0.42)';
+          ctx.beginPath();
+          for (let j = 0; j < dotWhiteDim.length; j += 3) {
+            const x = dotWhiteDim[j]!;
+            const y = dotWhiteDim[j + 1]!;
+            const r = dotWhiteDim[j + 2]!;
+            ctx.moveTo(x + r, y);
+            ctx.arc(x, y, r, 0, Math.PI * 2);
+          }
+          ctx.fill();
+        }
+        if (dotWhiteBright.length > 0) {
+          ctx.fillStyle = 'rgba(248,250,252,0.74)';
+          ctx.beginPath();
+          for (let j = 0; j < dotWhiteBright.length; j += 3) {
+            const x = dotWhiteBright[j]!;
+            const y = dotWhiteBright[j + 1]!;
+            const r = dotWhiteBright[j + 2]!;
+            ctx.moveTo(x + r, y);
+            ctx.arc(x, y, r, 0, Math.PI * 2);
+          }
+          ctx.fill();
+        }
+        if (dotIce.length > 0) {
+          ctx.fillStyle = isDark ? 'rgba(186,230,253,0.68)' : 'rgba(125,211,252,0.68)';
+          ctx.beginPath();
+          for (let j = 0; j < dotIce.length; j += 3) {
+            const x = dotIce[j]!;
+            const y = dotIce[j + 1]!;
+            const r = dotIce[j + 2]!;
+            ctx.moveTo(x + r, y);
+            ctx.arc(x, y, r, 0, Math.PI * 2);
+          }
+          ctx.fill();
         }
       }
 
       if (drops.length > 0) {
+        const activeDropCount = Math.min(drops.length, Math.max(8, Math.round(drops.length * scaleFactor)));
+        const invH = 1 / Math.max(1, H);
         ctx.lineCap = 'round';
         const isFreezing = condition === 'freezing_rain' || condition === 'sleet';
-        for (let i = 0; i < drops.length; i++) {
+        farRainSegs.length = 0;
+        midRainSegs.length = 0;
+        nearRainSegs.length = 0;
+
+        for (let i = 0; i < activeDropCount; i++) {
           const d = drops[i]!;
           const prevY = d.y;
-          const ablFactor = logWindProfileFactor(Math.max(0.04, 1 - d.y / Math.max(1, H)));
+          const ablFactor = sampleLogWindLut(Math.max(0.04, 1 - d.y * invH));
           const curl = windField.sample(d.x, d.y, timeSec, baseWindMph, power);
           if (isSolidPellet) d.vy += 980 * dt;
           const force = physics.applyAirForce(d, dt, 0.32);
@@ -1829,21 +1729,52 @@ export function AtmosphereLayer({
             ctx.fillStyle = `rgba(224,242,254,${Math.min(0.88, d.alpha + 0.35).toFixed(3)})`;
             ctx.fill();
           } else {
-            const oblateW = 1 / Math.max(0.6, raindropAxisRatio(d.diameterMm));
             const effLen = d.len * virgaScale;
-            const effAlpha = d.alpha * virgaScale;
-            ctx.beginPath();
-            ctx.moveTo(d.x, d.y);
-            ctx.lineTo(d.x - effLen * curSkew, d.y - effLen);
-            ctx.lineWidth = (0.7 + d.depth * (0.65 + power * 0.12)) * Math.min(1.35, oblateW);
-            ctx.strokeStyle =
-              condition === 'freezing_rain'
-                ? `rgba(224,242,254,${Math.min(0.7, effAlpha + 0.14).toFixed(3)})`
-                : isDark
-                  ? `rgba(186,230,253,${effAlpha.toFixed(3)})`
-                  : `rgba(14,116,144,${(effAlpha * 0.88).toFixed(3)})`;
-            ctx.stroke();
+            if (d.depth < 0.55) {
+              farRainSegs.push(d.x, d.y, d.x - effLen * curSkew, d.y - effLen);
+            } else if (d.depth < 0.82) {
+              midRainSegs.push(d.x, d.y, d.x - effLen * curSkew, d.y - effLen);
+            } else {
+              nearRainSegs.push(d.x, d.y, d.x - effLen * curSkew, d.y - effLen);
+            }
           }
+        }
+
+        const rainRgb =
+          condition === 'freezing_rain'
+            ? '224,242,254'
+            : isDark
+              ? '186,230,253'
+              : '14,116,144';
+        if (farRainSegs.length > 0) {
+          ctx.lineWidth = 0.85;
+          ctx.strokeStyle = `rgba(${rainRgb},${(0.24 * Math.min(1, 0.55 + power * 0.14)).toFixed(3)})`;
+          ctx.beginPath();
+          for (let j = 0; j < farRainSegs.length; j += 4) {
+            ctx.moveTo(farRainSegs[j]!, farRainSegs[j + 1]!);
+            ctx.lineTo(farRainSegs[j + 2]!, farRainSegs[j + 3]!);
+          }
+          ctx.stroke();
+        }
+        if (midRainSegs.length > 0) {
+          ctx.lineWidth = 1.2;
+          ctx.strokeStyle = `rgba(${rainRgb},${(0.40 * Math.min(1, 0.55 + power * 0.14)).toFixed(3)})`;
+          ctx.beginPath();
+          for (let j = 0; j < midRainSegs.length; j += 4) {
+            ctx.moveTo(midRainSegs[j]!, midRainSegs[j + 1]!);
+            ctx.lineTo(midRainSegs[j + 2]!, midRainSegs[j + 3]!);
+          }
+          ctx.stroke();
+        }
+        if (nearRainSegs.length > 0) {
+          ctx.lineWidth = 1.65;
+          ctx.strokeStyle = `rgba(${rainRgb},${(0.58 * Math.min(1, 0.55 + power * 0.14)).toFixed(3)})`;
+          ctx.beginPath();
+          for (let j = 0; j < nearRainSegs.length; j += 4) {
+            ctx.moveTo(nearRainSegs[j]!, nearRainSegs[j + 1]!);
+            ctx.lineTo(nearRainSegs[j + 2]!, nearRainSegs[j + 3]!);
+          }
+          ctx.stroke();
         }
 
         for (let s = splashes.length - 1; s >= 0; s--) {
@@ -2110,7 +2041,7 @@ export function AtmosphereLayer({
           m.x += (m.vx + curl.vx * 0.14) * dt;
           m.y += (m.vy + curl.vy * 0.1) * dt;
           m.rot += m.rotSpeed * dt;
-          drawEphemeralMotif(ctx, m, timeSec, isDark);
+          drawEphemeralMotif(ctx, m, timeSec, isDark, perf.motifSpritePx, perf.tier !== 'potato');
         }
       }
 
@@ -2176,13 +2107,14 @@ export function AtmosphereLayer({
       }
 
       syncSurfaceBand(false);
-      physics.syncBounds();
-      const sRect = surfaceCanvas.getBoundingClientRect();
-      sCtx.clearRect(0, 0, sRect.width || W, sRect.height || bandHeight);
-      physics.render(sCtx, isDark, sRect.left, sRect.top, 'document');
+      const sTop = bandTop - lastScrollY;
+      sCtx.clearRect(0, 0, W, bandHeight);
+      physics.render(sCtx, isDark, 0, sTop, 'document');
+      physics.render(ctx, isDark, 0, 0, 'fixed');
 
-      const aRect = canvas.getBoundingClientRect();
-      physics.render(ctx, isDark, aRect.left, aRect.top, 'fixed');
+      const workMs = performance.now() - workStart;
+      workMsEma = workMsEma * 0.88 + workMs * 0.12;
+      perfGovernorRef.current.recordFrame(rawDeltaMs, workMs);
 
       if (telemetryCbRef.current && now - lastTelemetryAt >= 240) {
         lastTelemetryAt = now;
@@ -2230,6 +2162,11 @@ export function AtmosphereLayer({
           activeOptics: optLabels,
           heatIndexF: thermalRef.current.heatIndexF,
           windChillF: thermalRef.current.windChillF,
+          perfTier: govSnap.tier,
+          perfLabel: govSnap.profile.shortLabel,
+          displayHz: govSnap.displayHz,
+          frameWorkMs: Number(workMsEma.toFixed(2)),
+          dynamicScale: Number(govSnap.dynamicScale.toFixed(2)),
         });
       }
 
@@ -2252,6 +2189,7 @@ export function AtmosphereLayer({
 
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
+      resizeFnRef.current = null;
       if (ro) ro.disconnect();
       window.removeEventListener('resize', resize);
       window.removeEventListener('pointermove', onPointerMove);
@@ -2260,7 +2198,7 @@ export function AtmosphereLayer({
       window.removeEventListener('scroll', onScroll);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [enabled, condition, power, intensity, rarity, frostPower, spectralSeed, isDay, season, frost.windMph, windDirectionDeg, aerosolRegime, humidityPct, humidity.condensationIndex, humidity.vaporDensity, humidity.dewPointF, humidity.dewDepressionF, humidity.kohlerGrowthFactor, humidity.regimeLabel, humidity.rhPct, wxOverride, weather.available, weather.tempF, weather.humidity, weather.windMph, weather.cloudCover, weather.shortwaveWm2, weather.capeJKg, activeEvents, holidayDisplay, isDarkTheme, colliderOptions]);
+  }, [enabled, condition, power, intensity, rarity, frostPower, spectralSeed, isDay, season, frost.windMph, windDirectionDeg, aerosolRegime, humidityPct, humidity.condensationIndex, humidity.vaporDensity, humidity.dewPointF, humidity.dewDepressionF, humidity.kohlerGrowthFactor, humidity.regimeLabel, humidity.rhPct, wxOverride, weather.available, weather.tempF, weather.humidity, weather.windMph, weather.cloudCover, weather.shortwaveWm2, weather.capeJKg, activeEvents, holidayDisplay, isDarkTheme, colliderOptions, performanceSetting]);
 
   const showEphemeralAura = Boolean(
     enabled && activeEvents.length > 0 && (holidayDisplay === 'ephemeral' || holidayDisplay === 'both'),
@@ -2578,6 +2516,99 @@ export function AtmosphereLayer({
                 ))}
               </div>
 
+              <p className="wfx-studio-section">
+                Performance Tier ({performanceProfile.shortLabel} · {hardwareCaps.displayHz}Hz · {hardwareCaps.cores}c)
+              </p>
+              <div className="wfx-studio-grid">
+                {(['auto', ...TIER_ORDER] as PerformanceTierSetting[]).map((t) => {
+                  const lbl =
+                    t === 'auto'
+                      ? `Auto (${performanceTier})`
+                      : t === 'potato'
+                        ? 'Pi / Min'
+                        : t.charAt(0).toUpperCase() + t.slice(1);
+                  return (
+                    <button
+                      key={t}
+                      type="button"
+                      data-wfx-ignore
+                      onClick={() => setPerformanceSetting(t)}
+                      className={`wfx-studio-chip ${performanceSetting === t ? 'wfx-studio-chip--active' : ''}`}
+                    >
+                      {lbl}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <p className="wfx-studio-section">
+                Active &amp; Upcoming Holidays ({activeEvents.length} Active · {upcomingEvents.length} Soon)
+              </p>
+              {activeEvents.length > 0 && (
+                <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  <div style={{ fontSize: 10, fontWeight: 700, opacity: 0.72, textTransform: 'uppercase' }}>
+                    Active Now ({activeEvents.length})
+                  </div>
+                  {activeEvents.map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="wfx-studio-meta"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        margin: 0,
+                        padding: '3px 6px',
+                        borderRadius: 6,
+                        background: 'rgba(255,255,255,0.06)',
+                      }}
+                    >
+                      <EventEmblemSvg event={ev} />
+                      <span style={{ fontWeight: 700, color: ev.accent }}>{ev.label}</span>
+                      <span style={{ fontSize: 10, opacity: 0.7, marginLeft: 'auto' }}>{ev.dateRule}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {upcomingEvents.length > 0 && (
+                <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  <div style={{ fontSize: 10, fontWeight: 700, opacity: 0.72, textTransform: 'uppercase' }}>
+                    Upcoming / Related · {holidayContext.seasonLabel || 'Next 28 Days'}
+                  </div>
+                  {upcomingEvents.slice(0, 5).map((u) => (
+                    <div
+                      key={u.event.id}
+                      className="wfx-studio-meta"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        margin: 0,
+                        fontSize: 11,
+                      }}
+                    >
+                      <span style={{ fontWeight: 600 }}>{u.event.label}</span>
+                      {u.isRelatedToActive && (
+                        <span
+                          style={{
+                            fontSize: 9,
+                            padding: '1px 5px',
+                            borderRadius: 999,
+                            background: 'rgba(56,189,248,0.18)',
+                            color: '#7dd3fc',
+                          }}
+                        >
+                          Related
+                        </span>
+                      )}
+                      <span style={{ opacity: 0.7, marginLeft: 'auto' }}>
+                        {u.daysUntil === 1 ? '1d' : `${u.daysUntil}d`}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <p className="wfx-studio-section">Special Events (Stackable · 60 Holidays)</p>
               <div className="wfx-studio-grid" style={{ marginBottom: 4 }}>
                 {HOLIDAY_FILTER_TABS.map((tab) => (
@@ -2678,7 +2709,10 @@ export function AtmosphereLayer({
               )}
               <span>{activeEvents.length > 0 ? activeEvents.map((e) => e.shortLabel).join(' + ') : tierLabel}</span>
               <span className="wfx-badge-tier">
-                P{power} · {activeEvents.length > 0 ? tierLabel : condition.replace('_', ' ')}
+                P{power} ·{' '}
+                {activeEvents.length > 0
+                  ? `${tierLabel}${relatedEvents.length > 0 ? ` (+${relatedEvents.length} soon)` : ''}`
+                  : condition.replace('_', ' ')}
               </span>
             </button>
             <button

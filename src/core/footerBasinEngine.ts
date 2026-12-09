@@ -993,6 +993,22 @@ export class FooterBasinEngine {
     return false;
   }
 
+  /** True when the basin has no accumulated mass, no active clearing vehicle, and no transient particles. */
+  public isIdle(): boolean {
+    if (this.clearing || this.clearedGlowTimer > 0 || this.guideHighlightTimer > 0) {
+      return false;
+    }
+    if (
+      this.particles.length > 0 ||
+      this.splashes.length > 0 ||
+      this.iceStones.length > 0 ||
+      this.leaves.length > 0
+    ) {
+      return false;
+    }
+    return !this.hasAccumulatedContent();
+  }
+
   private formatDepthMeasure(px: number, inchesPerPx: number): string {
     const inches = px * inchesPerPx;
     if (inches >= 36) {

@@ -63,6 +63,7 @@ uniform vec2 u_sun_pos;
 uniform float u_rainbow;
 uniform vec2 u_mouse;
 uniform float u_mouse_power;
+uniform float u_quality;
 
 vec2 hash22(vec2 p) {
   vec3 p3 = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973));
@@ -182,6 +183,7 @@ uniform float u_power;
 uniform float u_dark;
 uniform vec2 u_mouse;
 uniform float u_mouse_power;
+uniform float u_quality;
 
 float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
 float noise(vec2 p){
@@ -193,7 +195,9 @@ float noise(vec2 p){
 float fbm(vec2 p){
   float v = 0.0;
   float a = 0.5;
+  float maxOct = mix(2.0, 4.0, clamp(u_quality, 0.0, 1.0));
   for (int i = 0; i < 4; i++) {
+    if (float(i) >= maxOct) break;
     v += a * noise(p);
     p *= 2.15;
     a *= 0.5;
@@ -234,6 +238,7 @@ uniform float u_aerosol_kind;
 uniform float u_vis_alpha;
 uniform vec2 u_mouse;
 uniform float u_mouse_power;
+uniform float u_quality;
 
 vec2 hash22(vec2 p) {
   vec3 p3 = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973));
@@ -329,6 +334,7 @@ uniform float u_mie;
 uniform float u_dark;
 uniform vec2 u_mouse;
 uniform float u_mouse_power;
+uniform float u_quality;
 
 vec2 hash22(vec2 p) {
   vec3 p3 = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973));
@@ -345,7 +351,9 @@ float noise(vec2 p){
 float fbm(vec2 p){
   float v = 0.0;
   float a = 0.5;
+  float maxOct = mix(2.0, 4.0, clamp(u_quality, 0.0, 1.0));
   for (int i = 0; i < 4; i++) {
+    if (float(i) >= maxOct) break;
     v += a * noise(p);
     p *= 2.08;
     a *= 0.5;
@@ -409,10 +417,23 @@ uniform float u_shimmer;
 uniform float u_rainbow;
 uniform float u_halo;
 uniform float u_aurora;
+uniform float u_quality;
 
 float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
 float noise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
   return mix(mix(hash(i),hash(i+vec2(1,0)),f.x), mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x), f.y); }
+float solarFbm(vec2 p){
+  float v = 0.0;
+  float a = 0.5;
+  float maxOct = mix(2.0, 4.0, clamp(u_quality, 0.0, 1.0));
+  for (int i = 0; i < 4; i++) {
+    if (float(i) >= maxOct) break;
+    v += a * noise(p);
+    p = p * 2.07 + vec2(1.7, 9.2);
+    a *= 0.5;
+  }
+  return v;
+}
 
 vec3 spectrumColor(float t) {
   vec3 c = clamp(abs(mod(t * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
@@ -422,29 +443,53 @@ vec3 spectrumColor(float t) {
 void main() {
   vec2 uv = gl_FragCoord.xy / u_res.xy;
   vec2 asp = vec2(u_res.x / max(1.0, u_res.y), 1.0);
-  vec2 src = vec2(clamp(u_sun_pos.x, 0.06, 0.94), clamp(u_sun_pos.y, 0.12, 0.96));
+  // Anchor solar core along the upper sky rim behind fixed headers so light pours down cleanly
+  vec2 src = vec2(
+    clamp(u_sun_pos.x, 0.12, 0.88),
+    mix(0.94, 1.03, clamp(0.65 - u_sun_elev / 120.0, 0.0, 1.0))
+  );
   vec2 d = (uv - src) * asp;
   float dist = length(d);
-  float ang = atan(d.y, d.x);
+  vec2 rayDir = d / max(0.0005, dist);
 
   float dayMask = smoothstep(-4.0, 8.0, u_sun_elev);
-  float rays = 0.5 + 0.5 * sin(ang * 18.0 + u_time * 0.35 + noise(vec2(ang * 4.0, u_time * 0.12)) * 2.5);
-  float falloff = smoothstep(1.35, 0.05, dist);
-  float beam = pow(rays, 2.0) * falloff * dayMask;
+  float lowSunWarmth = clamp(1.0 - u_sun_elev / 28.0, 0.0, 1.0);
+
+  // Mie forward scattering aureole + atmospheric horizon dome
+  float coreGlow = exp(-dist * 5.2);
+  float mieBloom = exp(-dist * 1.48);
+  float upperWash = smoothstep(0.28, 1.02, uv.y) * exp(-abs(uv.x - src.x) * 1.85);
+
+  // Organic asymmetric downward crepuscular shafts (no striped spokes)
+  float downMask = smoothstep(0.18, -0.28, rayDir.y);
+  float shaftMacro = solarFbm(vec2(rayDir.x * 3.8 + u_time * 0.015, rayDir.x * 1.4 - u_time * 0.009));
+  float shaftFine = solarFbm(vec2(rayDir.x * 9.5 - u_time * 0.022, dist * 0.55 + u_time * 0.012));
+  float shafts = pow(clamp(shaftMacro * 0.65 + shaftFine * 0.35, 0.0, 1.0), 2.15)
+    * exp(-dist * 1.65)
+    * downMask
+    * mix(0.45, 1.0, clamp(u_quality, 0.0, 1.0));
+
+  // Soft anamorphic optical streak along upper sky rim (enabled on high/ultra)
+  float anamorphic = smoothstep(0.55, 0.92, u_quality)
+    * exp(-abs(d.y) * 28.0)
+    * exp(-abs(d.x) * 3.6)
+    * 0.18;
 
   // Convective heat-shimmer bands (C_n^2 refractive turbulence)
   float shimmerWeight = max(u_heat, u_shimmer);
   float mirage = shimmerWeight * (0.5 + 0.5 * sin(uv.y * 48.0 - u_time * 3.6 + noise(uv * 12.0 + u_time * 0.4) * 3.2))
-    * smoothstep(0.45, 0.0, uv.y) * 0.11 * max(0.35, u_power);
+    * smoothstep(0.42, 0.0, uv.y) * 0.11 * max(0.35, u_power);
 
-  float lowSunWarmth = clamp(1.0 - u_sun_elev / 28.0, 0.0, 1.0);
-  vec3 col = mix(vec3(1.0, 0.91, 0.68), vec3(1.0, 0.56, 0.24), max(u_heat * 0.65, lowSunWarmth * 0.55));
-  float a = clamp(beam * (0.02 + u_power * 0.09) + mirage * 0.9, 0.0, 0.28);
+  vec3 coreCol = vec3(1.0, 0.96, 0.84);
+  vec3 warmCol = mix(vec3(1.0, 0.88, 0.62), vec3(1.0, 0.54, 0.24), max(u_heat * 0.65, lowSunWarmth * 0.58));
+  float solarEnergy = (coreGlow * 0.42 + mieBloom * 0.34 + upperWash * 0.16 + shafts * 0.34 + anamorphic) * dayMask;
+  float a = clamp(solarEnergy * (0.045 + u_power * 0.11) + mirage * 0.9, 0.0, 0.28);
+  vec3 col = mix(warmCol, coreCol, clamp(coreGlow * 0.85, 0.0, 1.0));
   vec3 premul = col * a;
 
   // 42-deg primary + 51-deg secondary rainbow arcs
   if (u_rainbow > 0.04) {
-    vec2 antiSun = vec2(1.0 - src.x, max(0.08, 0.35 - (src.y - 0.5) * 0.35));
+    vec2 antiSun = vec2(1.0 - src.x, max(0.10, 0.34 - (src.y - 0.5) * 0.25));
     float rDist = length((uv - antiSun) * asp);
     float band1 = exp(-pow((rDist - 0.56) / 0.05, 2.0));
     float band2 = exp(-pow((rDist - 0.70) / 0.038, 2.0)) * 0.42;
@@ -501,6 +546,7 @@ export function AtmosphereWebGL() {
     opticsOverride,
     thermal,
     visibilityKm,
+    performanceProfile,
   } = useAtmosphere();
   const isDark = useIsDark();
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -512,17 +558,21 @@ export function AtmosphereWebGL() {
     optics.auroraStrength >= 0.08;
   const forceSolarOptics =
     opticsOverride === 'rainbow' || opticsOverride === 'halo' || opticsOverride === 'aurora';
-  const shaderKind = enabled
-    ? resolveShaderKind(
-        condition,
-        frost.level,
-        isDay,
-        humidity.condensationIndex,
-        aerosolRegime,
-        hasOptics,
-        forceSolarOptics,
-      )
-    : 'none';
+  const shaderKind =
+    enabled && performanceProfile.webglEnabled
+      ? resolveShaderKind(
+          condition,
+          frost.level,
+          isDay,
+          humidity.condensationIndex,
+          aerosolRegime,
+          hasOptics,
+          forceSolarOptics,
+        )
+      : 'none';
+
+  const perfProfileRef = useRef(performanceProfile);
+  const resizeRef = useRef<(() => void) | null>(null);
 
   const intensityRef = useRef(intensity);
   const conditionRef = useRef(condition);
@@ -563,6 +613,12 @@ export function AtmosphereWebGL() {
             ? 1
             : 0;
     visAlphaRef.current = Math.max(0, Math.min(0.85, 1 - Math.exp(-0.22 / Math.max(0.08, visibilityKm))));
+    const prevScale = perfProfileRef.current.webglScale;
+    const prevDpr = perfProfileRef.current.dprCap;
+    perfProfileRef.current = performanceProfile;
+    if (prevScale !== performanceProfile.webglScale || prevDpr !== performanceProfile.dprCap) {
+      resizeRef.current?.();
+    }
   }, [
     intensity,
     condition,
@@ -580,6 +636,7 @@ export function AtmosphereWebGL() {
     optics.auroraStrength,
     aerosolRegime,
     visibilityKm,
+    performanceProfile,
   ]);
 
   useEffect(() => {
@@ -658,6 +715,7 @@ export function AtmosphereWebGL() {
       visAlpha: gl.getUniformLocation(prog, 'u_vis_alpha'),
       mouse: gl.getUniformLocation(prog, 'u_mouse'),
       mousePower: gl.getUniformLocation(prog, 'u_mouse_power'),
+      quality: gl.getUniformLocation(prog, 'u_quality'),
     };
 
     const mouseState = { x: -1, y: -1, power: 0, lastAt: 0 };
@@ -675,9 +733,10 @@ export function AtmosphereWebGL() {
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerleave', onPointerLeave, { passive: true });
 
-    const scale = 0.55;
     const resize = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5) * scale;
+      const prof = perfProfileRef.current;
+      const scale = prof.webglScale > 0 ? prof.webglScale : 0.55;
+      const dpr = Math.min(window.devicePixelRatio || 1, prof.dprCap) * scale;
       const w = Math.max(1, Math.floor((window.innerWidth || 1280) * dpr));
       const h = Math.max(1, Math.floor((window.innerHeight || 720) * dpr));
       if (cv.width !== w || cv.height !== h) {
@@ -686,11 +745,11 @@ export function AtmosphereWebGL() {
         gl.viewport(0, 0, w, h);
       }
     };
+    resizeRef.current = resize;
     resize();
     window.addEventListener('resize', resize);
 
     const renderFrame = (t: number) => {
-      resize();
       const cond = conditionRef.current;
       const pNorm = 0.06 + Math.pow(Math.max(0, Math.min(1, intensityRef.current)), 1.05) * 1.19;
       const dark = darkRef.current ? 1 : 0;
@@ -725,6 +784,7 @@ export function AtmosphereWebGL() {
       }
       if (U.mouse) gl.uniform2f(U.mouse, mouseState.x, mouseState.y);
       if (U.mousePower) gl.uniform1f(U.mousePower, mouseState.power);
+      if (U.quality) gl.uniform1f(U.quality, perfProfileRef.current.webglQuality);
 
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     };
@@ -745,11 +805,12 @@ export function AtmosphereWebGL() {
     let raf = 0;
     let last = performance.now();
     let t = 0;
-    const minDelta = 1000 / 30;
 
     const loop = (now: number) => {
       raf = requestAnimationFrame(loop);
-      if (document.hidden || now - last < minDelta) return;
+      const targetFps = Math.max(20, perfProfileRef.current.webglFps || 60);
+      const minDelta = 1000 / targetFps;
+      if (document.hidden || (targetFps < 200 && now - last < minDelta)) return;
       const dt = Math.min(now - last, 50);
       last = now;
       t += dt * 0.001;
@@ -759,6 +820,7 @@ export function AtmosphereWebGL() {
 
     return () => {
       cancelAnimationFrame(raf);
+      resizeRef.current = null;
       window.removeEventListener('resize', resize);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerleave', onPointerLeave);

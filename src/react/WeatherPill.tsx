@@ -459,9 +459,15 @@ function ForecastScreen({
   onClose: () => void;
 }) {
   const [tab, setTab] = useState<'forecast' | 'radar'>('forecast');
+  const atm = useOptionalAtmosphere();
   const palette = getScreenPalette(variant);
   const c = wx.current;
   const cur = describeWmoCode(c.code, c.isDay);
+  const showHolidayStrip = Boolean(
+    atm &&
+      atm.holidayDisplay !== 'off' &&
+      (atm.activeEvents.length > 0 || atm.upcomingEvents.length > 0),
+  );
 
   return (
     <div
@@ -589,6 +595,75 @@ function ForecastScreen({
               </div>
             </div>
           </div>
+
+          {showHolidayStrip && atm && (
+            <div
+              className="wfx-wp-holidays"
+              style={{
+                padding: '7px 12px',
+                borderBottom: `1px dotted ${palette.headerBorder}55`,
+                background: 'rgba(0,0,0,0.22)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+              }}
+            >
+              {atm.activeEvents.length > 0 && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 5, fontSize: 11 }}>
+                  <span
+                    style={{
+                      fontSize: 9,
+                      fontWeight: 900,
+                      letterSpacing: '0.08em',
+                      textTransform: 'uppercase',
+                      color: palette.accent,
+                      border: `1px solid ${palette.accent}66`,
+                      borderRadius: 4,
+                      padding: '1px 5px',
+                    }}
+                  >
+                    {atm.activeEvents.length > 1 ? `${atm.activeEvents.length} Active` : 'Active'}
+                  </span>
+                  {atm.activeEvents.map((ev) => (
+                    <span
+                      key={ev.id}
+                      style={{
+                        fontWeight: 800,
+                        color: ev.accent,
+                        background: 'rgba(255,255,255,0.06)',
+                        borderRadius: 4,
+                        padding: '1px 6px',
+                      }}
+                    >
+                      {ev.label}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {atm.upcomingEvents.length > 0 && (
+                <div
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    gap: '3px 8px',
+                    fontSize: 10.5,
+                    color: palette.accent2,
+                  }}
+                >
+                  <span style={{ fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.05em', opacity: 0.85 }}>
+                    {atm.relatedEvents.length > 0 ? 'Related / Soon:' : 'Upcoming:'}
+                  </span>
+                  {atm.upcomingEvents.slice(0, 4).map((u) => (
+                    <span key={u.event.id} style={{ whiteSpace: 'nowrap' }}>
+                      <strong style={{ color: '#fff', fontWeight: 700 }}>{u.event.shortLabel}</strong>{' '}
+                      <span style={{ opacity: 0.8 }}>{u.daysUntil === 1 ? '1d' : `${u.daysUntil}d`}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="wfx-wp-days">
             {wx.daily.map((d, i) => {

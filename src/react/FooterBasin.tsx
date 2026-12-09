@@ -96,6 +96,7 @@ export function FooterBasin({
     getDeviceMotion,
     deviceMotionPermission,
     requestDeviceMotionPermission,
+    performanceProfile,
     demoMode,
     commercialLicenseKey,
   } = useAtmosphere();
@@ -105,6 +106,8 @@ export function FooterBasin({
   const darkRef = useRef(isDark);
   const brandRef = useRef(brand);
   const getMotionRef = useRef(getDeviceMotion);
+  const perfProfileRef = useRef(performanceProfile);
+  const wakeRef = useRef<(() => void) | null>(null);
   const isDemo = Boolean(demo ?? showDemoFills ?? demoMode);
   const activeLevel: BasinFillLevel = fillLevel ?? basinLevel ?? defaultFillLevel ?? 'low';
   const preset = getBasinFillPreset(activeLevel);
@@ -138,6 +141,14 @@ export function FooterBasin({
   }, [getDeviceMotion]);
 
   useEffect(() => {
+    const prevDpr = perfProfileRef.current.dprCap;
+    perfProfileRef.current = performanceProfile;
+    if (prevDpr !== performanceProfile.dprCap) {
+      wakeRef.current?.();
+    }
+  }, [performanceProfile]);
+
+  useEffect(() => {
     brandRef.current = brand;
     if (engineRef.current && brand) {
       engineRef.current.setBrand(brand);
@@ -159,10 +170,17 @@ export function FooterBasin({
       setHud(next);
       notifyBasinHud(next);
     });
-    registerBasinSink((evt) => engine.receiveDeposit(evt));
+    registerBasinSink((evt) => {
+      engine.receiveDeposit(evt);
+      wakeLoop();
+    });
+
+    let rafId = 0;
+    let lastT = 0;
+    let idleFrames = 0;
 
     const syncSize = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      const dpr = Math.min(window.devicePixelRatio || 1, perfProfileRef.current.dprCap);
       const rect = canvas.getBoundingClientRect();
       const w = Math.max(120, Math.round(rect.width || document.documentElement.clientWidth || 1200));
       const h = Math.max(100, Math.round(rect.height || height));
@@ -175,12 +193,58 @@ export function FooterBasin({
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       engine.resize(w, h);
     };
+
+    const step = (now: number) => {
+      if (document.hidden) {
+        rafId = 0;
+        return;
+      }
+      const targetFps = Math.max(15, perfProfileRef.current.basinFps || 60);
+      const rawDelta = lastT ? now - lastT : 16.67;
+      if (targetFps < 200 && lastT && rawDelta < 1000 / targetFps - 0.8) {
+        rafId = requestAnimationFrame(step);
+        return;
+      }
+      const dt = Math.min(0.08, Math.max(0.002, rawDelta / 1000));
+      lastT = now;
+      engine.setDeviceMotion(getMotionRef.current());
+      engine.step(dt);
+      engine.render(ctx, darkRef.current);
+
+      if (engine.isIdle()) {
+        idleFrames += 1;
+        if (idleFrames >= 12) {
+          rafId = 0;
+          return;
+        }
+      } else {
+        idleFrames = 0;
+      }
+      rafId = requestAnimationFrame(step);
+    };
+
+    const wakeLoop = () => {
+      idleFrames = 0;
+      if (!document.hidden && !rafId) {
+        lastT = 0;
+        rafId = requestAnimationFrame(step);
+      }
+    };
+    wakeRef.current = wakeLoop;
+
     syncSize();
-    window.addEventListener('resize', syncSize);
+    const onResize = () => {
+      syncSize();
+      wakeLoop();
+    };
+    window.addEventListener('resize', onResize);
 
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(() => syncSize());
+      ro = new ResizeObserver(() => {
+        syncSize();
+        wakeLoop();
+      });
       ro.observe(canvas);
     }
 
@@ -196,6 +260,7 @@ export function FooterBasin({
       const y = e.clientY - rect.top;
       if (x >= 0 && x <= rect.width && y >= 0 && y <= rect.height + 16) {
         engine.onPointerMove(x, y);
+        wakeLoop();
       } else {
         engine.onPointerLeave();
       }
@@ -212,27 +277,13 @@ export function FooterBasin({
         e.clientY <= rect.bottom
       ) {
         engine.onPointerDown(e.clientX - rect.left, e.clientY - rect.top);
+        wakeLoop();
       }
     };
     const onLeave = () => engine.onPointerLeave();
     window.addEventListener('pointermove', onMove, { passive: true });
     window.addEventListener('pointerdown', onDown, { passive: true });
     window.addEventListener('pointerleave', onLeave, { passive: true });
-
-    let rafId = 0;
-    let lastT = 0;
-    const step = (now: number) => {
-      if (document.hidden) {
-        rafId = 0;
-        return;
-      }
-      const dt = Math.min(0.08, Math.max(0.004, (now - (lastT || now)) / 1000));
-      lastT = now;
-      engine.setDeviceMotion(getMotionRef.current());
-      engine.step(dt);
-      engine.render(ctx, darkRef.current);
-      rafId = requestAnimationFrame(step);
-    };
 
     const onVis = () => {
       if (document.hidden && rafId) {
@@ -250,6 +301,7 @@ export function FooterBasin({
       registerBasinSink(null);
       registerBasinEngine(null);
       notifyBasinHud(null);
+      wakeRef.current = null;
       if ((globalThis as Record<string, unknown>)['__WFX_BASIN_ENGINE__'] === engine) {
         delete (globalThis as Record<string, unknown>)['__WFX_BASIN_ENGINE__'];
       }
@@ -258,7 +310,7 @@ export function FooterBasin({
       }
       if (rafId) cancelAnimationFrame(rafId);
       if (ro) ro.disconnect();
-      window.removeEventListener('resize', syncSize);
+      window.removeEventListener('resize', onResize);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerdown', onDown);
       window.removeEventListener('pointerleave', onLeave);
@@ -282,11 +334,13 @@ export function FooterBasin({
     if (!engine) return;
     engine.setShowLevelGuide(showLevelGuide ?? isDemo);
     engine.setFillLevel(activeLevel, effectiveTargetPx);
+    wakeRef.current?.();
   }, [activeLevel, effectiveTargetPx, showLevelGuide, isDemo]);
 
   useEffect(() => {
     const wind = frost.windMph || weather.windMph || 6;
     engineRef.current?.setWeather(enabled, condition, power, season, wind, effectiveTempF, humidityPct);
+    wakeRef.current?.();
   }, [enabled, condition, power, season, frost.windMph, weather.windMph, effectiveTempF, humidityPct]);
 
   useEffect(() => {
@@ -326,6 +380,7 @@ export function FooterBasin({
 
   const handleClear = () => {
     ensureMotionGesture();
+    wakeRef.current?.();
     const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
     if (reduce) {
       engineRef.current?.clearInstantReducedMotion();
