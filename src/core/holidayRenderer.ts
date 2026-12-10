@@ -1,4 +1,129 @@
-import type { HolidayMotifKind } from './holidayDataset';
+import type { HolidayMotifKind, SpecialEventId } from './holidayDataset';
+import { WFX_VERSION } from './brandMark';
+
+export const DEFAULT_LOCAL_HOLIDAY_ASSET_BASE_URL = '/weather-fx-runtime/holidays';
+export const DEFAULT_CDN_HOLIDAY_ASSET_BASE_URL =
+  'https://cdn.jsdelivr.net/gh/sworrl/weather-fx@main/assets/holidays';
+
+/** Number of locally streamed / CDN-backed photorealistic WebP variants per holiday. */
+export const HOLIDAY_PHOTO_SPRITE_COUNTS: Partial<Record<SpecialEventId, number>> = {
+  hanukkah: 10,
+  christmas: 10,
+  christmas_eve: 10,
+  winter_solstice: 10,
+  kwanzaa: 10,
+  new_years_eve: 10,
+  newyear: 10,
+  halloween: 10,
+  thanksgiving: 10,
+  valentine: 10,
+  july4: 10,
+  diwali: 10,
+  lunar: 10,
+  easter: 10,
+  stpatricks: 10,
+};
+
+let activeHolidayAssetBaseUrl = DEFAULT_LOCAL_HOLIDAY_ASSET_BASE_URL;
+
+interface PhotoSpriteEntry {
+  status: 'loading' | 'loaded' | 'error';
+  img: HTMLImageElement | null;
+  triedFallbackCdn: boolean;
+}
+
+const PHOTO_SPRITE_CACHE = new Map<string, PhotoSpriteEntry>();
+
+export function setHolidayAssetBaseUrl(url: string): void {
+  const clean = String(url || '').trim().replace(/\/+$/, '');
+  activeHolidayAssetBaseUrl = clean || DEFAULT_LOCAL_HOLIDAY_ASSET_BASE_URL;
+  PHOTO_SPRITE_CACHE.clear();
+}
+
+export function getHolidayAssetBaseUrl(): string {
+  return activeHolidayAssetBaseUrl;
+}
+
+export function getHolidayPhotoSpriteCount(eventId?: SpecialEventId): number {
+  if (!eventId) return 0;
+  return HOLIDAY_PHOTO_SPRITE_COUNTS[eventId] ?? 0;
+}
+
+export function getHolidayPhotoSpriteUrl(
+  eventId: SpecialEventId,
+  variantIndex: number,
+  useFallbackCdn = false,
+): string | null {
+  const count = getHolidayPhotoSpriteCount(eventId);
+  if (count <= 0) return null;
+  const idx = (((Math.floor(variantIndex) % count) + count) % count) + 1;
+  const padded = String(idx).padStart(2, '0');
+  const base = (useFallbackCdn ? DEFAULT_CDN_HOLIDAY_ASSET_BASE_URL : activeHolidayAssetBaseUrl).replace(/\/+$/, '');
+  return `${base}/${eventId}/${padded}.webp?v=${encodeURIComponent(WFX_VERSION)}`;
+}
+
+export function clearHolidayPhotoSpriteCache(): void {
+  PHOTO_SPRITE_CACHE.clear();
+}
+
+function resolvePhotoSpriteImage(
+  eventId: SpecialEventId,
+  variantIndex: number,
+): HTMLImageElement | null {
+  if (typeof Image === 'undefined') return null;
+  const count = getHolidayPhotoSpriteCount(eventId);
+  if (count <= 0) return null;
+  const slot = ((Math.floor(variantIndex) % count) + count) % count;
+  const key = `${eventId}:${slot}:${activeHolidayAssetBaseUrl}`;
+
+  let entry = PHOTO_SPRITE_CACHE.get(key);
+  if (entry) {
+    if (entry.status === 'loaded' && entry.img && entry.img.complete && entry.img.naturalWidth > 0) {
+      return entry.img;
+    }
+    return null;
+  }
+
+  const localUrl = getHolidayPhotoSpriteUrl(eventId, slot, false);
+  if (!localUrl) return null;
+
+  entry = {
+    status: 'loading',
+    img: null,
+    triedFallbackCdn: activeHolidayAssetBaseUrl.startsWith(DEFAULT_CDN_HOLIDAY_ASSET_BASE_URL),
+  };
+  PHOTO_SPRITE_CACHE.set(key, entry);
+
+  const loadIntoEntry = (url: string, isExternal: boolean): void => {
+    const img = new Image();
+    if (isExternal) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.decoding = 'async';
+    img.onload = () => {
+      if (PHOTO_SPRITE_CACHE.get(key) !== entry) return;
+      entry.img = img;
+      entry.status = img.naturalWidth > 0 ? 'loaded' : 'error';
+    };
+    img.onerror = () => {
+      if (PHOTO_SPRITE_CACHE.get(key) !== entry) return;
+      if (!entry.triedFallbackCdn) {
+        entry.triedFallbackCdn = true;
+        const cdnUrl = getHolidayPhotoSpriteUrl(eventId, slot, true);
+        if (cdnUrl) {
+          loadIntoEntry(cdnUrl, true);
+          return;
+        }
+      }
+      entry.status = 'error';
+      entry.img = null;
+    };
+    img.src = url;
+  };
+
+  loadIntoEntry(localUrl, /^https?:\/\//i.test(localUrl));
+  return null;
+}
 
 export interface FlameAnchor {
   nx: number;
@@ -14,6 +139,8 @@ export interface CachedHolidaySprite {
 }
 
 export interface DrawHolidayMotifOptions {
+  eventId?: SpecialEventId | undefined;
+  variantIndex?: number | undefined;
   motif: HolidayMotifKind;
   x: number;
   y: number;
@@ -1143,6 +1270,8 @@ export function drawPhotorealisticHolidayMotif(
   opts: DrawHolidayMotifOptions,
 ): void {
   const {
+    eventId,
+    variantIndex = 0,
     motif,
     x,
     y,
@@ -1157,6 +1286,25 @@ export function drawPhotorealisticHolidayMotif(
     highDetail = true,
   } = opts;
   if (alpha <= 0.01 || size <= 1) return;
+
+  const photoImg = eventId ? resolvePhotoSpriteImage(eventId, variantIndex) : null;
+  if (photoImg) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+    ctx.translate(x, y);
+    if (rotation !== 0) {
+      ctx.rotate(rotation);
+    }
+    const drawDim = size * 2.55;
+    if (highDetail) {
+      ctx.shadowColor = dark ? 'rgba(2, 6, 23, 0.55)' : 'rgba(15, 23, 42, 0.24)';
+      ctx.shadowBlur = Math.max(4, drawDim * 0.14);
+      ctx.shadowOffsetY = Math.max(1.5, drawDim * 0.04);
+    }
+    ctx.drawImage(photoImg, -drawDim * 0.5, -drawDim * 0.5, drawDim, drawDim);
+    ctx.restore();
+    return;
+  }
 
   const sprite = getHolidayMotifSprite(motif, night, spritePx, dark);
   ctx.save();

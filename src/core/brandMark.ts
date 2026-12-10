@@ -3,7 +3,7 @@
 import { detectAttributionDarkMode, registerFtAttribution } from './attributionRegistry';
 
 export const WFX_BRAND_NAME = 'Weather-FX';
-export const WFX_VERSION = '1.12.1';
+export const WFX_VERSION = '1.13.0';
 export const WFX_BRAND_ADDENDUM = 'by Falcon Technix';
 export const WFX_BRAND_FULL = 'Weather-FX by Falcon Technix';
 export const WFX_BRAND_URL = 'https://falcontechnix.com/#weather-fx';

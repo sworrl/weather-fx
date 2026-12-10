@@ -52,6 +52,7 @@ function writeAtomic(filePath, content) {
 
 function writeServedManifest(outDir, st, policy) {
   const sha = st.activeSha;
+  const holidaysReady = existsSync(join(outDir, 'holidays'));
   const manifest = {
     active: Boolean(sha),
     version: st.activeVersion || '0.0.0',
@@ -62,10 +63,12 @@ function writeServedManifest(outDir, st, policy) {
     assets: {
       js: sha ? `/weather-fx-runtime/${sha}/weather-fx-runtime.js` : '',
       css: sha ? `/weather-fx-runtime/${sha}/weather-fx-runtime.css` : '',
+      ...(holidaysReady ? { holidays: '/weather-fx-runtime/holidays' } : {}),
     },
     sha256: {
       js: st.activeJsSha256 || '',
       css: st.activeCssSha256 || '',
+      ...(st.activeHolidaysSha256 ? { holidays: st.activeHolidaysSha256 } : {}),
     },
     ...(sha
       ? {
@@ -73,8 +76,44 @@ function writeServedManifest(outDir, st, policy) {
           cssUrl: `/weather-fx-runtime/${sha}/weather-fx-runtime.css`,
         }
       : {}),
+    ...(holidaysReady ? { holidaysUrl: '/weather-fx-runtime/holidays' } : {}),
   };
   writeAtomic(join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+}
+
+async function syncHolidayAssets(outDir, manifest, assetMap, dlHeaders, policy, currentSha) {
+  const holAsset = assetMap?.['weather-fx-holidays.tar.gz'];
+  if (!holAsset || !manifest.assets?.holidays) return { synced: false, sha256: currentSha || '' };
+  const wantSha = String(manifest.sha256?.holidays || '').toLowerCase();
+  const holidaysDir = join(outDir, 'holidays');
+  if (wantSha && currentSha && wantSha === currentSha.toLowerCase() && existsSync(holidaysDir)) {
+    return { synced: false, sha256: currentSha };
+  }
+  const holRes = await fetch(holAsset.url || holAsset.browser_download_url, { headers: dlHeaders });
+  if (!holRes.ok) return { synced: false, sha256: currentSha || '' };
+  const holBuf = Buffer.from(await holRes.arrayBuffer());
+  if (holBuf.length < 128) return { synced: false, sha256: currentSha || '' };
+  const gotSha = sha256Hex(holBuf);
+  if (policy.requireVerifiedChecksum && wantSha && gotSha.toLowerCase() !== wantSha) {
+    throw new Error('Holiday sprites SHA-256 checksum mismatch.');
+  }
+  const ts = Date.now();
+  const stageDir = join(outDir, `.staging-holidays-${ts}`);
+  const tgzPath = join(stageDir, 'holidays.tar.gz');
+  mkdirSync(stageDir, { recursive: true });
+  try {
+    writeFileSync(tgzPath, holBuf);
+    execSync(`tar -xzf "${tgzPath}" -C "${stageDir}"`, { stdio: 'ignore' });
+    const extracted = join(stageDir, 'holidays');
+    if (existsSync(extracted)) {
+      if (existsSync(holidaysDir)) rmSync(holidaysDir, { recursive: true, force: true });
+      renameSync(extracted, holidaysDir);
+      return { synced: true, sha256: gotSha };
+    }
+  } finally {
+    if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
+  }
+  return { synced: false, sha256: currentSha || '' };
 }
 
 function pruneStaticReleases(outDir, keepA, keepB, maxKeep = 5) {
@@ -130,6 +169,7 @@ if (args.outDir) {
         activeVersion: '',
         activeJsSha256: '',
         activeCssSha256: '',
+        activeHolidaysSha256: '',
         previousSha: '',
         previousVersion: '',
         previousJsSha256: '',
@@ -181,6 +221,13 @@ if (args.outDir) {
       assetMap = {
         'weather-fx-runtime.js': { url: new URL(manifest.assets?.js || 'weather-fx-runtime.js', base).toString() },
         'weather-fx-runtime.css': { url: new URL(manifest.assets?.css || 'weather-fx-runtime.css', base).toString() },
+        ...(manifest.assets?.holidays
+          ? {
+              'weather-fx-holidays.tar.gz': {
+                url: new URL(manifest.assets.holidays, base).toString(),
+              },
+            }
+          : {}),
       };
     }
   } else {
@@ -249,6 +296,14 @@ if (args.outDir) {
   const decision = evaluateUpdateDecision(policy, installed, remote, new Date());
   const out = { policy, installed, remote, decision, applied: false };
 
+  const dlHeaders = directUrl ? {} : { ...baseHeaders, Accept: 'application/octet-stream' };
+  const holidayWantSha = String(manifest.sha256?.holidays || '').toLowerCase();
+  const holidayOutOfDate = Boolean(
+    manifest.assets?.holidays &&
+      ((holidayWantSha && holidayWantSha !== String(state.activeHolidaysSha256 || '').toLowerCase()) ||
+        !existsSync(join(outDir, 'holidays'))),
+  );
+
   if (args.apply && decision.shouldApply) {
     const jsAsset = assetMap?.['weather-fx-runtime.js'];
     const cssAsset = assetMap?.['weather-fx-runtime.css'];
@@ -256,7 +311,6 @@ if (args.outDir) {
       console.error('Release is missing weather-fx-runtime.js or .css');
       process.exit(2);
     }
-    const dlHeaders = directUrl ? {} : { ...baseHeaders, Accept: 'application/octet-stream' };
     const [jsRes, cssRes] = await Promise.all([
       fetch(jsAsset.url || jsAsset.browser_download_url, { headers: dlHeaders }),
       fetch(cssAsset.url || cssAsset.browser_download_url, { headers: dlHeaders }),
@@ -297,11 +351,14 @@ if (args.outDir) {
     if (existsSync(targetDir)) rmSync(targetDir, { recursive: true, force: true });
     renameSync(stageDir, targetDir);
 
+    const holSync = await syncHolidayAssets(outDir, manifest, assetMap, dlHeaders, policy, state.activeHolidaysSha256);
+
     const next = {
       activeSha: shaKey,
       activeVersion: manifest.version,
       activeJsSha256: gotJs,
       activeCssSha256: gotCss,
+      activeHolidaysSha256: holSync.sha256 || state.activeHolidaysSha256 || '',
       previousSha: state.activeSha && state.activeSha !== shaKey ? state.activeSha : state.previousSha,
       previousVersion: state.activeSha && state.activeSha !== shaKey ? state.activeVersion : state.previousVersion,
       previousJsSha256: state.activeSha && state.activeSha !== shaKey ? state.activeJsSha256 : state.previousJsSha256,
@@ -313,6 +370,22 @@ if (args.outDir) {
     writeAtomic(statePath, JSON.stringify(next, null, 2) + '\n');
     pruneStaticReleases(outDir, next.activeSha, next.previousSha, 5);
     out.applied = true;
+    out.holidaysSynced = holSync.synced;
+  } else if (args.apply && holidayOutOfDate) {
+    const holSync = await syncHolidayAssets(outDir, manifest, assetMap, dlHeaders, policy, state.activeHolidaysSha256);
+    if (holSync.synced) {
+      const next = {
+        ...state,
+        activeHolidaysSha256: holSync.sha256,
+        etag: nextEtag || state.etag,
+        lastUpdateAt: Math.floor(Date.now() / 1000),
+      };
+      writeServedManifest(outDir, next, policy);
+      writeAtomic(statePath, JSON.stringify(next, null, 2) + '\n');
+      out.holidaysSynced = true;
+    } else if (nextEtag && nextEtag !== state.etag) {
+      writeAtomic(statePath, JSON.stringify({ ...state, etag: nextEtag }, null, 2) + '\n');
+    }
   } else if (nextEtag && nextEtag !== state.etag) {
     writeAtomic(statePath, JSON.stringify({ ...state, etag: nextEtag }, null, 2) + '\n');
   }

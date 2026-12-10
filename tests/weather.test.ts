@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -118,6 +118,13 @@ import {
   buildSyntheticGlyphProfile,
   isWordartCandidate,
   sampleBottomAttachX,
+  HOLIDAY_PHOTO_SPRITE_COUNTS,
+  DEFAULT_LOCAL_HOLIDAY_ASSET_BASE_URL,
+  DEFAULT_CDN_HOLIDAY_ASSET_BASE_URL,
+  getHolidayAssetBaseUrl,
+  setHolidayAssetBaseUrl,
+  getHolidayPhotoSpriteCount,
+  getHolidayPhotoSpriteUrl,
   detectSolidOuterRingSpreadPx,
   extractPolarRingSignature,
   estimateRingAngleDeltaRad,
@@ -2682,5 +2689,40 @@ describe('v1.12.0 cross-platform IMU signs and weather-driven slip/grip tribolog
       engine.step(0.016, 'snow', 2, 'winter', 2, [], { tempF: 18, humidity: 55 });
     }
     assert.ok(engine.sloughChunks.length > 0, `expected thin 4px ledge snow tilted 45 deg at 60fps to shed visible sloughChunks, got ${engine.sloughChunks.length}`);
+  });
+});
+
+describe('v1.13.0 photorealistic holiday sprite pack & local-first streaming', () => {
+  it('ships 15 Wave 1 holidays with 10 transparent 256x256 WebPs each (150 sprites) on disk', () => {
+    const entries = Object.entries(HOLIDAY_PHOTO_SPRITE_COUNTS);
+    assert.equal(entries.length, 15);
+    let total = 0;
+    for (const [id, count] of entries) {
+      assert.equal(count, 10, `${id} should declare 10 photoreal sprite variants`);
+      assert.equal(getHolidayPhotoSpriteCount(id as keyof typeof HOLIDAY_PHOTO_SPRITE_COUNTS), 10);
+      for (let i = 1; i <= 10; i++) {
+        const padded = String(i).padStart(2, '0');
+        const fp = resolve(import.meta.dirname, '..', 'assets', 'holidays', id, `${padded}.webp`);
+        assert.equal(existsSync(fp), true, `missing holiday sprite ${id}/${padded}.webp`);
+        assert.ok(statSync(fp).size > 1024, `holiday sprite ${id}/${padded}.webp unexpectedly small`);
+        total++;
+      }
+    }
+    assert.equal(total, 150);
+  });
+
+  it('resolves local-first holiday sprite URLs with CDN fallback and setHolidayAssetBaseUrl override', () => {
+    assert.equal(getHolidayAssetBaseUrl(), DEFAULT_LOCAL_HOLIDAY_ASSET_BASE_URL);
+    const localUrl = getHolidayPhotoSpriteUrl('hanukkah', 0);
+    assert.ok(localUrl?.startsWith(`${DEFAULT_LOCAL_HOLIDAY_ASSET_BASE_URL}/hanukkah/01.webp`));
+    const cdnUrl = getHolidayPhotoSpriteUrl('hanukkah', 9, true);
+    assert.ok(cdnUrl?.startsWith(`${DEFAULT_CDN_HOLIDAY_ASSET_BASE_URL}/hanukkah/10.webp`));
+
+    setHolidayAssetBaseUrl('https://assets.example.com/wfx-holidays/');
+    assert.equal(getHolidayAssetBaseUrl(), 'https://assets.example.com/wfx-holidays');
+    assert.ok(getHolidayPhotoSpriteUrl('christmas', 4)?.startsWith('https://assets.example.com/wfx-holidays/christmas/05.webp'));
+
+    setHolidayAssetBaseUrl('');
+    assert.equal(getHolidayAssetBaseUrl(), DEFAULT_LOCAL_HOLIDAY_ASSET_BASE_URL);
   });
 });

@@ -6,7 +6,9 @@
 package weatherfx
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -65,21 +67,24 @@ type Manifest struct {
 	BuiltAt    string `json:"builtAt"`
 	Prerelease bool   `json:"prerelease"`
 	Assets     struct {
-		JS  string `json:"js"`
-		CSS string `json:"css"`
+		JS       string `json:"js"`
+		CSS      string `json:"css"`
+		Holidays string `json:"holidays,omitempty"`
 	} `json:"assets"`
 	SHA256 struct {
-		JS  string `json:"js"`
-		CSS string `json:"css"`
+		JS       string `json:"js"`
+		CSS      string `json:"css"`
+		Holidays string `json:"holidays,omitempty"`
 	} `json:"sha256"`
 }
 
 type State struct {
-	Policy            Policy   `json:"policy"`
-	ActiveVersion     string   `json:"activeVersion"`
-	ActiveSHA         string   `json:"activeSha"`
-	ActiveJSSHA256    string   `json:"activeJsSha256,omitempty"`
-	ActiveCSSSHA256   string   `json:"activeCssSha256,omitempty"`
+	Policy               Policy   `json:"policy"`
+	ActiveVersion        string   `json:"activeVersion"`
+	ActiveSHA            string   `json:"activeSha"`
+	ActiveJSSHA256       string   `json:"activeJsSha256,omitempty"`
+	ActiveCSSSHA256      string   `json:"activeCssSha256,omitempty"`
+	ActiveHolidaysSHA256 string   `json:"activeHolidaysSha256,omitempty"`
 	PreviousVersion   string   `json:"previousVersion"`
 	PreviousSHA       string   `json:"previousSha"`
 	PreviousJSSHA256  string   `json:"previousJsSha256,omitempty"`
@@ -141,6 +146,8 @@ type Manager struct {
 
 var (
 	hexSHARe            = regexp.MustCompile(`^[a-f0-9]{7,64}$`)
+	holidayIDRe         = regexp.MustCompile(`^[a-z0-9_]{1,40}$`)
+	holidayFileRe       = regexp.MustCompile(`^\d{2}\.webp$`)
 	semverRe            = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?`)
 	validModes          = map[string]bool{"off": true, "notify": true, "auto-patch": true, "auto-minor": true, "auto-major": true, "auto-latest": true, "pinned": true}
 	validTriggers       = map[string]bool{"manual": true, "poll": true, "webhook": true, "both": true}
@@ -650,6 +657,12 @@ func (m *Manager) fetchReleaseCandidate(ctx context.Context, policy Policy, expl
 			"weather-fx-runtime.js":  {Name: "weather-fx-runtime.js", URL: resolveAssetRelativeURL(policy.ManifestURL, jsRel)},
 			"weather-fx-runtime.css": {Name: "weather-fx-runtime.css", URL: resolveAssetRelativeURL(policy.ManifestURL, cssRel)},
 		}
+		if manifest.Assets.Holidays != "" {
+			assetMap["weather-fx-holidays.tar.gz"] = ghReleaseAsset{
+				Name: "weather-fx-holidays.tar.gz",
+				URL:  resolveAssetRelativeURL(policy.ManifestURL, manifest.Assets.Holidays),
+			}
+		}
 		return ghRelease{TagName: manifest.Version, Prerelease: manifest.Prerelease}, manifest, assetMap, policy.ManifestURL, etag, nil
 	}
 
@@ -779,6 +792,127 @@ func (m *Manager) sendNotification(event, reason, version, sha string, policy Po
 	}()
 }
 
+func extractHolidaysTarGz(tarGzBytes []byte, destHolidaysDir string) error {
+	gzr, err := gzip.NewReader(bytes.NewReader(tarGzBytes))
+	if err != nil {
+		return fmt.Errorf("open holiday gzip: %w", err)
+	}
+	defer gzr.Close()
+
+	parentDir := filepath.Dir(destHolidaysDir)
+	if err := os.MkdirAll(parentDir, 0o750); err != nil {
+		return err
+	}
+	stageDir := filepath.Join(parentDir, fmt.Sprintf(".staging-holidays-%d", time.Now().UnixNano()))
+	if err := os.MkdirAll(stageDir, 0o750); err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+
+	tr := tar.NewReader(gzr)
+	var totalBytes int64
+	extractedCount := 0
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read holiday tar: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		clean := strings.TrimPrefix(filepath.ToSlash(hdr.Name), "./")
+		clean = strings.TrimPrefix(clean, "/")
+		parts := strings.Split(clean, "/")
+		if len(parts) != 3 || parts[0] != "holidays" {
+			continue
+		}
+		holID, fileName := parts[1], parts[2]
+		if !holidayIDRe.MatchString(holID) || !holidayFileRe.MatchString(fileName) {
+			continue
+		}
+		if hdr.Size <= 0 || hdr.Size > (2<<20) {
+			return fmt.Errorf("invalid holiday sprite size for %s: %d", clean, hdr.Size)
+		}
+		totalBytes += hdr.Size
+		if totalBytes > (80 << 20) {
+			return errors.New("holiday archive exceeds maximum allowed unpacked size")
+		}
+		subDir := filepath.Join(stageDir, holID)
+		if err := os.MkdirAll(subDir, 0o750); err != nil {
+			return err
+		}
+		data, err := io.ReadAll(io.LimitReader(tr, hdr.Size+1))
+		if err != nil {
+			return err
+		}
+		if int64(len(data)) != hdr.Size {
+			return fmt.Errorf("truncated holiday entry %s", clean)
+		}
+		if err := os.WriteFile(filepath.Join(subDir, fileName), data, 0o644); err != nil {
+			return err
+		}
+		extractedCount++
+	}
+	if extractedCount == 0 {
+		return errors.New("holiday archive contained no valid webp sprites")
+	}
+	_ = os.RemoveAll(destHolidaysDir)
+	if err := os.Rename(stageDir, destHolidaysDir); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func (m *Manager) syncHolidaysIfNeeded(ctx context.Context, manifest Manifest, assetMap map[string]ghReleaseAsset, policy Policy) (string, bool, error) {
+	holAsset, ok := assetMap["weather-fx-holidays.tar.gz"]
+	if !ok || manifest.Assets.Holidays == "" {
+		return "", false, nil
+	}
+	holURL := holAsset.URL
+	if holURL == "" {
+		holURL = holAsset.BrowserDownloadURL
+	}
+	if holURL == "" {
+		return "", false, nil
+	}
+	wantSha := strings.TrimSpace(manifest.SHA256.Holidays)
+	holidaysDir := filepath.Join(m.baseDir, "holidays")
+	m.mu.Lock()
+	activeHolSha := m.state.ActiveHolidaysSHA256
+	m.mu.Unlock()
+
+	if wantSha != "" && strings.EqualFold(wantSha, activeHolSha) {
+		if _, err := os.Stat(holidaysDir); err == nil {
+			return activeHolSha, false, nil
+		}
+	}
+
+	tarBytes, err := m.ghGet(ctx, holURL, "application/octet-stream")
+	if err != nil {
+		return "", false, err
+	}
+	if len(tarBytes) < 128 {
+		return "", false, errors.New("downloaded holiday archive failed minimum size check")
+	}
+	gotSha := sha256Hex(tarBytes)
+	if policy.RequireVerifiedChecksum && wantSha != "" && !strings.EqualFold(gotSha, wantSha) {
+		return "", false, fmt.Errorf("holiday archive SHA-256 mismatch: got %s want %s", gotSha, wantSha)
+	}
+	if err := extractHolidaysTarGz(tarBytes, holidaysDir); err != nil {
+		return "", false, err
+	}
+	return gotSha, true, nil
+}
+
 func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply bool, explicitRef string) (map[string]any, error) {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
@@ -857,9 +991,20 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 
 	decision := EvaluateDecision(policy, activeVer, activeSHA, manifest, rel.TagName, time.Now())
 	if !forceApply && !decision.ShouldApply {
+		holidaysSynced := false
+		newHolSha := ""
+		if policy.Enabled && policy.Mode != "off" && policy.Mode != "notify" {
+			if gotHolSha, synced, holErr := m.syncHolidaysIfNeeded(ctx, manifest, assetMap, policy); holErr == nil && synced {
+				holidaysSynced = true
+				newHolSha = gotHolSha
+			}
+		}
 		m.mu.Lock()
 		if etagURL != "" && pendingETag != "" {
 			m.etags[etagURL] = pendingETag
+		}
+		if holidaysSynced && newHolSha != "" {
+			m.state.ActiveHolidaysSHA256 = newHolSha
 		}
 		m.state.RemoteVersion = manifest.Version
 		m.state.RemoteSHA = manifest.CommitSHA
@@ -877,12 +1022,13 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 			m.sendNotification("update_available", decision.Reason, manifest.Version, manifest.CommitSHA, policy)
 		}
 		return map[string]any{
-			"ok":        true,
-			"applied":   false,
-			"hasUpdate": decision.HasUpdate,
-			"version":   manifest.Version,
-			"commitSha": manifest.CommitSHA,
-			"reason":    decision.Reason,
+			"ok":             true,
+			"applied":        false,
+			"hasUpdate":      decision.HasUpdate,
+			"holidaysSynced": holidaysSynced,
+			"version":        manifest.Version,
+			"commitSha":      manifest.CommitSHA,
+			"reason":         decision.Reason,
 		}, nil
 	}
 
@@ -952,6 +1098,8 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 		return nil, err
 	}
 
+	gotHolSha, holSynced, _ := m.syncHolidaysIfNeeded(ctx, manifest, assetMap, policy)
+
 	now := time.Now().Unix()
 	m.mu.Lock()
 	if etagURL != "" && pendingETag != "" {
@@ -967,6 +1115,9 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 	m.state.ActiveVersion = manifest.Version
 	m.state.ActiveJSSHA256 = gotJS
 	m.state.ActiveCSSSHA256 = gotCSS
+	if gotHolSha != "" {
+		m.state.ActiveHolidaysSHA256 = gotHolSha
+	}
 	if forceApply {
 		m.state.QuarantinedSHAs = removeSHA(m.state.QuarantinedSHAs, shaKey)
 	}
@@ -984,11 +1135,12 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 	m.pruneReleases(shaKey, prevKeep, 5)
 	m.sendNotification("updated", "activated "+shaKey[:min(7, len(shaKey))], manifest.Version, shaKey, policy)
 	return map[string]any{
-		"ok":        true,
-		"applied":   true,
-		"version":   manifest.Version,
-		"commitSha": shaKey,
-		"reason":    "activated " + shaKey[:min(7, len(shaKey))],
+		"ok":             true,
+		"applied":        true,
+		"holidaysSynced": holSynced,
+		"version":        manifest.Version,
+		"commitSha":      shaKey,
+		"reason":         "activated " + shaKey[:min(7, len(shaKey))],
 	}, nil
 }
 
@@ -1355,6 +1507,22 @@ func (m *Manager) HandleRuntime(w http.ResponseWriter, r *http.Request) {
 			jsURL = "/weather-fx-runtime/" + st.ActiveSHA + "/weather-fx-runtime.js"
 			cssURL = "/weather-fx-runtime/" + st.ActiveSHA + "/weather-fx-runtime.css"
 		}
+		_, holErr := os.Stat(filepath.Join(m.baseDir, "holidays"))
+		holidaysReady := holErr == nil
+		assetsMap := map[string]any{
+			"js":  jsURL,
+			"css": cssURL,
+		}
+		shaMap := map[string]any{
+			"js":  st.ActiveJSSHA256,
+			"css": st.ActiveCSSSHA256,
+		}
+		if holidaysReady {
+			assetsMap["holidays"] = "/weather-fx-runtime/holidays"
+		}
+		if st.ActiveHolidaysSHA256 != "" {
+			shaMap["holidays"] = st.ActiveHolidaysSHA256
+		}
 		resp := map[string]any{
 			"active":         st.ActiveSHA != "",
 			"version":        st.ActiveVersion,
@@ -1362,22 +1530,37 @@ func (m *Manager) HandleRuntime(w http.ResponseWriter, r *http.Request) {
 			"shortSha":       st.ActiveSHA[:min(8, len(st.ActiveSHA))],
 			"holidayDisplay": st.Policy.HolidayDisplay,
 			"updatedAt":      st.LastUpdateAt,
-			"assets": map[string]any{
-				"js":  jsURL,
-				"css": cssURL,
-			},
-			"sha256": map[string]any{
-				"js":  st.ActiveJSSHA256,
-				"css": st.ActiveCSSSHA256,
-			},
+			"assets":         assetsMap,
+			"sha256":         shaMap,
 		}
 		if st.ActiveSHA != "" {
 			resp["jsUrl"] = jsURL
 			resp["cssUrl"] = cssURL
 		}
+		if holidaysReady {
+			resp["holidaysUrl"] = "/weather-fx-runtime/holidays"
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(resp)
+		return
+	}
+
+	if strings.HasPrefix(sub, "holidays/") {
+		holParts := strings.Split(strings.TrimPrefix(sub, "holidays/"), "/")
+		if len(holParts) != 2 || !holidayIDRe.MatchString(holParts[0]) || !holidayFileRe.MatchString(holParts[1]) {
+			http.NotFound(w, r)
+			return
+		}
+		holPath := filepath.Join(m.baseDir, "holidays", holParts[0], holParts[1])
+		data, err := os.ReadFile(holPath)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "image/webp")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = w.Write(data)
 		return
 	}
 

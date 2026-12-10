@@ -82,9 +82,10 @@ If your site proxies weather and GeoIP through a first-party backend (`proxyUrl=
 
 ## 7. Auto-Update and Cache-Busting Workflow
 
-1. **Hot-runtime deployments (`backends/go`, `backends/rust`, `weather-fx-deploy`)**:
-   - Configure `updatePolicy` (`auto-patch`, `auto-minor`, or `auto-latest`) in `policy.json` and expose `/weather-fx-runtime/manifest.json` + `/webhooks/weather-fx`.
+1. **Hot-runtime deployments (`backends/go`, `backends/rust`, `weather-fx-deploy`, `weather-fx-update`)**:
+   - Configure `updatePolicy` (`auto-patch`, `auto-minor`, or `auto-latest`) in `policy.json` and expose `/weather-fx-runtime/manifest.json`, `/weather-fx-runtime/holidays/<holiday>/<nn>.webp`, and `/webhooks/weather-fx`.
    - Do not cache `/weather-fx-runtime/manifest.json` aggressively at CDN edge or Service Worker level (`network-first` or short TTL).
+   - Holiday photoreal sprite packs (`weather-fx-holidays.tar.gz`) auto-propagate on updater poll/webhook runs and extract locally to `/weather-fx-runtime/holidays/`; deploys do not need to pre-bundle `assets/holidays/`. If the client requests a sprite before the server finishes its initial post-deploy sync, `holidayRenderer` automatically falls back to `cdn.jsdelivr.net` or procedural Canvas2D until local files are ready.
 2. **Bundled npm / widget consumers (`jordanbanana`, `falcontechnix`, `fogcam`, `sonder-wrapper`)**:
    - Always run the project sync script (`npm run update:ft` or `npm run update:wfx`) before release builds so pinned commit SHAs in `package.json` advance together across all sites.
    - Whenever widget assets change in wrapped PHP/HTML hosts (such as `sonder-wrapper`), bump BOTH the query strings (`?v=<version>`) in `index.php` AND `CACHE_VERSION` in `sw.js` in the same deploy.

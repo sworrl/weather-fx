@@ -3,7 +3,9 @@
 package weatherfx
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -315,5 +317,54 @@ func TestHardenedChecksEtagQuarantineAndPolicyFileReload(t *testing.T) {
 	resSkip, err := restarted.CheckOrApply(context.Background(), "poll", false, "")
 	if err != nil || resSkip["applied"] != false || !strings.Contains(resSkip["reason"].(string), "quarantined") {
 		t.Fatalf("expected quarantined SHA to be skipped after restart, got: %v err=%v", resSkip, err)
+	}
+}
+
+func TestHolidayArchiveExtractAndServe(t *testing.T) {
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+
+	payload := []byte("RIFF\x00\x00\x00\x00WEBPVP8 ")
+	_ = tw.WriteHeader(&tar.Header{
+		Name: "holidays/hanukkah/01.webp",
+		Mode: 0o644,
+		Size: int64(len(payload)),
+	})
+	_, _ = tw.Write(payload)
+	// Path traversal attempt must be ignored safely
+	_ = tw.WriteHeader(&tar.Header{
+		Name: "../evil/01.webp",
+		Mode: 0o644,
+		Size: int64(len(payload)),
+	})
+	_, _ = tw.Write(payload)
+	_ = tw.Close()
+	_ = gz.Close()
+
+	baseDir := filepath.Join(t.TempDir(), "data")
+	if err := extractHolidaysTarGz(buf.Bytes(), filepath.Join(baseDir, "holidays")); err != nil {
+		t.Fatalf("extractHolidaysTarGz failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(baseDir, "evil", "01.webp")); !os.IsNotExist(err) {
+		t.Fatal("path traversal entry must not be written")
+	}
+
+	mgr, err := NewManager(Config{DataDir: baseDir, GitHubAPIBase: "http://127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux, "tok")
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/weather-fx-runtime/holidays/hanukkah/01.webp", nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/webp" {
+		t.Fatalf("expected 200 image/webp, got %d %s", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	badRec := httptest.NewRecorder()
+	mgr.HandleRuntime(badRec, httptest.NewRequest(http.MethodGet, "/weather-fx-runtime/holidays/../evil/01.webp", nil))
+	if badRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for traversal path, got %d", badRec.Code)
 	}
 }

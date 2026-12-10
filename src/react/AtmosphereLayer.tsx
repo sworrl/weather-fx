@@ -252,6 +252,7 @@ type EphemeralZone = 'top-left' | 'top-right' | 'left-gutter' | 'right-gutter' |
 
 type EphemeralMotif = {
   eventId: SpecialEventId;
+  variantIndex: number;
   motif: HolidayMotifKind;
   accent: string;
   sparkRgb: readonly [string, string, string];
@@ -622,6 +623,7 @@ function buildEphemeralMotif(
   H: number,
   zoneIdx: number,
   initialStagger = false,
+  variantIndex = zoneIdx,
 ): EphemeralMotif {
   const zones: EphemeralZone[] = ['top-left', 'top-right', 'left-gutter', 'right-gutter', 'upper-band'];
   const zone = zones[zoneIdx % zones.length]!;
@@ -652,6 +654,7 @@ function buildEphemeralMotif(
   const life = 7.5 + Math.random() * 5.5;
   return {
     eventId: ev.id,
+    variantIndex,
     motif: ev.motif,
     accent: ev.accent,
     sparkRgb: ev.sparkRgb,
@@ -695,6 +698,8 @@ function drawEphemeralMotif(
   if (alpha <= 0.015) return;
 
   drawPhotorealisticHolidayMotif(ctx, {
+    eventId: m.eventId,
+    variantIndex: m.variantIndex,
     motif: m.motif,
     x: m.x,
     y: m.y,
@@ -1364,11 +1369,18 @@ export function AtmosphereLayer({
       rotSpeed: 0,
     }));
 
+    const variantCounters = new Map<SpecialEventId, number>();
+    const nextVariantForEvent = (id: SpecialEventId): number => {
+      const cur = variantCounters.get(id) ?? 0;
+      variantCounters.set(id, cur + 1);
+      return cur;
+    };
+
     const ephemeralMotifs: EphemeralMotif[] = showEphemeralHoliday
       ? activeEvents.flatMap((ev, evIdx) => {
           const perEvent = isMobile ? 2 : 3;
           return Array.from({ length: perEvent }, (_, k) =>
-            buildEphemeralMotif(ev, W, H, evIdx * 2 + k, true),
+            buildEphemeralMotif(ev, W, H, evIdx * 2 + k, true, nextVariantForEvent(ev.id)),
           );
         })
       : [];
@@ -2200,7 +2212,14 @@ export function AtmosphereLayer({
           if (m.age >= m.life) {
             const ev = activeEvents.find((e) => e.id === m.eventId) ?? activeEvents[0];
             if (ev) {
-              ephemeralMotifs[i] = buildEphemeralMotif(ev, W, H, i + Math.floor(Math.random() * 5), false);
+              ephemeralMotifs[i] = buildEphemeralMotif(
+                ev,
+                W,
+                H,
+                i + Math.floor(Math.random() * 5),
+                false,
+                nextVariantForEvent(ev.id),
+              );
               continue;
             }
           }

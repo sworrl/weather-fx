@@ -48,6 +48,7 @@ jobs:
             dist/runtime/weather-fx-runtime.js
             dist/runtime/weather-fx-runtime.css
             dist/runtime/weather-fx-runtime.tar.gz
+            dist/runtime/weather-fx-holidays.tar.gz
 
       - name: Publish latest-runtime release on main
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
@@ -66,6 +67,7 @@ jobs:
               dist/runtime/weather-fx-runtime.js \
               dist/runtime/weather-fx-runtime.css \
               dist/runtime/weather-fx-runtime.tar.gz \
+              dist/runtime/weather-fx-holidays.tar.gz \
               --clobber
             gh release upload "$TAG" \
               dist/runtime/manifest.json \
@@ -75,6 +77,7 @@ jobs:
               dist/runtime/weather-fx-runtime.js \
               dist/runtime/weather-fx-runtime.css \
               dist/runtime/weather-fx-runtime.tar.gz \
+              dist/runtime/weather-fx-holidays.tar.gz \
               dist/runtime/manifest.json \
               --title "$TITLE" \
               --notes "Automated verified runtime build for commit ${GITHUB_SHA}."
