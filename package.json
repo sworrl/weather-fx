@@ -31,6 +31,8 @@
     "dist",
     "bin",
     "README.md",
+    "SITE-COMPATIBILITY.md",
+    "AGENTS.md",
     "LICENSE",
     "COMMERCIAL-LICENSE.md"
   ],

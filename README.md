@@ -229,6 +229,8 @@ npm run screenshots
 
 `npm test` builds `./dist` and runs unit tests in [tests/weather.test.ts](tests/weather.test.ts). Run `npm run screenshots` to rebuild `demo-dist/` and refresh all PNGs under [docs/screenshots/](docs/screenshots/) whenever visual effects change.
 
+For host-site integration standards (DOM stacking, hidden modal visibility, SVG/wordart/wheel classification, footer basin cutouts, CSP origins, `demo` gating, `FalconReach` pill merging, and auto-update sync), follow [SITE-COMPATIBILITY.md](SITE-COMPATIBILITY.md).
+
 ## License
 
 Dual-licensed:
