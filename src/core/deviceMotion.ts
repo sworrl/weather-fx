@@ -105,6 +105,12 @@ export interface RawMotionSampleInput {
   rotBetaDegS?: number | null | undefined;
   rotGammaDegS?: number | null | undefined;
   orientationAngleDeg?: number | undefined;
+  /**
+   * True when (ax, ay, az) follow W3C proper-acceleration convention (e.g. Android Chrome
+   * `devicemotion.accelerationIncludingGravity`, where upright stationary yields ay = +9.81).
+   * False (default) when (ax, ay, az) represent Earth gravity pull (iOS Safari / W3C GravitySensor).
+   */
+  properAcceleration?: boolean | undefined;
   prevTiltX?: number | undefined;
   prevTiltY?: number | undefined;
   prevGravityX?: number | undefined;
@@ -184,6 +190,13 @@ export function isLikelyMobileDevice(): boolean {
   const hasTouch = (navigator.maxTouchPoints ?? 0) > 0;
   const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
   return hasTouch && coarse;
+}
+
+export function isAppleMobileDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/iPhone|iPad|iPod/i.test(ua)) return true;
+  return /Macintosh/i.test(ua) && (navigator.maxTouchPoints ?? 0) > 1;
 }
 
 export function needsMotionPermission(): boolean {
@@ -269,9 +282,13 @@ export function fuseImuMotionSample(input: RawMotionSampleInput): ComputedMotion
   const angle = input.orientationAngleDeg ?? 0;
   const dt = clamp(input.dt ?? 0.016, 0.004, 0.25);
 
-  const { sx, sy } = rotateDeviceToScreen(input.ax, input.ay, angle);
+  const gSign = input.properAcceleration ? -1 : 1;
+  const rawAx = input.ax * gSign;
+  const rawAy = input.ay * gSign;
+  const rawAz = input.az * gSign;
+  const { sx, sy } = rotateDeviceToScreen(rawAx, rawAy, angle);
   // Device +z points toward viewer; screen +z points into screen away from viewer.
-  const sz = -input.az;
+  const sz = -rawAz;
 
   const totalAccelMs2 = Math.hypot(sx, sy, sz);
   const accNorm = totalAccelMs2 > 1e-4
@@ -651,6 +668,7 @@ export class DeviceMotionController {
       rotBetaDegS: typeof rot?.beta === 'number' ? rot.beta : null,
       rotGammaDegS: typeof rot?.gamma === 'number' ? rot.gamma : null,
       orientationAngleDeg: getScreenOrientationDeg(),
+      properAcceleration: Boolean(ev.accelerationIncludingGravity && !isAppleMobileDevice()),
       prevGravityX: this.state.gravityX ?? this.state.tiltX,
       prevGravityY: this.state.gravityY ?? this.state.tiltY,
       prevGravityZ: this.state.gravityZ ?? 0,
@@ -708,7 +726,6 @@ export class DeviceMotionController {
   };
 
   private onFirstUserGesture = (): void => {
-    this.detachGestureHook();
     if (this.state.permission === 'prompt') {
       void this.requestPermission();
     }
@@ -784,7 +801,7 @@ export class DeviceMotionController {
 
   private detachGestureHook(): void {
     if (!this.gestureHookAttached || typeof window === 'undefined') return;
-    window.removeEventListener('pointerdown', this.onFirstUserGesture);
+    window.removeEventListener('click', this.onFirstUserGesture);
     window.removeEventListener('touchend', this.onFirstUserGesture);
     this.gestureHookAttached = false;
   }
@@ -805,10 +822,10 @@ export class DeviceMotionController {
       return;
     }
 
-    // iOS Safari requires requestPermission() inside a user gesture
-    if (this.state.mobile && !this.gestureHookAttached) {
-      window.addEventListener('pointerdown', this.onFirstUserGesture, { passive: true, once: true });
-      window.addEventListener('touchend', this.onFirstUserGesture, { passive: true, once: true });
+    // iOS Safari requires requestPermission() inside a direct click or touchend user activation
+    if (!this.gestureHookAttached) {
+      window.addEventListener('click', this.onFirstUserGesture, { passive: true });
+      window.addEventListener('touchend', this.onFirstUserGesture, { passive: true });
       this.gestureHookAttached = true;
     }
     this.emitStatusIfChanged();
@@ -821,26 +838,30 @@ export class DeviceMotionController {
     }
     if (this.requesting) return this.state.permission;
     this.requesting = true;
-    this.detachGestureHook();
 
     try {
-      const dm = (window as unknown as {
+      const winMotion = window as unknown as {
         DeviceMotionEvent?: { requestPermission?: () => Promise<string> };
-      }).DeviceMotionEvent;
+        DeviceOrientationEvent?: { requestPermission?: () => Promise<string> };
+      };
+      const dm = winMotion.DeviceMotionEvent;
+      const doEvt = winMotion.DeviceOrientationEvent;
+      let res = 'granted';
       if (dm && typeof dm.requestPermission === 'function') {
-        const res = await dm.requestPermission();
-        if (res === 'granted') {
-          this.state.permission = 'granted';
-          this.attachSensorListeners();
-        } else {
-          this.state.permission = 'denied';
-        }
-      } else {
+        res = await dm.requestPermission();
+      } else if (doEvt && typeof doEvt.requestPermission === 'function') {
+        res = await doEvt.requestPermission();
+      }
+      if (res === 'granted') {
         this.state.permission = 'granted';
+        this.detachGestureHook();
         this.attachSensorListeners();
+      } else {
+        this.state.permission = 'denied';
+        this.detachGestureHook();
       }
     } catch {
-      // Calling requestPermission outside a user gesture throws; keep 'prompt' so a button tap works later
+      // Calling requestPermission outside a valid user activation throws; keep hooks active for next click/tap
       if (this.state.permission !== 'granted') {
         this.state.permission = 'prompt';
       }

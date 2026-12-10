@@ -1,5 +1,7 @@
 import {
+  computeCoulombSlipAccelMs2,
   computeEvaporationRate,
+  computeMaterialFriction,
   fahrenheitToCelsius,
   freshSnowDensityKgM3,
   stepSnowCompaction,
@@ -153,6 +155,7 @@ interface IceStone {
   y: number;
   r: number;
   rot: number;
+  vx?: number;
 }
 
 const BIN_W = 6;
@@ -191,6 +194,7 @@ export class FooterBasinEngine {
   private binsCount = 200;
 
   private snowBins: Float32Array<ArrayBuffer> = new Float32Array(200);
+  private snowU: Float32Array<ArrayBuffer> = new Float32Array(200);
   private waterH: Float32Array<ArrayBuffer> = new Float32Array(200);
   private waterU: Float32Array<ArrayBuffer> = new Float32Array(200);
   private waterV: Float32Array<ArrayBuffer> = new Float32Array(200);
@@ -199,6 +203,7 @@ export class FooterBasinEngine {
   private iceCracks: IceCrack[] = [];
   private leaves: BasinLeaf[] = [];
   private leafBins: Float32Array<ArrayBuffer> = new Float32Array(200);
+  private leafU: Float32Array<ArrayBuffer> = new Float32Array(200);
   private mistDensity: Float32Array<ArrayBuffer> = new Float32Array(200);
 
   private particles: RoosterParticle[] = [];
@@ -475,11 +480,13 @@ export class FooterBasinEngine {
         return out;
       };
       this.snowBins = resample(this.snowBins);
+      this.snowU = new Float32Array(nextBins);
       this.waterH = resample(this.waterH);
       this.waterU = new Float32Array(nextBins);
       this.waterV = new Float32Array(nextBins);
       this.iceBins = resample(this.iceBins);
       this.leafBins = resample(this.leafBins);
+      this.leafU = new Float32Array(nextBins);
       this.mistDensity = resample(this.mistDensity);
       this.binsCount = nextBins;
     }
@@ -881,10 +888,13 @@ export class FooterBasinEngine {
 
   public clearInstantReducedMotion(): void {
     this.snowBins.fill(0);
+    this.snowU.fill(0);
     this.waterH.fill(0);
+    this.waterU.fill(0);
     this.waterV.fill(0);
     this.iceBins.fill(0);
     this.leafBins.fill(0);
+    this.leafU.fill(0);
     this.mistDensity.fill(0);
     this.iceStones = [];
     this.iceCracks = [];
@@ -1040,7 +1050,7 @@ export class FooterBasinEngine {
     return false;
   }
 
-  /** True when the basin has no accumulated mass, no active clearing vehicle, and no transient particles. */
+  /** True when the basin has no accumulated mass, active clearing vehicle, transient particles, or active tilt motion. */
   public isIdle(): boolean {
     if (this.clearing || this.clearedGlowTimer > 0 || this.guideHighlightTimer > 0) {
       return false;
@@ -1053,7 +1063,25 @@ export class FooterBasinEngine {
     ) {
       return false;
     }
-    return !this.hasAccumulatedContent();
+    const hasContent = this.hasAccumulatedContent();
+    if (!hasContent) return true;
+    const mVec = resolveMotionPhysics(this.motion);
+    if (
+      mVec.active &&
+      (Math.abs(mVec.gx) > 0.05 || mVec.gy < 0.88 || mVec.shakeG > 0.12)
+    ) {
+      return false;
+    }
+    for (let i = 0; i < this.binsCount; i++) {
+      if (
+        Math.abs(this.waterU[i] ?? 0) > 0.5 ||
+        Math.abs(this.snowU[i] ?? 0) > 0.5 ||
+        Math.abs(this.leafU[i] ?? 0) > 0.5
+      ) {
+        return false;
+      }
+    }
+    return false;
   }
 
   private formatDepthMeasure(px: number, inchesPerPx: number): string {
@@ -1297,88 +1325,212 @@ export class FooterBasinEngine {
     const iX = mVec.ix;
     const iY = mVec.iy;
     const gAngle = mVec.gAngle;
+    const tempC = fahrenheitToCelsius(this.tempF);
     const tiltBias = mVec.active ? Math.tan(Math.max(-1.25, Math.min(1.25, gAngle))) * BIN_W * 0.72 + iX * 3.8 : 0;
+    const nBins = this.binsCount;
+    const pxPerM = 70;
 
-    // Snowpack tilted Mohr-Coulomb surface smoothing + avalanche flow
-    const snowReposeSlope = BIN_W * (0.68 + Math.min(0.65, this.snowLwc * 1.4));
-    for (let pass = 0; pass < 2; pass++) {
-      for (let i = 0; i < this.binsCount - 1; i++) {
-        const a = this.snowBins[i] ?? 0;
-        const b = this.snowBins[i + 1] ?? 0;
-        if (a <= 0 && b <= 0) continue;
-        const effDiff = a - b + tiltBias;
-        if (Math.abs(effDiff) > Math.max(1.2, snowReposeSlope * 0.35)) {
-          let move = effDiff * Math.min(0.34, dt * 6.5);
-          if (move > 0) move = Math.min(move, a * 0.45, Math.max(0, maxCapPx - b));
-          else move = -Math.min(-move, b * 0.45, Math.max(0, maxCapPx - a));
-          this.snowBins[i] = Math.max(0, a - move);
-          this.snowBins[i + 1] = Math.max(0, b + move);
+    // 1. Snowpack weather-coupled Coulomb slip + 3-substep bulk momentum advection
+    const snowFric = computeMaterialFriction({
+      material: 'snow',
+      tempC,
+      rhPct: this.humidityPct,
+      lwc: this.snowLwc,
+      densityKgM3: this.snowDensityKgM3,
+      crustStrength: tempC < -1 && this.snowLwc > 0.01 ? 0.45 : 0.12,
+      wetness: Math.min(1, this.snowLwc * 8),
+    });
+    const snowSubDt = dt / 4;
+    const snowCflMax = (0.46 * BIN_W) / Math.max(0.002, snowSubDt);
+    const snowPxPerM = 135;
+    const snowReposeSlope = BIN_W * Math.max(0.28, snowFric.muStatic * 1.45 + Math.min(0.45, this.snowLwc * 1.2));
+    this.snowU[nBins - 1] = 0;
+    for (let step = 0; step < 4; step++) {
+      for (let i = 0; i < nBins - 1; i++) {
+        const hL = this.snowBins[i] ?? 0;
+        const hR = this.snowBins[i + 1] ?? 0;
+        const hFace = 0.5 * (hL + hR);
+        if (hFace <= 0.15) {
+          this.snowU[i] = 0;
+          continue;
+        }
+        const curU = this.snowU[i] ?? 0;
+        const slopeAccelG = -Math.max(0.08, Math.abs(gY)) * ((hR - hL) / BIN_W) * 0.42;
+        const driveGx = (mVec.active ? gX + iX * 1.15 : 0) + slopeAccelG;
+        const netAccelMs2 = computeCoulombSlipAccelMs2(driveGx, gY, 0, snowFric, Math.sign(curU));
+        if (netAccelMs2 === 0 && Math.abs(curU) < 4) {
+          this.snowU[i] = 0;
+        } else {
+          let nextU = (curU + netAccelMs2 * snowPxPerM * snowSubDt) * Math.exp(-snowSubDt * (2.0 + snowFric.muKinetic * 2.4));
+          if (curU !== 0 && nextU * curU < 0 && Math.abs(driveGx) <= snowFric.muStatic * Math.max(0, gY) + snowFric.cohesionAccelMs2 / 9.80665) {
+            nextU = 0;
+          }
+          this.snowU[i] = Math.max(-snowCflMax, Math.min(snowCflMax, nextU));
+        }
+      }
+      for (let i = 0; i < nBins - 1; i++) {
+        const u = this.snowU[i] ?? 0;
+        if (Math.abs(u) < 1e-3) continue;
+        const hL = this.snowBins[i] ?? 0;
+        const hR = this.snowBins[i + 1] ?? 0;
+        const rawFlux = ((u >= 0 ? hL : hR) * u * snowSubDt) / BIN_W;
+        const flux =
+          rawFlux > 0
+            ? Math.min(rawFlux, hL * 0.48, Math.max(0, maxCapPx - hR))
+            : -Math.min(-rawFlux, hR * 0.48, Math.max(0, maxCapPx - hL));
+        this.snowBins[i] = Math.max(0, hL - flux);
+        this.snowBins[i + 1] = Math.max(0, hR + flux);
+      }
+    }
+
+    // 2. Leaf pile weather-driven Coulomb bulk slip (dry leaves slide easily; wet leaves cling tightly)
+    const leafFric = computeMaterialFriction({
+      material: 'leaves',
+      tempC,
+      rhPct: this.humidityPct,
+      wetness: this.humidityPct >= 80 ? 0.72 : 0.14,
+    });
+    const leafSubDt = dt * 0.5;
+    const leafCflMax = (0.45 * BIN_W) / Math.max(0.003, leafSubDt);
+    this.leafU[nBins - 1] = 0;
+    for (let step = 0; step < 2; step++) {
+      for (let i = 0; i < nBins - 1; i++) {
+        const hL = this.leafBins[i] ?? 0;
+        const hR = this.leafBins[i + 1] ?? 0;
+        const hFace = 0.5 * (hL + hR);
+        if (hFace <= 0.15) {
+          this.leafU[i] = 0;
+          continue;
+        }
+        const curU = this.leafU[i] ?? 0;
+        const slopeAccelG = -Math.max(0.08, Math.abs(gY)) * ((hR - hL) / BIN_W) * 0.35;
+        const driveGx = (mVec.active ? gX + iX * 1.1 : 0) + slopeAccelG;
+        const netAccelMs2 = computeCoulombSlipAccelMs2(driveGx, gY, 0, leafFric, Math.sign(curU));
+        if (netAccelMs2 === 0 && Math.abs(curU) < 4) {
+          this.leafU[i] = 0;
+        } else {
+          const nextU = (curU + netAccelMs2 * pxPerM * leafSubDt) * Math.exp(-leafSubDt * 3.0);
+          this.leafU[i] = Math.max(-leafCflMax, Math.min(leafCflMax, nextU));
+        }
+      }
+      for (let i = 0; i < nBins - 1; i++) {
+        const u = this.leafU[i] ?? 0;
+        if (Math.abs(u) < 1e-3) continue;
+        const hL = this.leafBins[i] ?? 0;
+        const hR = this.leafBins[i + 1] ?? 0;
+        const rawFlux = ((u >= 0 ? hL : hR) * u * leafSubDt) / BIN_W;
+        const flux =
+          rawFlux > 0
+            ? Math.min(rawFlux, hL * 0.45, Math.max(0, maxCapPx - hR))
+            : -Math.min(-rawFlux, hR * 0.45, Math.max(0, maxCapPx - hL));
+        this.leafBins[i] = Math.max(0, hL - flux);
+        this.leafBins[i + 1] = Math.max(0, hR + flux);
+      }
+    }
+
+    // Break loose settled individual leaves when tilt exceeds weather leaf grip
+    if (mVec.active && this.leaves.length > 0) {
+      const leafBreakAccel = Math.abs(computeCoulombSlipAccelMs2(gX, gY, iX, leafFric, 0));
+      if (leafBreakAccel > 0.25) {
+        for (let i = 0; i < this.leaves.length; i++) {
+          const lf = this.leaves[i]!;
+          if (lf.settled && Math.random() < dt * Math.min(6, 1.5 + leafBreakAccel * 0.9)) {
+            lf.settled = false;
+            lf.vx = gX * 120 + iX * 180 + (Math.random() - 0.5) * 40;
+            lf.vy = gY * 40 - 15;
+            lf.rotSpeed = (Math.random() - 0.5) * 6;
+          }
         }
       }
     }
 
-    // Leaf pile lateral drift with tilt
-    if (Math.abs(tiltBias) > 0.25) {
-      for (let i = 0; i < this.binsCount - 1; i++) {
-        const a = this.leafBins[i] ?? 0;
-        const b = this.leafBins[i + 1] ?? 0;
-        if (a <= 0 && b <= 0) continue;
-        const effDiff = a - b + tiltBias * 0.85;
-        let move = effDiff * Math.min(0.28, dt * 4.5);
-        if (move > 0) move = Math.min(move, a * 0.42, Math.max(0, maxCapPx - b));
-        else move = -Math.min(-move, b * 0.42, Math.max(0, maxCapPx - a));
-        this.leafBins[i] = Math.max(0, a - move);
-        this.leafBins[i + 1] = Math.max(0, b + move);
+    // Slide loose ice chunks/stones across basin surface according to wet/dry ice friction
+    if (mVec.active && this.iceStones.length > 0) {
+      const iceFric = computeMaterialFriction({
+        material: 'ice',
+        tempC,
+        rhPct: this.humidityPct,
+        wetness: this.humidityPct >= 82 ? 0.35 : 0.08,
+      });
+      for (let i = 0; i < this.iceStones.length; i++) {
+        const st = this.iceStones[i]!;
+        const v = st.vx ?? 0;
+        const accelMs2 = computeCoulombSlipAccelMs2(gX, gY, iX, iceFric, Math.sign(v));
+        if (accelMs2 === 0 && Math.abs(v) < 3) {
+          st.vx = 0;
+        } else {
+          const nextVx = Math.max(-360, Math.min(360, (v + accelMs2 * pxPerM * dt) * Math.exp(-dt * 1.4)));
+          st.vx = nextVx;
+          st.x += nextVx * dt;
+          st.rot += (nextVx / Math.max(4, st.r)) * dt * 0.5;
+          if (st.x < 6) {
+            st.x = 6;
+            st.vx = Math.abs(nextVx) * 0.25;
+          } else if (st.x > this.width - 6) {
+            st.x = this.width - 6;
+            st.vx = -Math.abs(nextVx) * 0.25;
+          }
+        }
       }
     }
 
-    // Mist/fog baroclinic gravity current drift across basin bins under device tilt
-    if (mVec.active && Math.abs(gX + iX * 0.5) > 0.08) {
-      const mistDrift = (gX + iX * 0.5) * Math.min(0.22, dt * 2.6);
-      for (let i = 0; i < this.binsCount - 1; i++) {
-        const a = this.mistDensity[i] ?? 0;
-        const b = this.mistDensity[i + 1] ?? 0;
-        if (a <= 0 && b <= 0) continue;
-        const flow = (a - b + mistDrift * 0.65) * Math.min(0.25, dt * 3);
-        const clamped = flow > 0 ? Math.min(flow, a * 0.35, 1 - b) : -Math.min(-flow, b * 0.35, 1 - a);
-        this.mistDensity[i] = Math.max(0, Math.min(1, a - clamped));
-        this.mistDensity[i + 1] = Math.max(0, Math.min(1, b + clamped));
+    // 3. Mist/fog Boussinesq baroclinic gravity current drift across basin bins (2 substeps)
+    if (mVec.active && Math.abs(gX + iX * 0.6) > 0.06) {
+      const mistDrift = (gX + iX * 0.6) * Math.min(0.45, dt * 6.5);
+      for (let pass = 0; pass < 2; pass++) {
+        for (let i = 0; i < nBins - 1; i++) {
+          const a = this.mistDensity[i] ?? 0;
+          const b = this.mistDensity[i + 1] ?? 0;
+          if (a <= 0 && b <= 0) continue;
+          const flow = (a - b + mistDrift * 0.8) * Math.min(0.32, dt * 4.5);
+          const clamped = flow > 0 ? Math.min(flow, a * 0.4, 1 - b) : -Math.min(-flow, b * 0.4, 1 - a);
+          this.mistDensity[i] = Math.max(0, Math.min(1, a - clamped));
+          this.mistDensity[i + 1] = Math.max(0, Math.min(1, b + clamped));
+        }
       }
     }
 
-    // 1D Saint-Venant Shallow-Water momentum & conservative flux solver for basin water
+    // 4. 3-substep 1D Saint-Venant Shallow-Water momentum & conservative flux solver for basin water
+    const waterFric = computeMaterialFriction({
+      material: 'water',
+      tempC,
+      rhPct: this.humidityPct,
+    });
+    const viscScale = waterFric.viscosityPas / 0.0012;
     const nowMs = typeof performance !== 'undefined' ? performance.now() : 0;
-    const nWater = this.binsCount;
-    const cflMaxU = (0.45 * BIN_W) / Math.max(0.008, dt);
-    const gVertEff = Math.max(40, Math.max(0.08, gY) * 620);
-    const latAccel = (gX + iX * 1.15) * 620;
-    this.waterU[nWater - 1] = 0;
-    for (let i = 0; i < nWater - 1; i++) {
-      const hL = this.waterH[i] ?? 0;
-      const hR = this.waterH[i + 1] ?? 0;
-      const hFace = 0.5 * (hL + hR);
-      if (hFace <= 0.05) {
-        this.waterU[i] = 0;
-        continue;
+    const wSubDt = dt / 3;
+    const wCflMax = (0.46 * BIN_W) / Math.max(0.002, wSubDt);
+    const gVertEff = Math.max(45, Math.max(0.10, gY) * 760);
+    const latAccel = (gX + iX * 1.15) * 760;
+    this.waterU[nBins - 1] = 0;
+    for (let step = 0; step < 3; step++) {
+      for (let i = 0; i < nBins - 1; i++) {
+        const hL = this.waterH[i] ?? 0;
+        const hR = this.waterH[i + 1] ?? 0;
+        const hFace = 0.5 * (hL + hR);
+        if (hFace <= 0.05) {
+          this.waterU[i] = 0;
+          continue;
+        }
+        const gradP = -gVertEff * ((hR - hL) / BIN_W);
+        const waveBounce = mVec.active && Math.abs(iY) > 0.15 ? Math.sin(i * 0.35 + nowMs * 0.015) * iY * 55 : 0;
+        const damp = Math.exp(-wSubDt * (1.2 + viscScale * (1.0 + 8 / Math.max(2.5, hFace))));
+        const nextU = ((this.waterU[i] ?? 0) + (gradP + latAccel + waveBounce) * wSubDt) * damp;
+        this.waterU[i] = Math.max(-wCflMax, Math.min(wCflMax, nextU));
       }
-      const gradP = -gVertEff * ((hR - hL) / BIN_W);
-      const waveBounce = mVec.active && Math.abs(iY) > 0.15 ? Math.sin(i * 0.35 + nowMs * 0.015) * iY * 45 : 0;
-      const damp = Math.exp(-dt * (2.2 + 12 / Math.max(2.5, hFace)));
-      const nextU = ((this.waterU[i] ?? 0) + (gradP + latAccel + waveBounce) * dt) * damp;
-      this.waterU[i] = Math.max(-cflMaxU, Math.min(cflMaxU, nextU));
-    }
-    for (let i = 0; i < nWater - 1; i++) {
-      const u = this.waterU[i] ?? 0;
-      if (Math.abs(u) < 1e-4) continue;
-      const hL = this.waterH[i] ?? 0;
-      const hR = this.waterH[i + 1] ?? 0;
-      const rawFlux = ((u >= 0 ? hL : hR) * u * dt) / BIN_W;
-      const flux =
-        rawFlux > 0
-          ? Math.min(rawFlux, hL * 0.48, Math.max(0, maxCapPx - hR))
-          : -Math.min(-rawFlux, hR * 0.48, Math.max(0, maxCapPx - hL));
-      this.waterH[i] = Math.max(0, hL - flux);
-      this.waterH[i + 1] = Math.max(0, hR + flux);
+      for (let i = 0; i < nBins - 1; i++) {
+        const u = this.waterU[i] ?? 0;
+        if (Math.abs(u) < 1e-4) continue;
+        const hL = this.waterH[i] ?? 0;
+        const hR = this.waterH[i + 1] ?? 0;
+        const rawFlux = ((u >= 0 ? hL : hR) * u * wSubDt) / BIN_W;
+        const flux =
+          rawFlux > 0
+            ? Math.min(rawFlux, hL * 0.48, Math.max(0, maxCapPx - hR))
+            : -Math.min(-rawFlux, hR * 0.48, Math.max(0, maxCapPx - hL));
+        this.waterH[i] = Math.max(0, hL - flux);
+        this.waterH[i + 1] = Math.max(0, hR + flux);
+      }
     }
 
     // Accelerometer dynamic agitation, inverted spill-out, & shake ejection
@@ -1550,7 +1702,6 @@ export class FooterBasinEngine {
       for (let i = 0; i < this.binsCount; i++) snowSum += this.snowBins[i] ?? 0;
       const avgSnow = snowSum / Math.max(1, this.binsCount);
       if (avgSnow > 6) {
-        const tempC = fahrenheitToCelsius(this.tempF);
         this.snowLwc =
           tempC > 0
             ? Math.min(0.12, this.snowLwc + dt * 0.008 * Math.min(1, tempC / 8))
@@ -1632,8 +1783,10 @@ export class FooterBasinEngine {
       this.clearElapsed += dt;
       this.stepClearingAnimation(dt);
       if (this.clearElapsed >= this.clearDuration) {
-        if (this.clearMode === 'snow') this.snowBins.fill(0);
-        else if (this.clearMode === 'water') {
+        if (this.clearMode === 'snow') {
+          this.snowBins.fill(0);
+          this.snowU.fill(0);
+        } else if (this.clearMode === 'water') {
           this.waterH.fill(0);
           this.waterU.fill(0);
           this.waterV.fill(0);
@@ -1643,6 +1796,7 @@ export class FooterBasinEngine {
           this.iceCracks = [];
         } else if (this.clearMode === 'leaves') {
           this.leafBins.fill(0);
+          this.leafU.fill(0);
           this.leaves = [];
         } else if (this.clearMode === 'mist') {
           this.mistDensity.fill(0);

@@ -74,6 +74,10 @@ For sites emitting a strict `Content-Security-Policy` header:
 | `frame-src` | `https://embed.windy.com` | `<WeatherPill showRadar />` interactive Windy radar tab |
 | `img-src` / `style-src` | `'self' data:` | Procedural FFT frost textures and icicle masks via `--wfx-frost-*` / `--wfx-icicle-url` |
 
+### Mobile IMU Sensor Header Compatibility
+- If a host emits a strict `Permissions-Policy` header, include `accelerometer=(self), gyroscope=(self)` (do not send `accelerometer=(), gyroscope=()`) so mobile browsers can deliver `DeviceMotionEvent` / `GravitySensor` tilt readings cleanly.
+- On iOS Safari (`DeviceMotionEvent.requestPermission()`), `DeviceMotionController` automatically hooks direct `click` / `touchend` activations and surfaces an **Enable Motion** trigger in `<AtmosphereLayer />` / `<FooterBasin />` controls without requiring site-side scripts.
+
 If your site proxies weather and GeoIP through a first-party backend (`proxyUrl="/backend/api.php"`), you only need `'self'` in `connect-src` for those calls.
 
 ## 7. Auto-Update and Cache-Busting Workflow

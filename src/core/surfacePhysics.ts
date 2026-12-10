@@ -1,5 +1,7 @@
 import {
+  computeCoulombSlipAccelMs2,
   computeEvaporationRate,
+  computeMaterialFriction,
   estimateLiquidWaterContent,
   evaluateMohrCoulombSlough,
   fahrenheitToCelsius,
@@ -210,6 +212,8 @@ export interface ColliderState {
   pollenDust?: number | undefined;
   rimeNeedles?: RimeNeedle[] | undefined;
   sloughCooldown?: number | undefined;
+  /** Lateral surface snow slip velocity (px/s) driven by weather tribology + IMU gravity. */
+  snowSlideVel?: number | undefined;
   /** Previous scroll-compensated frame bounds for button/animation kinematic shedding. */
   kinPrevLeft?: number | undefined;
   kinPrevTop?: number | undefined;
@@ -3245,37 +3249,110 @@ export class SurfacePhysicsEngine {
         }
       }
 
-      // Tilted lateral snow avalanche + downhill corner spill + inversion detachment
-      const latShear = motionVec.active ? gX + iX * 0.85 : 0;
-      if (col.kind !== 'header' && Math.abs(latShear) > 0.08 && bins.length >= 2) {
-        const dir = latShear > 0 ? 1 : -1;
-        const rate = Math.min(0.42, dt * Math.abs(latShear) * 3.8);
+      // Weather-coupled Coulomb static/kinetic slip & grip across DOM surface snow
+      const snowFric = computeMaterialFriction({
+        material: 'snow',
+        tempC,
+        rhPct,
+        lwc: st.lwc ?? 0,
+        densityKgM3: st.snowDensityKgM3 ?? baseRho,
+        crustStrength: st.crustStrength ?? 0,
+        wetness: st.wetness ?? 0,
+      });
+      const slipAccelMs2 = motionVec.active
+        ? computeCoulombSlipAccelMs2(gX, gY, iX * 0.9, snowFric, Math.sign(st.snowSlideVel ?? 0))
+        : 0;
+      if (slipAccelMs2 === 0 && Math.abs(st.snowSlideVel ?? 0) < 6) {
+        st.snowSlideVel = 0;
+      } else {
+        let nextSlide = ((st.snowSlideVel ?? 0) + slipAccelMs2 * 65 * dt) * Math.exp(-dt * (2.2 + snowFric.muKinetic * 2.4));
+        if ((st.snowSlideVel ?? 0) !== 0 && nextSlide * (st.snowSlideVel ?? 0) < 0 && slipAccelMs2 === 0) {
+          nextSlide = 0;
+        }
+        st.snowSlideVel = Math.max(-420, Math.min(420, nextSlide));
+      }
+
+      const slideVel = st.snowSlideVel ?? 0;
+      if (col.kind !== 'header' && Math.abs(slideVel) > 1 && bins.length >= 2) {
+        const dir = slideVel > 0 ? 1 : -1;
+        const totalShiftBins = (Math.abs(slideVel) * dt) / Math.max(1, st.binWidth);
+        const subSteps = Math.max(1, Math.min(6, Math.ceil(totalShiftBins / 0.42)));
+        const fracPerStep = Math.min(0.44, totalShiftBins / subSteps);
         const start = dir > 0 ? bins.length - 1 : 0;
         const end = dir > 0 ? -1 : bins.length;
-        for (let i = start; i !== end; i -= dir) {
-          const cur = bins[i] ?? 0;
-          if (cur <= 0.2) continue;
-          const next = i + dir;
-          const move = cur * rate;
-          bins[i] = cur - move;
-          if (next >= 0 && next < bins.length) {
-            const cap = maxSnowDepthAtBin(col, next, globalMax);
-            const room = Math.max(0, cap - (bins[next] ?? 0));
-            const keep = Math.min(move, room);
-            bins[next] = (bins[next] ?? 0) + keep;
-            const overflow = move - keep;
-            if (overflow > 0.4 && this.sloughChunks.length < 52 && Math.random() < 0.35) {
+        for (let stepIdx = 0; stepIdx < subSteps; stepIdx++) {
+          for (let i = start; i !== end; i -= dir) {
+            const cur = bins[i] ?? 0;
+            if (cur <= 0.15) continue;
+            if (col.kind === 'wordart' && col.wordart && i + dir >= 0 && i + dir < bins.length) {
+              const t0 = col.wordart.topProfile[i] ?? -1;
+              const t1 = col.wordart.topProfile[i + dir] ?? -1;
+              if (t0 < 0 || t1 < 0 || Math.abs(t0 - t1) > 9) {
+                // Gap between letters: spill snow chunk off shoulder
+                const move = cur * fracPerStep;
+                bins[i] = cur - move;
+                if (move > 0.35 && this.sloughChunks.length < 52 && Math.random() < 0.45) {
+                  const sx = col.left + (i + 0.5) * st.binWidth;
+                  const sy = colliderTopYAt(col, (i + 0.5) * st.binWidth) ?? col.top;
+                  this.sloughChunks.push({
+                    x: sx,
+                    y: sy - 2,
+                    vx: slideVel * 0.55 + gX * 45,
+                    vy: gY * 45,
+                    width: 6,
+                    height: Math.min(6, 2.5 + move),
+                    rot: (Math.random() - 0.5) * 0.4,
+                    rotSpeed: dir * 2.5,
+                    densityKgM3: st.snowDensityKgM3 ?? baseRho,
+                    lwc: st.lwc ?? 0,
+                    alpha: 0.92,
+                    mode: 'slab_fracture',
+                    sourceEl: col.el,
+                  });
+                }
+                continue;
+              }
+            }
+            const next = i + dir;
+            const move = cur * fracPerStep;
+            bins[i] = cur - move;
+            if (next >= 0 && next < bins.length) {
+              const cap = maxSnowDepthAtBin(col, next, globalMax);
+              const room = Math.max(0, cap - (bins[next] ?? 0));
+              const keep = Math.min(move, room);
+              bins[next] = (bins[next] ?? 0) + keep;
+              const overflow = move - keep;
+              if (overflow > 0.35 && this.sloughChunks.length < 52 && Math.random() < 0.38) {
+                const edgeX = col.left + (dir > 0 ? col.width - 2 : 2);
+                const edgeY = colliderTopYAt(col, dir > 0 ? col.width - 2 : 2) ?? col.top;
+                this.sloughChunks.push({
+                  x: edgeX,
+                  y: edgeY - 2,
+                  vx: slideVel * 0.6 + gX * 45,
+                  vy: gY * 45,
+                  width: 6,
+                  height: Math.min(6, 2.5 + overflow),
+                  rot: (Math.random() - 0.5) * 0.4,
+                  rotSpeed: dir * 2.5,
+                  densityKgM3: st.snowDensityKgM3 ?? baseRho,
+                  lwc: st.lwc ?? 0,
+                  alpha: 0.92,
+                  mode: 'slab_fracture',
+                  sourceEl: col.el,
+                });
+              }
+            } else if (move > 0.3 && this.sloughChunks.length < 52 && Math.random() < 0.55) {
               const edgeX = col.left + (dir > 0 ? col.width - 2 : 2);
               const edgeY = colliderTopYAt(col, dir > 0 ? col.width - 2 : 2) ?? col.top;
               this.sloughChunks.push({
                 x: edgeX,
                 y: edgeY - 2,
-                vx: dir * (28 + Math.abs(latShear) * 45) + gX * 40,
-                vy: gY * 40,
-                width: 6,
-                height: Math.min(6, 2.5 + overflow),
+                vx: slideVel * 0.65 + gX * 55,
+                vy: gY * 55,
+                width: 7,
+                height: Math.min(7, 2.8 + move),
                 rot: (Math.random() - 0.5) * 0.4,
-                rotSpeed: dir * 2.5,
+                rotSpeed: dir * 3.1,
                 densityKgM3: st.snowDensityKgM3 ?? baseRho,
                 lwc: st.lwc ?? 0,
                 alpha: 0.92,
@@ -3283,24 +3360,6 @@ export class SurfacePhysicsEngine {
                 sourceEl: col.el,
               });
             }
-          } else if (move > 0.35 && this.sloughChunks.length < 52 && Math.random() < 0.5) {
-            const edgeX = col.left + (dir > 0 ? col.width - 2 : 2);
-            const edgeY = colliderTopYAt(col, dir > 0 ? col.width - 2 : 2) ?? col.top;
-            this.sloughChunks.push({
-              x: edgeX,
-              y: edgeY - 2,
-              vx: dir * (32 + Math.abs(latShear) * 55) + gX * 50,
-              vy: gY * 50,
-              width: 7,
-              height: Math.min(7, 2.8 + move),
-              rot: (Math.random() - 0.5) * 0.4,
-              rotSpeed: dir * 3.1,
-              densityKgM3: st.snowDensityKgM3 ?? baseRho,
-              lwc: st.lwc ?? 0,
-              alpha: 0.92,
-              mode: 'slab_fracture',
-              sourceEl: col.el,
-            });
           }
         }
       }
@@ -3505,11 +3564,19 @@ export class SurfacePhysicsEngine {
           shimmerPhase: Math.random() * Math.PI * 2,
         });
       }
+      const filmFric = computeMaterialFriction({
+        material: 'water',
+        tempC,
+        rhPct,
+        wetness: st.wetness ?? (isWet ? 0.6 : 0.2),
+        isSurfaceFilm: true,
+      });
+      const dripLatAccel = motionVec.active ? computeCoulombSlipAccelMs2(gX, gY, iX, filmFric, 0) : 0;
       for (let d = st.drips.length - 1; d >= 0; d--) {
         const drip = st.drips[d]!;
         drip.shimmerPhase += dt * 4;
-        if (motionVec.active && Math.abs(gX) > 0.08) {
-          drip.relX = Math.max(0.03, Math.min(0.97, drip.relX + (gX * 42 * dt) / Math.max(24, col.width)));
+        if (motionVec.active && dripLatAccel !== 0) {
+          drip.relX = Math.max(0.03, Math.min(0.97, drip.relX + (dripLatAccel * 8.5 * dt) / Math.max(24, col.width)));
         }
         const relX = col.width * drip.relX;
         const dropX = col.left + relX;
@@ -3646,11 +3713,18 @@ export class SurfacePhysicsEngine {
         }
       }
 
+      const leafFric = computeMaterialFriction({
+        material: 'leaves',
+        tempC,
+        rhPct,
+        wetness: st.wetness ?? (rhPct >= 80 ? 0.65 : 0.12),
+      });
+      const leafSlipAccel = motionVec.active ? computeCoulombSlipAccelMs2(gX, gY, iX, leafFric, 0) : 0;
       for (let l = st.leaves.length - 1; l >= 0; l--) {
         const lf = st.leaves[l]!;
         lf.flutterPhase += dt * (2.5 + windMph * 0.12);
-        if (motionVec.active && Math.abs(gX) > 0.42) {
-          lf.relX += gX * 48 * dt;
+        if (motionVec.active && leafSlipAccel !== 0) {
+          lf.relX += leafSlipAccel * 14 * dt;
         }
         const lx = col.left + lf.relX;
         const ly = (colliderTopYAt(col, lf.relX) ?? col.top) + 0.9;
@@ -3660,11 +3734,11 @@ export class SurfacePhysicsEngine {
         const motionLift =
           motionVec.active &&
           (motionVec.shakeG > 0.75 ||
-            Math.abs(gX) > 0.55 ||
+            Math.abs(leafSlipAccel) > 1.2 ||
             gY < -0.15 ||
             lf.relX < -4 ||
             lf.relX > col.width + 4) &&
-          (Math.random() < dt * 1.4 || gY < -0.15 || lf.relX < -4 || lf.relX > col.width + 4);
+          (Math.random() < dt * Math.max(1.4, Math.abs(leafSlipAccel) * 0.8) || gY < -0.15 || lf.relX < -4 || lf.relX > col.width + 4);
         const burstNear = this.pointer.bursts.some(
           (b) => b.age < 0.1 && Math.hypot(lx - b.x, ly - b.y) < 120,
         );

@@ -1299,3 +1299,161 @@ export function computeMagnusAcceleration(
     ay: c * relVx,
   };
 }
+
+export type FrictionMaterial = 'snow' | 'water' | 'ice' | 'leaves' | 'mist';
+
+export interface MaterialFrictionInput {
+  material: FrictionMaterial;
+  tempC: number;
+  rhPct?: number | undefined;
+  lwc?: number | undefined;
+  densityKgM3?: number | undefined;
+  crustStrength?: number | undefined;
+  wetness?: number | undefined;
+  isSurfaceFilm?: boolean | undefined;
+}
+
+export interface MaterialFrictionResult {
+  muStatic: number;
+  muKinetic: number;
+  cohesionAccelMs2: number;
+  slipAngleDeg: number;
+  viscosityPas: number;
+  gripLabel: string;
+}
+
+/**
+ * Computes weather-coupled static/kinetic Coulomb friction coefficients,
+ * cohesion resistance, and Kestin et al. (1978) dynamic water viscosity from
+ * active meteorology & snowpack state:
+ *   - Snow: Colbeck (1988); Baurle et al. (2006); Mellor (1975)
+ *   - Ice: Bowden & Hughes (1939); Oksanen & Keinonen (1982); Makkonen & Tikanmaki (2014)
+ *   - Water / Leaves: Furmidge (1962) contact-angle retention & Kestin et al. (1978) viscosity
+ */
+export function computeMaterialFriction(input: MaterialFrictionInput): MaterialFrictionResult {
+  const tempC = input.tempC;
+  const rh = clamp(input.rhPct ?? 65, 5, 100);
+  const lwc = clamp(input.lwc ?? 0, 0, 0.3);
+  const density = clamp(input.densityKgM3 ?? 120, 45, 920);
+  const crust = clamp(input.crustStrength ?? 0, 0, 1);
+  const wetness = clamp(input.wetness ?? 0, 0, 1);
+  const waterViscPas = clamp(0.001791 * Math.exp(-0.0258 * clamp(tempC, -5, 45)), 0.0005, 0.0024);
+
+  let muStatic: number;
+  let muKinetic: number;
+  let cohesionAccelMs2: number;
+  let gripLabel: string;
+
+  if (input.material === 'water') {
+    if (input.isSurfaceFilm) {
+      muStatic = clamp(0.16 - 0.10 * wetness, 0.05, 0.18);
+      muKinetic = clamp(muStatic * 0.55, 0.025, 0.10);
+      cohesionAccelMs2 = clamp(0.26 * (1 - wetness * 0.55), 0.06, 0.32);
+      gripLabel = wetness > 0.5 ? 'Wet Film' : 'Thin Dew';
+    } else {
+      muStatic = 0.012;
+      muKinetic = 0.008;
+      cohesionAccelMs2 = 0;
+      gripLabel = 'Fluid';
+    }
+  } else if (input.material === 'ice') {
+    if (tempC >= -2 || wetness > 0.3) {
+      muStatic = clamp(0.065 - wetness * 0.02, 0.04, 0.08);
+      muKinetic = clamp(muStatic * 0.48, 0.02, 0.045);
+      cohesionAccelMs2 = 0.06;
+      gripLabel = 'Slick Wet Ice';
+    } else {
+      muStatic = clamp(0.08 + (-2 - tempC) * 0.009, 0.08, 0.26);
+      muKinetic = clamp(muStatic * 0.50, 0.04, 0.14);
+      cohesionAccelMs2 = 0.12 + (tempC < -10 ? 0.12 : 0);
+      gripLabel = tempC < -12 ? 'Cold Dry Ice' : 'Glaze Ice';
+    }
+  } else if (input.material === 'leaves') {
+    if (wetness >= 0.45 || rh >= 82) {
+      muStatic = clamp(0.68 + wetness * 0.12, 0.66, 0.82);
+      muKinetic = 0.40;
+      cohesionAccelMs2 = 1.15;
+      gripLabel = 'Wet Cling';
+    } else if (wetness < 0.25 && rh < 70) {
+      muStatic = 0.24;
+      muKinetic = 0.13;
+      cohesionAccelMs2 = 0.08;
+      gripLabel = 'Dry Leaf';
+    } else {
+      muStatic = 0.42;
+      muKinetic = 0.24;
+      cohesionAccelMs2 = 0.42;
+      gripLabel = 'Damp Leaf';
+    }
+  } else if (input.material === 'snow') {
+    if (lwc >= 0.07 || (tempC > 1.5 && wetness > 0.4)) {
+      muStatic = clamp(0.18 - lwc * 0.35, 0.11, 0.20);
+      muKinetic = clamp(muStatic * 0.42, 0.05, 0.10);
+      cohesionAccelMs2 = 0.12;
+      gripLabel = 'Lubricated Slush';
+    } else if (tempC <= -8 && lwc < 0.01 && density < 160 && crust < 0.25) {
+      muStatic = clamp(0.24 + (tempC + 20) * 0.004, 0.22, 0.30);
+      muKinetic = clamp(muStatic * 0.48, 0.10, 0.15);
+      cohesionAccelMs2 = 0.16 + crust * 0.3;
+      gripLabel = 'Dry Powder';
+    } else if (
+      (tempC >= -2.5 && lwc >= 0.01 && lwc < 0.07) ||
+      (rh >= 78 && tempC > -3.0 && tempC <= 1.2 && crust < 0.45)
+    ) {
+      muStatic = clamp(0.56 + (0.04 - Math.abs(lwc - 0.035)) * 2.4, 0.52, 0.68);
+      muKinetic = clamp(muStatic * 0.54, 0.26, 0.38);
+      cohesionAccelMs2 = 0.85 + crust * 0.6;
+      gripLabel = 'Sticky Pack';
+    } else if (crust >= 0.35) {
+      muStatic = clamp(0.45 + crust * 0.32, 0.45, 0.74);
+      muKinetic = 0.14;
+      cohesionAccelMs2 = 0.75 + crust * 1.1;
+      gripLabel = 'Sintered Crust';
+    } else {
+      muStatic = clamp(0.36 + (tempC + 8) * 0.012 + crust * 0.22, 0.32, 0.48);
+      muKinetic = clamp(muStatic * 0.50, 0.14, 0.25);
+      cohesionAccelMs2 = 0.35 + crust * 0.45;
+      gripLabel = 'Packed Snow';
+    }
+  } else {
+    muStatic = 0;
+    muKinetic = 0.02;
+    cohesionAccelMs2 = 0;
+    gripLabel = 'Gas/Mist';
+  }
+
+  return {
+    muStatic: Number(muStatic.toFixed(3)),
+    muKinetic: Number(muKinetic.toFixed(3)),
+    cohesionAccelMs2: Number(cohesionAccelMs2.toFixed(3)),
+    slipAngleDeg: Number(((Math.atan(muStatic) * 180) / Math.PI).toFixed(1)),
+    viscosityPas: Number(waterViscPas.toFixed(6)),
+    gripLabel,
+  };
+}
+
+/**
+ * Evaluates net lateral Coulomb slip acceleration (m/s^2) given gravity
+ * components `(gx, gy)`, D'Alembert inertial push `ix`, and material tribology.
+ * Returns `0` while static friction holds the mass in place.
+ */
+export function computeCoulombSlipAccelMs2(
+  gx: number,
+  gy: number,
+  ix: number,
+  fric: MaterialFrictionResult,
+  currentVelSign = 0,
+): number {
+  const G = 9.80665;
+  const drive = (gx + ix) * G;
+  const normalG = Math.max(0, gy) * G;
+  if (currentVelSign === 0) {
+    const breakaway = fric.muStatic * normalG + fric.cohesionAccelMs2;
+    if (Math.abs(drive) <= breakaway) return 0;
+    const resist = fric.muKinetic * normalG + fric.cohesionAccelMs2 * 0.25;
+    const net = Math.abs(drive) - resist;
+    return Math.sign(drive) * Math.max(0.15, net);
+  }
+  const resist = fric.muKinetic * normalG + fric.cohesionAccelMs2 * 0.25;
+  return drive - currentVelSign * resist;
+}

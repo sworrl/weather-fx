@@ -64,6 +64,8 @@ import {
   computeLogWindProfileFactor,
   computeStrouhalFlutterHz,
   computeMagnusAcceleration,
+  computeMaterialFriction,
+  computeCoulombSlipAccelMs2,
   computeSolarPosition,
   computeLunarPosition,
   computePhysicalSkyPalette,
@@ -2380,5 +2382,209 @@ describe('v1.11.0 IMU gravity parity, peer-reviewed physics & Saint-Venant basin
     for (let t = 0; t < 30; t++) snowInv.step(0.04);
     const snowAfter = Array.from(snowInv.getSnowProfile()).reduce((a, b) => a + b, 0);
     assert.ok(snowAfter < snowBefore * 0.9, 'inverted phone should spill snow upward out of the basin');
+  });
+});
+
+describe('v1.12.0 cross-platform IMU signs and weather-driven slip/grip tribology', () => {
+  it('handles W3C Android properAcceleration vs iOS gravity coordinates cleanly', () => {
+    // Android Chrome upright stationary: ay = +9.80665 (normal force opposing gravity) -> gy = +1
+    const androidUpright = fuseImuMotionSample({
+      ax: 0,
+      ay: 9.80665,
+      az: 0,
+      properAcceleration: true,
+      prevGravityX: 0,
+      prevGravityY: 1,
+      prevGravityZ: 0,
+      dt: 0.016,
+    });
+    assert.ok(androidUpright.gravityY > 0.98 && Math.abs(androidUpright.gravityX) < 0.05);
+
+    // Android Chrome tilted 90 deg right: ax = -9.80665 -> gx = +1
+    const androidRight = fuseImuMotionSample({
+      ax: -9.80665,
+      ay: 0,
+      az: 0,
+      properAcceleration: true,
+      prevGravityX: 1,
+      prevGravityY: 0,
+      prevGravityZ: 0,
+      dt: 0.016,
+    });
+    assert.ok(androidRight.gravityX > 0.98 && Math.abs(androidRight.gravityY) < 0.05);
+
+    // iOS Safari tilted 90 deg left: ax = -9.80665 (properAcceleration: false) -> gx = -1
+    const iosLeft = fuseImuMotionSample({
+      ax: -9.80665,
+      ay: 0,
+      az: 0,
+      properAcceleration: false,
+      prevGravityX: -1,
+      prevGravityY: 0,
+      prevGravityZ: 0,
+      dt: 0.016,
+    });
+    assert.ok(iosLeft.gravityX < -0.98);
+  });
+
+  it('computes realistic weather-metric friction ordering across snow, leaves, ice, and water', () => {
+    const stickyPack = computeMaterialFriction({
+      material: 'snow',
+      tempC: -0.5,
+      rhPct: 86,
+      lwc: 0.035,
+      densityKgM3: 180,
+      crustStrength: 0.15,
+    });
+    const slush = computeMaterialFriction({
+      material: 'snow',
+      tempC: 2.5,
+      rhPct: 92,
+      lwc: 0.12,
+      wetness: 0.7,
+    });
+    const coldPowder = computeMaterialFriction({
+      material: 'snow',
+      tempC: -14,
+      rhPct: 45,
+      lwc: 0,
+      densityKgM3: 75,
+      crustStrength: 0.05,
+    });
+    assert.ok(slush.muStatic < stickyPack.muStatic, 'lubricated slush should slip sooner than sticky packing snow');
+    assert.ok(coldPowder.muStatic < stickyPack.muStatic, 'cold powder should have lower grip than sticky packing snow');
+
+    const dryLeaf = computeMaterialFriction({ material: 'leaves', tempC: 14, rhPct: 48, wetness: 0.05 });
+    const wetLeaf = computeMaterialFriction({ material: 'leaves', tempC: 12, rhPct: 94, wetness: 0.8 });
+    assert.ok(wetLeaf.muStatic > dryLeaf.muStatic * 2, 'wet plastered leaves must grip much harder than dry leaves');
+
+    const wetIce = computeMaterialFriction({ material: 'ice', tempC: 0.2, wetness: 0.6 });
+    const coldIce = computeMaterialFriction({ material: 'ice', tempC: -18, wetness: 0.0 });
+    assert.ok(wetIce.muStatic < coldIce.muStatic, 'near-melting ice must be slicker than -18C dry ice');
+
+    const coldWater = computeMaterialFriction({ material: 'water', tempC: 1 });
+    const warmWater = computeMaterialFriction({ material: 'water', tempC: 28 });
+    assert.ok(coldWater.viscosityPas > warmWater.viscosityPas, 'cold water viscosity must exceed warm water');
+
+    // Static grip holds at gentle 12 deg tilt on sticky packing snow
+    const deg12 = (12 * Math.PI) / 180;
+    assert.equal(computeCoulombSlipAccelMs2(Math.sin(deg12), Math.cos(deg12), 0, stickyPack, 0), 0);
+  });
+
+  it('grips piled DOM snow at gentle tilt and slides cleanly at steep tilt in SurfacePhysicsEngine', () => {
+    const engine = new SurfacePhysicsEngine();
+    const fakeEl = {
+      nodeType: 1,
+      tagName: 'DIV',
+      contains: () => false,
+      style: { setProperty: () => {}, removeProperty: () => {} },
+    } as unknown as Element;
+    const bins = new Float32Array(20);
+    for (let i = 0; i < 10; i++) bins[i] = 10;
+    const col: ActiveCollider = {
+      el: fakeEl,
+      kind: 'card',
+      fixed: false,
+      zOrder: 1,
+      borderRadius: 8,
+      borderBottomRadius: 8,
+      ringOutset: 0,
+      left: 100,
+      top: 100,
+      width: 120,
+      height: 80,
+      right: 220,
+      bottom: 180,
+      state: {
+        binWidth: 6,
+        snowBins: bins,
+        drips: [],
+        icicles: [],
+        leaves: [],
+        lastWidth: 120,
+        lwc: 0.035,
+        snowDensityKgM3: 170,
+        crustStrength: 0.25,
+      },
+    };
+    engine.colliders = [col];
+
+    // Gentle 10 deg tilt on sticky packing snow (~31F): must stay gripped (snowSlideVel === 0)
+    const gentleRad = (10 * Math.PI) / 180;
+    engine.setDeviceMotion({
+      active: true,
+      mobile: true,
+      permission: 'granted',
+      tiltX: Math.sin(gentleRad),
+      tiltY: Math.cos(gentleRad),
+      gravityX: Math.sin(gentleRad),
+      gravityY: Math.cos(gentleRad),
+      gravityZ: 0,
+      joltX: 0,
+      joltY: 0,
+      shakeG: 0,
+    });
+    engine.step(0.04, 'snow', 2, 'winter', 2, [], { tempF: 31, humidity: 86 });
+    assert.equal(col.state.snowSlideVel ?? 0, 0, 'sticky packing snow should hold static grip at 10 deg tilt');
+
+    // Steep 50 deg tilt on cold powder (~10F): must break static friction, slide right, and build slide velocity
+    col.state.lwc = 0;
+    col.state.crustStrength = 0.05;
+    col.state.snowDensityKgM3 = 80;
+    const steepRad = (50 * Math.PI) / 180;
+    engine.setDeviceMotion({
+      active: true,
+      mobile: true,
+      permission: 'granted',
+      tiltX: Math.sin(steepRad),
+      tiltY: Math.cos(steepRad),
+      gravityX: Math.sin(steepRad),
+      gravityY: Math.cos(steepRad),
+      gravityZ: 0,
+      joltX: 0,
+      joltY: 0,
+      shakeG: 0,
+    });
+    for (let s = 0; s < 12; s++) {
+      engine.step(0.04, 'snow', 2, 'winter', 2, [], { tempF: 10, humidity: 45 });
+    }
+    assert.ok((col.state.snowSlideVel ?? 0) > 25, 'powder snow at 50 deg tilt should accelerate rapidly downhill');
+    assert.ok((col.state.snowBins[14] ?? 0) > 0, 'snow mass should slide into right-side bins');
+  });
+
+  it('banks basin snow briskly under tilt via momentum advection and wakes isIdle() when tilted', () => {
+    const basin = new FooterBasinEngine();
+    basin.resize(600, 320);
+    basin.setFillLevel('mid');
+    basin.setWeather(true, 'snow', 3, 'winter', 4, 10, 48);
+    basin.seedInitialFill('snow', 2);
+    const before = Array.from(basin.getSnowProfile()).reduce((a, b) => a + b, 0);
+
+    // Tilting phone 50 deg right must keep isIdle() === false and slide majority of snow right within ~1.2s
+    const steepRad = (50 * Math.PI) / 180;
+    basin.setDeviceMotion({
+      active: true,
+      mobile: true,
+      permission: 'granted',
+      tiltX: Math.sin(steepRad),
+      tiltY: Math.cos(steepRad),
+      gravityX: Math.sin(steepRad),
+      gravityY: Math.cos(steepRad),
+      gravityZ: 0,
+      joltX: 0,
+      joltY: 0,
+      shakeG: 0,
+    });
+    assert.equal(basin.isIdle(), false);
+    for (let t = 0; t < 30; t++) {
+      basin.step(0.04);
+    }
+    const arr = basin.getSnowProfile();
+    const after = Array.from(arr).reduce((a, b) => a + b, 0);
+    const half = Math.floor(arr.length / 2);
+    const leftSum = Array.from(arr.slice(0, half)).reduce((a, b) => a + b, 0);
+    const rightSum = Array.from(arr.slice(half)).reduce((a, b) => a + b, 0);
+    assert.ok(rightSum > leftSum * 1.5, `expected right bank > 1.5x left bank within 1.2s (L=${leftSum.toFixed(1)}, R=${rightSum.toFixed(1)})`);
+    assert.ok(Math.abs(after - before) / Math.max(1, before) < 0.08, 'bulk snow advection should preserve mass within compaction loss');
   });
 });

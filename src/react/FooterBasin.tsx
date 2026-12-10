@@ -96,8 +96,10 @@ export function FooterBasin({
     basinLevel,
     setBasinLevel,
     getDeviceMotion,
+    deviceMotionActive,
     deviceMotionPermission,
     requestDeviceMotionPermission,
+    simulatedTiltDeg,
     performanceProfile,
     performanceGovernor,
     demoMode,
@@ -415,6 +417,9 @@ export function FooterBasin({
     window.addEventListener('pointermove', onMove, { passive: true });
     window.addEventListener('pointerdown', onDown, { passive: true });
     window.addEventListener('pointerleave', onLeave, { passive: true });
+    const onMotionWake = () => wakeLoop();
+    window.addEventListener('devicemotion', onMotionWake, { passive: true });
+    window.addEventListener('deviceorientation', onMotionWake, { passive: true });
 
     const onVis = () => {
       if (document.hidden && rafId) {
@@ -447,9 +452,15 @@ export function FooterBasin({
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerdown', onDown);
       window.removeEventListener('pointerleave', onLeave);
+      window.removeEventListener('devicemotion', onMotionWake);
+      window.removeEventListener('deviceorientation', onMotionWake);
       document.removeEventListener('visibilitychange', onVis);
     };
   }, [enabled, height, registerBasinSink, registerBasinEngine, notifyBasinHud]);
+
+  useEffect(() => {
+    wakeRef.current?.();
+  }, [deviceMotionActive, simulatedTiltDeg]);
 
   useEffect(() => {
     const engine = engineRef.current;
@@ -461,6 +472,10 @@ export function FooterBasin({
       if (spec) engine.setPreferredClearingMethod(spec.mode, spec.id);
     }
   }, [basinClearingMethod]);
+
+  useEffect(() => {
+    wakeRef.current?.();
+  }, [deviceMotionActive, simulatedTiltDeg]);
 
   useEffect(() => {
     const engine = engineRef.current;
