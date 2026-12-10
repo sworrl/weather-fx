@@ -1,11 +1,14 @@
 /**
  * Peer-reviewed atmospheric microphysics, snow mechanics, and optical visibility equations:
  *   1. Psychrometrics & ice supersaturation: Alduchov & Eskridge (1996, J. Appl. Meteorol. 35:601).
- *   2. Snowpack density: Hedstrom & Pomeroy (1998, Hydrol. Process. 12:1611); threshold saltation:
- *      Li & Pomeroy (1997, J. Geophys. Res. 102:21955).
- *   3. Cohesive snow slab / wet-snow sloughing: Mohr-Coulomb failure criterion — Mellor (1975,
- *      IAHS 114), Reiweger, Gaume & Schweizer (2015, Geophys. Res. Lett. 42), Bobillier et al.
- *      (2020, The Cryosphere 14).
+ *   2. Snowpack density, compaction, thermal conductivity & drift: Hedstrom & Pomeroy (1998,
+ *      Hydrol. Process. 12:1611); Kojima (1967, Physics of Snow and Ice 1); Anderson (1976,
+ *      NOAA Tech. Rep. NWS-19); Jordan (1991, CRREL Rep. 91-16, SNTHERM.89); Brun et al. (1989,
+ *      J. Glaciol. 35:333); Sturm et al. (1997, J. Glaciol. 43:26); Li & Pomeroy (1997, J. Geophys.
+ *      Res. 102:21955); Pomeroy & Gray (1990, Water Resour. Res. 26:1583); Liston et al. (2007).
+ *   3. Cohesive snow slab / sintering / wet-snow sloughing: Mohr-Coulomb failure criterion — Mellor
+ *      (1975, IAHS 114), Colbeck (1997, J. Glaciol.), Szabo & Schneebeli (2007, Geophys. Res.
+ *      Lett. 34), Reiweger, Gaume & Schweizer (2015, Geophys. Res. Lett. 42), Bobillier et al. (2020).
  *   4. Ice crystal habit & terminal velocity: Nakaya (1954), Libbrecht (2005 Rep. Prog. Phys. 68;
  *      2022), and Heymsfield & Westbrook (2010, J. Atmos. Sci. 67:2469) Best-number model.
  *   5. Raindrop & hail spectra / fall speeds: Marshall & Palmer (1948, J. Meteorol. 5:165), Beard
@@ -94,10 +97,35 @@ export interface SnowpackEnergyInput {
 export interface SnowpackEnergyResult {
   meltPx: number;
   sublimationPx: number;
+  compactionSettlementPx: number;
   nextLwc: number;
   nextDensityKgM3: number;
   nextCrustStrength: number;
   nextAlbedo: number;
+  thermalConductivityWmK: number;
+}
+
+export interface SnowCompactionInput {
+  depthPx: number;
+  densityKgM3: number;
+  tempC: number;
+  lwc: number;
+  windMph?: number | undefined;
+  dt: number;
+  /** Optional speedup factor so multi-hour snow settling plays legibly on UI timescales. Default: 1. */
+  timeAcceleration?: number | undefined;
+}
+
+export interface SnowCompactionResult {
+  nextDensityKgM3: number;
+  nextDepthPx: number;
+  settlementPx: number;
+  strainRatePerSec: number;
+  metamorphicRatePerSec: number;
+  overburdenRatePerSec: number;
+  windPackingRatePerSec: number;
+  sweKgM2: number;
+  compactionRatio: number;
 }
 
 export interface ThermalIndices {
@@ -421,6 +449,157 @@ export function saltationThresholdMph(densityKgM3: number, lwc: number): number 
 }
 
 /**
+ * Sturm, Holmgren, Konig & Morris (1997, J. Glaciol. 43:26-41) empirical effective thermal
+ * conductivity of seasonal snow k_eff (W/(m*K)) from bulk density rho (kg/m^3).
+ */
+export function computeSnowThermalConductivity(densityKgM3: number): number {
+  const rhoGcm3 = clamp(densityKgM3, 50, 650) / 1000;
+  if (rhoGcm3 < 0.156) {
+    return clamp(0.023 + 0.234 * rhoGcm3, 0.024, 0.12);
+  }
+  return clamp(0.138 - 1.01 * rhoGcm3 + 3.233 * rhoGcm3 * rhoGcm3, 0.055, 1.15);
+}
+
+/**
+ * Pomeroy & Gray (1990, Water Resour. Res. 26:1583) & Tabler (1975) normalized snow
+ * transport mass flux index (saltation + turbulent suspension) once 10 m wind exceeds
+ * the Li & Pomeroy (1997) threshold.
+ */
+export function computeWindDriftMassFlux(
+  windMph: number,
+  densityKgM3: number,
+  lwc: number,
+): number {
+  const uSaltMph = saltationThresholdMph(densityKgM3, lwc);
+  if (windMph <= uSaltMph) return 0;
+  const uMs = windMph * 0.44704;
+  const uSaltMs = uSaltMph * 0.44704;
+  const excessCube = Math.max(0, uMs * uMs * uMs - uSaltMs * uSaltMs * uSaltMs);
+  return clamp((excessCube / 2200) * (1 - clamp(lwc * 5.5, 0, 0.85)), 0, 2.5);
+}
+
+/**
+ * Colbeck (1997, J. Glaciol.) & Szabo & Schneebeli (2007, Geophys. Res. Lett. 34)
+ * thermally activated ice-grain neck sintering strength factor. Sub-freezing temps near 0C
+ * sinter rapidly via surface diffusion/vapor transport; bitter cold sinters far more slowly.
+ */
+export function snowNeckSinterFactor(
+  sinterAgeSec: number,
+  tempC: number,
+  crustStrength = 0,
+): number {
+  const age = Math.max(0.25, sinterAgeSec);
+  const tK = clamp(tempC, -45, 2) + 273.15;
+  const arrhenius = Math.exp(-5.4e3 * (1 / tK - 1 / 273.15));
+  const neckGrowth = 0.42 + 0.85 * clamp(Math.sqrt(age / 32) * arrhenius, 0, 1.35);
+  return neckGrowth * (1 + clamp(crustStrength, 0, 1) * 2.4);
+}
+
+/**
+ * Multi-mechanism viscoplastic snow compaction solver conserving dry snow water equivalent
+ * (SWE = rho * h):
+ *   1. Viscous overburden creep: Kojima (1967) & Anderson (1976, NWS-19) viscosity eta(T, rho).
+ *   2. Equi-temperature destructive metamorphism: Jordan (1991, SNTHERM.89) low-density settling.
+ *   3. Wet-snow capillary lubrication: Brun et al. (1989, Crocus) & Colbeck (1979).
+ *   4. Saltation wind-packing: Liston et al. (2007, SnowModel) & Vionnet et al. (2012).
+ */
+export function stepSnowCompaction(input: SnowCompactionInput): SnowCompactionResult {
+  const depthPx = Math.max(0, input.depthPx);
+  const rho0 = clamp(input.densityKgM3, 60, 480);
+  const maxCompactedRho = 460;
+  const hM = clamp(depthPx * 0.012, 0, 3.6);
+  const sweKgM2 = rho0 * hM;
+
+  if (depthPx <= 0.1 || input.dt <= 0) {
+    return {
+      nextDensityKgM3: rho0,
+      nextDepthPx: depthPx,
+      settlementPx: 0,
+      strainRatePerSec: 0,
+      metamorphicRatePerSec: 0,
+      overburdenRatePerSec: 0,
+      windPackingRatePerSec: 0,
+      sweKgM2: Number(sweKgM2.toFixed(3)),
+      compactionRatio: 1,
+    };
+  }
+
+  const tBelowZeroK = Math.max(0, -Math.min(0, input.tempC));
+  const lwc = clamp(input.lwc, 0, 0.14);
+  const dt = Math.max(0, Math.min(0.25, input.dt));
+  const accel = clamp(input.timeAcceleration ?? 1, 1, 1200);
+
+  // 1. Kojima (1967) / Anderson (1976) viscoplastic overburden creep
+  const g = 9.81;
+  const overburdenPa = 0.5 * rho0 * g * Math.max(0.015, hM);
+  const eta0 = 3.6e6;
+  const c3 = 0.08;
+  const c4 = 0.021;
+  const etaC = eta0 * Math.exp(c3 * tBelowZeroK + c4 * rho0);
+  const wetBoost = 1 + 12.5 * lwc;
+  const overburdenRatePerSec = (overburdenPa / Math.max(1e4, etaC)) * wetBoost;
+
+  // 2. Jordan (1991, SNTHERM.89) destructive metamorphism settling (fastest at fresh low density)
+  const excessRho = Math.max(0, rho0 - 150);
+  const c1 = 2.778e-6;
+  const c2 = 0.04;
+  const metamorphicRatePerSec =
+    c1 * Math.exp(-c2 * tBelowZeroK - excessRho / 46) * (1 + 8.0 * lwc);
+
+  // 3. Liston et al. (2007) mechanical wind-packing above saltation threshold
+  const driftFlux = computeWindDriftMassFlux(input.windMph ?? 0, rho0, lwc);
+  const windPackingRatePerSec = driftFlux > 0 && rho0 < 340 ? driftFlux * 1.4e-5 : 0;
+
+  const strainRatePerSec = overburdenRatePerSec + metamorphicRatePerSec + windPackingRatePerSec;
+  const fracCompact = clamp(strainRatePerSec * dt * accel, 0, 0.04);
+  const nextDensityKgM3 = clamp(rho0 / Math.max(0.5, 1 - fracCompact), rho0, maxCompactedRho);
+  const compactionRatio = rho0 / nextDensityKgM3;
+  const nextDepthPx = Math.max(0.1, depthPx * compactionRatio);
+  const settlementPx = Math.max(0, depthPx - nextDepthPx);
+
+  return {
+    nextDensityKgM3: Number(nextDensityKgM3.toFixed(2)),
+    nextDepthPx: Number(nextDepthPx.toFixed(4)),
+    settlementPx: Number(settlementPx.toFixed(5)),
+    strainRatePerSec: Number(strainRatePerSec.toExponential(4)),
+    metamorphicRatePerSec: Number(metamorphicRatePerSec.toExponential(4)),
+    overburdenRatePerSec: Number(overburdenRatePerSec.toExponential(4)),
+    windPackingRatePerSec: Number(windPackingRatePerSec.toExponential(4)),
+    sweKgM2: Number((nextDensityKgM3 * nextDepthPx * 0.012).toFixed(3)),
+    compactionRatio: Number(compactionRatio.toFixed(6)),
+  };
+}
+
+/**
+ * Ashton (1986) & Lepparanta (1983) modified Stefan ice accretion with Sturm et al. (1997)
+ * insulating snowpack thermal resistance. Returns updated ice thickness in mm.
+ */
+export function stepStefanIceThicknessMm(
+  iceThicknessMm: number,
+  tempC: number,
+  snowDepthPx = 0,
+  snowDensityKgM3 = 120,
+  windMph = 6,
+  dt = 0.016,
+): number {
+  const hIceMm = Math.max(0.5, iceThicknessMm);
+  if (tempC >= -0.2 || dt <= 0) {
+    const meltMm = tempC > 0 ? Math.max(0, tempC) * (0.04 + windMph * 0.004) * dt * 15 : 0;
+    return Math.max(0, hIceMm - meltMm);
+  }
+  const rhoIce = 917;
+  const latentFreezeJkg = 334000;
+  const kIce = 2.18;
+  const hIceM = hIceMm * 0.001;
+  const hSnowM = Math.max(0, snowDepthPx * 0.012);
+  const kSnow = computeSnowThermalConductivity(snowDensityKgM3);
+  const hAirM = 0.025 / (1 + windMph * 0.08);
+  const thermalResist = hIceM / kIce + (hSnowM > 0 ? hSnowM / kSnow : 0) + hAirM;
+  const dhDtMs = ((0 - tempC) / (rhoIce * latentFreezeJkg)) / Math.max(0.01, thermalResist);
+  return clamp(hIceMm + dhDtMs * 1000 * dt * 240, 0.5, 280);
+}
+
+/**
  * Mohr-Coulomb snow stability evaluation combining Mellor (1975) sintered cohesion,
  * exponential capillary/bond degradation from LWC (Reiweger et al. 2015 / Bobillier et al. 2020),
  * slope inclination, overhang geometry, and wind shear drag.
@@ -446,10 +625,10 @@ export function evaluateMohrCoulombSlough(input: MohrCoulombInput): MohrCoulombR
   const tauGrav = rho * g * hM * Math.sin(slope) * overhangFactor;
   const tauDrive = Math.max(1e-3, tauGrav + tauWind);
 
-  // Cohesive strength grows with density, sintering time, and melt-freeze ice crust; degrades sharply as LWC rises
-  const sinterFactor = 0.45 + 0.75 * clamp(input.sinterAgeSec / 28, 0, 1);
-  const crustBoost = 1 + clamp(input.crustStrength ?? 0, 0, 1) * 2.4;
-  const cDry = (12 + Math.pow(rho / 100, 2.2) * 34 * sinterFactor) * crustBoost;
+  // Cohesive strength grows with density, Colbeck/Szabo thermally activated neck sintering,
+  // and melt-freeze ice crust; degrades exponentially as LWC rises (Reiweger et al. 2015)
+  const bondGrowth = snowNeckSinterFactor(input.sinterAgeSec, input.lwc > 0.01 ? -0.5 : -6, input.crustStrength ?? 0);
+  const cDry = (12 + Math.pow(rho / 100, 2.2) * 34) * bondGrowth;
   const cohesion = cDry * Math.exp(-18 * clamp(input.lwc, 0, 0.14));
 
   // Internal friction angle weakens when saturated with liquid meltwater
@@ -824,33 +1003,44 @@ export function stepSnowpackEnergy(input: SnowpackEnergyInput): SnowpackEnergyRe
   const sw = Math.max(0, input.shortwaveWm2 ?? 0);
   const rainMmH = Math.max(0, input.rainMmH ?? 0);
 
+  // Wiscombe & Warren (1980) / Verseghy (1991) exponential albedo aging reset by fresh snow
   let albedo = clamp(input.albedo, 0.48, 0.9);
   if (input.isSnowing) {
     albedo = Math.min(0.88, albedo + dt * 0.08);
-  } else if (input.lwc > 0.015 || tempC > 0) {
-    albedo = Math.max(0.52, albedo - dt * 0.006);
+  } else {
+    const targetMin = input.lwc > 0.015 || tempC > 0 ? 0.5 : 0.72;
+    const decayK = input.lwc > 0.015 || tempC > 0 ? 0.014 : 0.0022;
+    albedo = targetMin + (albedo - targetMin) * Math.exp(-decayK * dt);
   }
 
   const evap = computeEvaporationRate(tempC, input.rhPct, input.windMph, sw, albedo);
+  const kEff = computeSnowThermalConductivity(input.densityKgM3);
 
   if (depth <= 0.01) {
     return {
       meltPx: 0,
       sublimationPx: 0,
+      compactionSettlementPx: 0,
       nextLwc: 0,
-      nextDensityKgM3: clamp(input.densityKgM3, 65, 450),
+      nextDensityKgM3: clamp(input.densityKgM3, 65, 460),
       nextCrustStrength: 0,
       nextAlbedo: albedo,
+      thermalConductivityWmK: Number(kEff.toFixed(4)),
     };
   }
 
-  // Anderson (1976) overburden compaction
-  const overburdenBoost = 1 + clamp(depth / 18, 0, 1.5);
-  let nextDensity = clamp(
-    input.densityKgM3 + dt * (tempC > 0 ? 2.4 : 0.75) * overburdenBoost,
-    65,
-    450,
-  );
+  // Viscoplastic compaction (Kojima 1967 / Anderson 1976 / Jordan 1991 / Brun et al. 1989)
+  const compaction = stepSnowCompaction({
+    depthPx: depth,
+    densityKgM3: input.densityKgM3,
+    tempC,
+    lwc: input.lwc,
+    windMph: input.windMph,
+    dt,
+    timeAcceleration: 240,
+  });
+  let nextDensity = compaction.nextDensityKgM3;
+  const compactionSettlementPx = compaction.settlementPx;
   let nextLwc = clamp(input.lwc, 0, 0.14);
   let nextCrust = clamp(input.crustStrength, 0, 1);
   let meltPx = 0;
@@ -863,7 +1053,7 @@ export function stepSnowpackEnergy(input: SnowpackEnergyInput): SnowpackEnergyRe
       const refreeze = Math.min(nextLwc, dt * (0.014 + Math.max(0, -tempC) * 0.005));
       nextLwc = Math.max(0, nextLwc - refreeze);
       nextCrust = clamp(nextCrust + refreeze * 6.5, 0, 1);
-      nextDensity = clamp(nextDensity + refreeze * 160, 65, 450);
+      nextDensity = clamp(nextDensity + refreeze * 160, 65, 460);
     }
   } else {
     // Positive energy balance: sensible + shortwave + rain-on-snow latent/sensible melt
@@ -879,10 +1069,12 @@ export function stepSnowpackEnergy(input: SnowpackEnergyInput): SnowpackEnergyRe
   return {
     meltPx,
     sublimationPx,
+    compactionSettlementPx,
     nextLwc,
     nextDensityKgM3: nextDensity,
     nextCrustStrength: nextCrust,
     nextAlbedo: albedo,
+    thermalConductivityWmK: Number(computeSnowThermalConductivity(nextDensity).toFixed(4)),
   };
 }
 

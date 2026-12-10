@@ -45,6 +45,11 @@ import {
   computeSurfaceRadiativeCooling,
   computeEvaporationRate,
   stepSnowpackEnergy,
+  stepSnowCompaction,
+  computeSnowThermalConductivity,
+  computeWindDriftMassFlux,
+  snowNeckSinterFactor,
+  stepStefanIceThicknessMm,
   raindropAxisRatio,
   furmidgeCriticalRadiusMm,
   computeThermalIndices,
@@ -94,6 +99,9 @@ import {
   detectSolidOuterRingSpreadPx,
   extractPolarRingSignature,
   estimateRingAngleDeltaRad,
+  computeTopClearances,
+  isElementVisibleAndUnclipped,
+  isTransformCollapsedOrClipped,
   type ActiveCollider,
 } from '../dist/core.js';
 import {
@@ -1846,5 +1854,170 @@ describe('wordart glyph contour physics and button animation shedding (v1.8.0)',
     engine.step(0.05, 'snow', 3, 'winter', 4, releasedCW as never);
     const topLeftFling = engine.sloughChunks.some((ch) => ch.vx < -80);
     assert.ok(topLeftFling, 'expected counter-clockwise top-arc tangential vx < -80');
+  });
+});
+
+describe('v1.9.0 snow compaction, triangle pointer occlusion, visCache fix & basin cutouts', () => {
+  it('conserves SWE during multi-mechanism snow compaction and models thermal/drift/Stefan equations', () => {
+    const initial = {
+      depthPx: 60,
+      densityKgM3: 110,
+      tempC: -4,
+      lwc: 0,
+      windMph: 4,
+      dt: 0.1,
+      timeAcceleration: 240,
+    };
+    const dryRes = stepSnowCompaction(initial);
+    assert.ok(dryRes.nextDensityKgM3 > initial.densityKgM3, 'compaction should increase density');
+    assert.ok(dryRes.nextDepthPx < initial.depthPx, 'compaction should settle snow depth');
+    assert.ok(dryRes.settlementPx > 0);
+
+    // SWE conservation: initial rho * h * 0.012 == nextDensity * nextDepth * 0.012
+    const initialSwe = initial.densityKgM3 * initial.depthPx * 0.012;
+    assert.ok(Math.abs(dryRes.sweKgM2 - initialSwe) < 0.12, `expected SWE ~${initialSwe}, got ${dryRes.sweKgM2}`);
+
+    // Wet snow compacts faster than dry cold snow via capillary lubrication
+    const wetRes = stepSnowCompaction({ ...initial, tempC: 0, lwc: 0.08 });
+    assert.ok(wetRes.strainRatePerSec > dryRes.strainRatePerSec);
+    assert.ok(wetRes.settlementPx > dryRes.settlementPx);
+
+    // Wind packing kicks in above saltation threshold
+    const windyRes = stepSnowCompaction({ ...initial, windMph: 28 });
+    assert.ok(windyRes.windPackingRatePerSec > 0);
+    assert.ok(computeWindDriftMassFlux(28, 110, 0) > computeWindDriftMassFlux(4, 110, 0));
+
+    // Sturm thermal conductivity strictly increases with snow density
+    assert.ok(computeSnowThermalConductivity(380) > computeSnowThermalConductivity(110));
+
+    // Arrhenius neck sintering grows faster near -1C than at -28C
+    assert.ok(snowNeckSinterFactor(45, -1, 0) > snowNeckSinterFactor(45, -28, 0));
+
+    // Ashton/Lepparanta Stefan ice accretion: bare ice thickens faster than snow-insulated ice
+    const bareNextMm = stepStefanIceThicknessMm(8, -12, 0, 120, 10, 0.2);
+    const insulatedNextMm = stepStefanIceThicknessMm(8, -12, 40, 100, 10, 0.2);
+    assert.ok(bareNextMm > 8);
+    assert.ok(bareNextMm > insulatedNextMm);
+  });
+
+  it('invalidates ancestor visCache entries when outer modal overlay has opacity 0', () => {
+    const prevDoc = (globalThis as Record<string, unknown>)['document'];
+    const prevGCS = (globalThis as Record<string, unknown>)['getComputedStyle'];
+    try {
+      const makeNode = (
+        id: string,
+        opts: { opacity?: string; display?: string; visibility?: string; transform?: string; parent?: unknown },
+      ) => ({
+        id,
+        parentElement: opts.parent ?? null,
+        hasAttribute: () => false,
+        getAttribute: () => null,
+        getBoundingClientRect: () => ({ left: 100, top: 100, right: 260, bottom: 140, width: 160, height: 40 }),
+        _style: {
+          display: opts.display ?? 'block',
+          visibility: opts.visibility ?? 'visible',
+          opacity: opts.opacity ?? '1',
+          overflow: 'visible',
+          overflowX: 'visible',
+          overflowY: 'visible',
+          transform: opts.transform ?? 'none',
+          clipPath: 'none',
+        },
+      });
+
+      const docRoot = makeNode('html', {});
+      const overlay = makeNode('settingsOverlay', { opacity: '0', parent: docRoot });
+      const modal = makeNode('settingsModal', { opacity: '1', parent: overlay });
+      const btn1 = makeNode('btn1', { opacity: '1', parent: modal });
+      const btn2 = makeNode('btn2', { opacity: '1', parent: modal });
+      const scaleZeroBtn = makeNode('scaleZeroBtn', { opacity: '1', transform: 'matrix(0.01, 0, 0, 0.01, 0, 0)', parent: docRoot });
+
+      (globalThis as Record<string, unknown>)['document'] = { documentElement: docRoot };
+      (globalThis as Record<string, unknown>)['getComputedStyle'] = (node: { _style: CSSStyleDeclaration }) => node._style;
+
+      const cache = new Map();
+      const r1 = btn1.getBoundingClientRect() as unknown as DOMRect;
+      const r2 = btn2.getBoundingClientRect() as unknown as DOMRect;
+      const r3 = scaleZeroBtn.getBoundingClientRect() as unknown as DOMRect;
+
+      // Both sibling buttons inside the faded modal must fail visibility — not just the first!
+      assert.equal(isElementVisibleAndUnclipped(btn1 as unknown as Element, r1, 1200, 800, 'pill', cache), false);
+      assert.equal(isElementVisibleAndUnclipped(btn2 as unknown as Element, r2, 1200, 800, 'pill', cache), false);
+      assert.equal(isTransformCollapsedOrClipped(scaleZeroBtn._style as unknown as CSSStyleDeclaration), true);
+      assert.equal(isElementVisibleAndUnclipped(scaleZeroBtn as unknown as Element, r3, 1200, 800, 'pill', cache), false);
+    } finally {
+      (globalThis as Record<string, unknown>)['document'] = prevDoc;
+      (globalThis as Record<string, unknown>)['getComputedStyle'] = prevGCS;
+    }
+  });
+
+  it('assigns triangle pointer as foreground occluder and carves wheel snow beneath it', () => {
+    const containsFalse = { contains: () => false } as unknown as Element;
+    const wheel: ActiveCollider = {
+      el: containsFalse,
+      kind: 'circle',
+      fixed: false,
+      zOrder: 1,
+      borderRadius: 180,
+      borderBottomRadius: 180,
+      ringOutset: 0,
+      left: 200,
+      top: 100,
+      width: 360,
+      height: 360,
+      right: 560,
+      bottom: 460,
+      radius: 180,
+      cx: 380,
+      cy: 280,
+      state: { binWidth: 4, snowBins: new Float32Array(90), drips: [], icicles: [], leaves: [], lastWidth: 360 },
+    };
+    const ticker: ActiveCollider = {
+      el: containsFalse,
+      kind: 'triangle',
+      fixed: false,
+      zOrder: 10,
+      borderRadius: 0,
+      borderBottomRadius: 0,
+      ringOutset: 0,
+      left: 364,
+      top: 84,
+      width: 32,
+      height: 40,
+      right: 396,
+      bottom: 124,
+      triangle: { topLeftFrac: 0.08, topRightFrac: 0.92, tipXFrac: 0.5, topYFrac: 0.05, tipYFrac: 0.96 },
+      state: { binWidth: 4, snowBins: new Float32Array(8), drips: [], icicles: [], leaves: [], lastWidth: 32 },
+    };
+
+    computeTopClearances([wheel, ticker]);
+    assert.ok(wheel.occluders && wheel.occluders.length === 1, 'wheel should receive ticker as foreground occluder');
+
+    // Center wheel bin beneath the triangle should carve surface & reject snow stacking behind the ticker
+    assert.equal(colliderTopYAt(wheel, 180), null);
+    assert.equal(maxSnowDepthAtBin(wheel, 45, 24), 0);
+    // Unoccluded flank bin (dx = 120, away from ticker [364..396]) keeps normal circular arc height
+    assert.ok(colliderTopYAt(wheel, 120) !== null);
+    assert.ok(maxSnowDepthAtBin(wheel, 30, 24) > 0);
+    // Ticker itself holds snow along its flat top bar
+    assert.ok(colliderTopYAt(ticker, 16) !== null);
+    assert.ok(maxSnowDepthAtBin(ticker, 4, 24) > 0);
+  });
+
+  it('tracks valid basin control cutouts cleanly in FooterBasinEngine', () => {
+    const basin = new FooterBasinEngine();
+    basin.resize(1200, 180);
+    basin.setControlCutouts([
+      { id: 'skip-btn', x: 820, y: 80, width: 140, height: 38, borderRadius: 10 },
+      { id: 'tiny-bad', x: 10, y: 10, width: 6, height: 6, borderRadius: 2 },
+    ]);
+    assert.equal(basin.getControlCutouts().length, 1);
+    assert.equal(basin.getControlCutouts()[0]!.id, 'skip-btn');
+
+    basin.setWeather(true, 'snow', 3, 'winter', 8, 22, 70);
+    basin.triggerDemoFill('snow');
+    basin.step(0.05);
+    assert.equal(basin.getHudState().mode, 'snow');
+    assert.ok(basin.getHudState().fillPct > 0);
   });
 });

@@ -10,6 +10,7 @@ import {
   FooterBasinEngine,
   getBasinFillPreset,
   type BasinBrandConfig,
+  type BasinControlCutout,
   type BasinFillLevel,
   type BasinHudState,
   type DemoFillKind,
@@ -178,6 +179,117 @@ export function FooterBasin({
     let rafId = 0;
     let lastT = 0;
     let idleFrames = 0;
+    let lastCutoutScanAt = 0;
+    const wrappedEls = new Set<HTMLElement>();
+
+    const clearWrappedElements = () => {
+      for (const el of wrappedEls) {
+        el.removeAttribute('data-wfx-basin-wrapped');
+        el.removeAttribute('data-wfx-basin-pseudo');
+        if (el.getAttribute('data-wfx-pos-rel') === '1') {
+          el.removeAttribute('data-wfx-pos-rel');
+        }
+      }
+      wrappedEls.clear();
+    };
+
+    const isControlAncestorVisible = (el: Element): boolean => {
+      let cur: Element | null = el;
+      while (cur && cur.nodeType === 1) {
+        if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') {
+          return false;
+        }
+        const cs = window.getComputedStyle(cur);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.12) {
+          return false;
+        }
+        if (cur === document.body) break;
+        cur = cur.parentElement;
+      }
+      return true;
+    };
+
+    const syncControlCutouts = (force = false) => {
+      const now = performance.now();
+      if (!force && now - lastCutoutScanAt < 180) return;
+      lastCutoutScanAt = now;
+
+      const cRect = canvas.getBoundingClientRect();
+      if (cRect.width <= 0 || cRect.height <= 0 || !document.body) {
+        engine.setControlCutouts([]);
+        clearWrappedElements();
+        return;
+      }
+
+      const vw = document.documentElement.clientWidth || window.innerWidth || 1200;
+      const hud = engine.getHudState();
+      const wrapActive = hud.hasContent && hud.fillPct > 4 && (hud.mode === 'snow' || hud.mode === 'ice' || hud.mode === 'water');
+      const nextCutouts: BasinControlCutout[] = [];
+      const nextWrapped = new Set<HTMLElement>();
+
+      const candidates = document.body.querySelectorAll(
+        'button, a[href], input:not([type="hidden"]), select, [role="button"]',
+      );
+      for (let i = 0; i < candidates.length; i++) {
+        const el = candidates[i] as HTMLElement;
+        if (
+          el.closest(
+            '.wfx-basin, .wfx-basin-pill, .wfx-studio, .wfx-pill-dock, .wfx-wp-wrap, #wfxHeaderWeatherSlot, [data-wfx-ignore]',
+          )
+        ) {
+          continue;
+        }
+        const r = el.getBoundingClientRect();
+        if (r.width < 16 || r.height < 12 || r.width >= vw * 0.65) continue;
+        if (r.bottom <= cRect.top + 2 || r.top >= cRect.bottom - 2 || r.right <= cRect.left + 2 || r.left >= cRect.right - 2) {
+          continue;
+        }
+        if (!isControlAncestorVisible(el)) continue;
+
+        const cs = window.getComputedStyle(el);
+        const br = Math.min(r.height * 0.5, parseFloat(cs.borderTopLeftRadius || cs.borderRadius || '8') || 8);
+        nextCutouts.push({
+          id: el.id || `wfx-ctrl-${i}`,
+          x: r.left - cRect.left,
+          y: r.top - cRect.top,
+          width: r.width,
+          height: r.height,
+          borderRadius: br,
+        });
+
+        const maxSubmergePx = (hud.fillPct / 100) * engine.getTargetDepthPx();
+        const snowTopY = cRect.height - maxSubmergePx;
+        if (wrapActive && r.bottom - cRect.top > snowTopY + 3) {
+          nextWrapped.add(el);
+          if (!el.hasAttribute('data-wfx-basin-wrapped')) {
+            el.setAttribute('data-wfx-basin-wrapped', '1');
+            if (cs.position === 'static') {
+              el.setAttribute('data-wfx-pos-rel', '1');
+            }
+            if (!el.hasAttribute('data-wfx-frosted')) {
+              const afterContent = window.getComputedStyle(el, '::after').content;
+              if (!afterContent || afterContent === 'none') {
+                el.setAttribute('data-wfx-basin-pseudo', '1');
+              }
+            }
+          }
+        }
+      }
+
+      for (const prev of wrappedEls) {
+        if (!nextWrapped.has(prev)) {
+          prev.removeAttribute('data-wfx-basin-wrapped');
+          prev.removeAttribute('data-wfx-basin-pseudo');
+          if (prev.getAttribute('data-wfx-pos-rel') === '1') {
+            prev.removeAttribute('data-wfx-pos-rel');
+          }
+        }
+      }
+      wrappedEls.clear();
+      for (const el of nextWrapped) wrappedEls.add(el);
+
+      engine.setControlCutouts(nextCutouts);
+    };
 
     const syncSize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, perfProfileRef.current.dprCap);
@@ -208,6 +320,7 @@ export function FooterBasin({
       const dt = Math.min(0.08, Math.max(0.002, rawDelta / 1000));
       lastT = now;
       engine.setDeviceMotion(getMotionRef.current());
+      syncControlCutouts(false);
       engine.step(dt);
       engine.render(ctx, darkRef.current);
 
@@ -233,11 +346,17 @@ export function FooterBasin({
     wakeRef.current = wakeLoop;
 
     syncSize();
+    syncControlCutouts(true);
     const onResize = () => {
       syncSize();
+      syncControlCutouts(true);
       wakeLoop();
     };
+    const onScroll = () => {
+      syncControlCutouts(true);
+    };
     window.addEventListener('resize', onResize);
+    window.addEventListener('scroll', onScroll, { passive: true });
 
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
@@ -302,6 +421,7 @@ export function FooterBasin({
       registerBasinEngine(null);
       notifyBasinHud(null);
       wakeRef.current = null;
+      clearWrappedElements();
       if ((globalThis as Record<string, unknown>)['__WFX_BASIN_ENGINE__'] === engine) {
         delete (globalThis as Record<string, unknown>)['__WFX_BASIN_ENGINE__'];
       }
@@ -311,6 +431,7 @@ export function FooterBasin({
       if (rafId) cancelAnimationFrame(rafId);
       if (ro) ro.disconnect();
       window.removeEventListener('resize', onResize);
+      window.removeEventListener('scroll', onScroll);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerdown', onDown);
       window.removeEventListener('pointerleave', onLeave);

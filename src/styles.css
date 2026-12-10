@@ -160,6 +160,44 @@ html[data-wfx-frost='on'] [data-wfx-frosted='surface']::after {
   transition: opacity 0.45s ease;
 }
 
+/* Controls poking through accumulated basin snow/ice receive corner & front-face frost glaze */
+[data-wfx-basin-wrapped='1'][data-wfx-pos-rel='1'] {
+  position: relative;
+}
+
+[data-wfx-basin-wrapped='1'] {
+  box-shadow:
+    inset 0 0 0 1.25px rgba(224, 242, 254, 0.56),
+    inset 0 2px 7px -2px rgba(255, 255, 255, 0.44),
+    inset 0 -3px 8px -2px rgba(186, 230, 253, 0.36),
+    0 0 8px rgba(186, 230, 253, 0.18);
+}
+
+[data-wfx-basin-wrapped='1'][data-wfx-basin-pseudo='1']::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 4;
+  opacity: 0.78;
+  background-image:
+    var(--wfx-frost-tl-url, none),
+    var(--wfx-frost-tr-url, none),
+    var(--wfx-frost-bl-url, none),
+    var(--wfx-frost-br-url, none),
+    linear-gradient(180deg, rgba(224, 242, 254, 0.18) 0%, rgba(224, 242, 254, 0.04) 48%, rgba(255, 255, 255, 0.24) 100%);
+  background-position: top left, top right, bottom left, bottom right, 0 0;
+  background-repeat: no-repeat, no-repeat, no-repeat, no-repeat, no-repeat;
+  background-size:
+    min(42px, 38%) min(26px, 56%),
+    min(42px, 38%) min(26px, 56%),
+    min(42px, 38%) min(26px, 56%),
+    min(42px, 38%) min(26px, 56%),
+    100% 100%;
+}
+
 /* Freezing rain glaze: hanging procedural glass icicles along flat header shelf */
 html[data-wfx-glaze='on'] .wfx-header::before,
 html[data-wfx-glaze='on'] [data-wfx-header]::before {
