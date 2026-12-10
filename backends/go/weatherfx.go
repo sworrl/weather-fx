@@ -939,7 +939,10 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 			"reason":  "trigger disabled by policy",
 		}, nil
 	}
-	if !forceApply && trigger == "poll" && rateReset > time.Now().Unix() {
+	// Skip scheduled polls during an IP-level rate-limit backoff. Authenticated
+	// clients have a per-token quota (5000 req/hr) and must not inherit an
+	// IP-level reset recorded while the fleet was unauthenticated.
+	if !forceApply && trigger == "poll" && m.githubToken == "" && rateReset > time.Now().Unix() {
 		return map[string]any{
 			"ok":      true,
 			"applied": false,
