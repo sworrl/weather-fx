@@ -1475,8 +1475,9 @@ export class FooterBasinEngine {
     }
 
     // 3. Mist/fog Boussinesq baroclinic gravity current drift across basin bins (2 substeps)
-    if (mVec.active && Math.abs(gX + iX * 0.6) > 0.06) {
-      const mistDrift = (gX + iX * 0.6) * Math.min(0.45, dt * 6.5);
+    const mistIX = Math.abs(iX) > 0.10 ? iX : 0;
+    if (mVec.active && Math.abs(gX + mistIX * 0.6) > 0.06) {
+      const mistDrift = (gX + mistIX * 0.6) * Math.min(0.45, dt * 6.5);
       for (let pass = 0; pass < 2; pass++) {
         for (let i = 0; i < nBins - 1; i++) {
           const a = this.mistDensity[i] ?? 0;

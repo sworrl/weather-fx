@@ -2693,9 +2693,9 @@ describe('v1.12.0 cross-platform IMU signs and weather-driven slip/grip tribolog
 });
 
 describe('v1.13.0 photorealistic holiday sprite pack & local-first streaming', () => {
-  it('ships 15 Wave 1 holidays with 10 transparent 256x256 WebPs each (150 sprites) on disk', () => {
+  it('ships 24 holidays with 10 transparent 256x256 WebPs each (240 sprites) on disk', () => {
     const entries = Object.entries(HOLIDAY_PHOTO_SPRITE_COUNTS);
-    assert.equal(entries.length, 15);
+    assert.equal(entries.length, 24);
     let total = 0;
     for (const [id, count] of entries) {
       assert.equal(count, 10, `${id} should declare 10 photoreal sprite variants`);
@@ -2708,7 +2708,7 @@ describe('v1.13.0 photorealistic holiday sprite pack & local-first streaming', (
         total++;
       }
     }
-    assert.equal(total, 150);
+    assert.equal(total, 240);
   });
 
   it('resolves local-first holiday sprite URLs with CDN fallback and setHolidayAssetBaseUrl override', () => {

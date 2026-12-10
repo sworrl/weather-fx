@@ -259,18 +259,20 @@ vec2 hash22(vec2 p) {
 float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
 float noise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
   return mix(mix(hash(i),hash(i+vec2(1,0)),f.x), mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x), f.y); }
-float fbm(vec2 p){ float v=0.0, a=0.5; for(int i=0;i<5;i++){ v+=a*noise(p); p*=2.02; a*=0.5; } return v; }
+float fbm3(vec2 p){ float v=0.0, a=0.5; for(int i=0;i<3;i++){ v+=a*noise(p); p*=2.02; a*=0.5; } return v; }
+float fbm4(vec2 p){ float v=0.0, a=0.5; for(int i=0;i<4;i++){ v+=a*noise(p); p*=2.02; a*=0.5; } return v; }
 
 void main() {
   vec2 uv = gl_FragCoord.xy / u_res.xy;
   vec2 p = vec2(uv.x * (u_res.x / max(1.0, u_res.y)), uv.y);
-  float t = u_time * 0.045;
-  vec2 advect = u_wind_vec * t * 1.4;
+  float t = u_time * 0.036;
+  vec2 advect = u_wind_vec * t * 1.15;
 
-  vec2 q = vec2(fbm(p * 1.7 + advect + vec2(t, 0.0)), fbm(p * 1.7 + advect + vec2(3.1, -t * 0.5)));
-  float n = fbm(p * 2.3 + q * 1.3 - advect * 0.8 + vec2(-t * 0.6, t * 0.25));
-  float fine = fbm(p * 5.2 - advect * 1.4);
-  float mist = smoothstep(0.24 - u_power * 0.08, 0.85, n * 0.72 + fine * 0.28);
+  // Coherent unidirectional wind advection avoids standing-wave boiling between noise octaves
+  vec2 q = vec2(fbm3(p * 1.35 - advect * 0.45 + vec2(t * 0.35, 0.0)), fbm3(p * 1.35 - advect * 0.45 + vec2(3.1, -t * 0.22)));
+  float n = fbm4(p * 1.85 + q * 0.85 - advect * 0.78 + vec2(t * 0.14, t * 0.09));
+  float fine = fbm3(p * 2.85 - advect * 1.05);
+  float mist = smoothstep(0.24 - u_power * 0.08, 0.85, n * 0.74 + fine * 0.26);
 
   vec3 fogCol = u_dark > 0.5 ? vec3(0.76, 0.84, 0.91) : vec3(0.92, 0.96, 0.98);
   vec3 rimeCol = vec3(0.84, 0.94, 1.0);
@@ -334,7 +336,8 @@ void main() {
     baseAlpha = mask * topBand * (0.06 + u_power * 0.25);
   }
 
-  float outA = clamp(baseAlpha, 0.0, 0.52);
+  float dither = (hash(gl_FragCoord.xy) - 0.5) / 255.0;
+  float outA = clamp(baseAlpha + dither, 0.0, 0.52);
   gl_FragColor = vec4(col * outA, outA);
 }
 `;
@@ -497,10 +500,10 @@ void main() {
     * exp(-abs(d.x) * 3.6)
     * 0.18;
 
-  // Convective heat-shimmer bands (C_n^2 refractive turbulence)
+  // Gentle rising thermal convection plumes without high-frequency stripe strobing
   float shimmerWeight = max(u_heat, u_shimmer);
-  float mirage = shimmerWeight * (0.5 + 0.5 * sin(uv.y * 48.0 - u_time * 3.6 + noise(uv * 12.0 + u_time * 0.4) * 3.2))
-    * smoothstep(0.42, 0.0, uv.y) * 0.11 * max(0.35, u_power);
+  float mirage = shimmerWeight * (0.5 + 0.5 * sin(uv.y * 16.0 - u_time * 1.15 + noise(uv * 5.0 - vec2(0.0, u_time * 0.28)) * 2.1))
+    * smoothstep(0.42, 0.0, uv.y) * 0.065 * max(0.35, u_power);
 
   vec3 coreCol = vec3(1.0, 0.96, 0.84);
   vec3 warmCol = mix(vec3(1.0, 0.88, 0.62), vec3(1.0, 0.54, 0.24), max(u_heat * 0.65, lowSunWarmth * 0.58));
@@ -614,6 +617,7 @@ export function AtmosphereWebGL() {
   const auroraRef = useRef(optics.auroraStrength);
   const aerosolKindRef = useRef(0);
   const visAlphaRef = useRef(0);
+  const smoothGravRef = useRef<[number, number]>([0, 1]);
 
   useEffect(() => {
     intensityRef.current = intensity;
@@ -787,7 +791,7 @@ export function AtmosphereWebGL() {
     resize();
     window.addEventListener('resize', resize);
 
-    const renderFrame = (t: number) => {
+    const renderFrame = (t: number, dtSec: number) => {
       const cond = conditionRef.current;
       const pNorm = 0.06 + Math.pow(Math.max(0, Math.min(1, intensityRef.current)), 1.05) * 1.19;
       const dark = darkRef.current ? 1 : 0;
@@ -825,7 +829,12 @@ export function AtmosphereWebGL() {
       if (U.quality) gl.uniform1f(U.quality, perfProfileRef.current.webglQuality);
       if (U.gravity) {
         const mv = resolveMotionPhysics(getMotionRef.current());
-        gl.uniform2f(U.gravity, mv.gx, mv.gy);
+        const alphaG = 1 - Math.exp(-Math.max(0.001, dtSec) * 5.5);
+        const sx = smoothGravRef.current[0] + (mv.gx - smoothGravRef.current[0]) * alphaG;
+        const sy = smoothGravRef.current[1] + (mv.gy - smoothGravRef.current[1]) * alphaG;
+        smoothGravRef.current[0] = sx;
+        smoothGravRef.current[1] = sy;
+        gl.uniform2f(U.gravity, sx, sy);
       }
       if (U.mieG) gl.uniform1f(U.mieG, 0.72 + Math.min(0.16, mieBloomRef.current * 0.14));
 
@@ -833,7 +842,7 @@ export function AtmosphereWebGL() {
     };
 
     if (reduce) {
-      renderFrame(1.5);
+      renderFrame(1.5, 0.016);
       return () => {
         window.removeEventListener('resize', resize);
         window.removeEventListener('pointermove', onPointerMove);
@@ -858,7 +867,7 @@ export function AtmosphereWebGL() {
       const dt = Math.min(now - last, 50);
       last = now;
       t += dt * 0.001;
-      renderFrame(t);
+      renderFrame(t, dt * 0.001);
     };
     raf = requestAnimationFrame(loop);
 

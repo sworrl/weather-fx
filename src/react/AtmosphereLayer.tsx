@@ -1315,21 +1315,31 @@ export function AtmosphereLayer({
       targetMotes = Math.max(targetMotes, Math.round(28 * dScale));
     }
 
+    const isCalmAerosol =
+      condition === 'haze' ||
+      condition === 'fog' ||
+      condition === 'heat' ||
+      aerosolRegime === 'wildfire_smoke' ||
+      aerosolRegime === 'urban_haze' ||
+      aerosolRegime === 'pollen';
+
     const envMotes: AmbientMote[] = Array.from({ length: targetMotes }, (_, i) => ({
       x: Math.random() * W,
       y: aerosolRegime === 'blowing_dust' || hasBlowingSnow ? H * (0.55 + Math.random() * 0.43) : Math.random() * H,
       vy:
         condition === 'heat'
-          ? -(10 + Math.random() * 18)
+          ? -(6 + Math.random() * 10)
           : aerosolRegime === 'wildfire_smoke'
-            ? 4 + Math.random() * 10
+            ? 2 + Math.random() * 6
             : aerosolRegime === 'pollen'
-              ? (Math.random() - 0.5) * 10
-              : (Math.random() - 0.5) * 14,
+              ? (Math.random() - 0.5) * 6
+              : (Math.random() - 0.5) * 8,
       vx:
         condition === 'wind' || aerosolRegime === 'blowing_dust' || hasBlowingSnow
           ? (Math.cos(windRadScreen) || 1) * (150 + power * 65 + Math.random() * 90)
-          : (Math.random() - 0.5) * 14,
+          : isCalmAerosol
+            ? (Math.cos(windRadScreen) || 1) * (8 + Math.random() * 14)
+            : (Math.random() - 0.5) * 10,
       r:
         condition === 'wind'
           ? 2.6 + Math.random() * 2.4
@@ -1337,7 +1347,7 @@ export function AtmosphereLayer({
             ? 1.2 + Math.random() * 1.4
             : 1.0 + Math.random() * 1.6,
       phase: Math.random() * Math.PI * 2,
-      freq: 0.9 + Math.random() * 1.6,
+      freq: isCalmAerosol && condition !== 'wind' ? 0.22 + Math.random() * 0.35 : 0.9 + Math.random() * 1.6,
       colorIdx: i % 5,
       rot: Math.random() * Math.PI * 2,
       rotSpeed: (Math.random() - 0.5) * 4.5,
@@ -2074,12 +2084,19 @@ export function AtmosphereLayer({
           m.rot += m.rotSpeed * dt;
           const curl = windField.sample(m.x, m.y, timeSec, baseWindMph, power);
           const force = physics.applyAirForce(m, dt, 1.35);
-          const moteG = m.leaf || m.petal ? 68 : 24;
-          const relVx = m.vx - curl.vx * 0.48;
-          const relVy = m.vy - curl.vy * 0.36;
-          const mag = computeMagnusAcceleration(m.rotSpeed, relVx, relVy, 0.04);
-          m.x += (m.vx + curl.vx * 0.48 + Math.sin(m.phase) * 10 + (motionActive ? gX * moteG + motionVec.ix * 220 : 0) + mag.ax) * dt + force.dvx * dt * 18;
-          m.y += (m.vy + curl.vy * 0.36 + Math.cos(m.phase * 0.8) * 10 + (motionActive ? gY * moteG + motionVec.iy * 220 : 0) + mag.ay) * dt + force.dvy * dt * 14;
+          const isBotanical = Boolean(m.leaf || m.petal);
+          const moteG = isBotanical ? 68 : 18;
+          const mag = isBotanical
+            ? computeMagnusAcceleration(m.rotSpeed, m.vx - curl.vx * 0.48, m.vy - curl.vy * 0.36, 0.04)
+            : { ax: 0, ay: 0 };
+          const curlScaleX = isBotanical ? 0.48 : 0.16;
+          const curlScaleY = isBotanical ? 0.36 : 0.12;
+          const swayAmpX = isBotanical ? 10 : 3.2;
+          const swayAmpY = isBotanical ? 10 : 2.4;
+          const effIx = motionActive && Math.abs(motionVec.ix) > 0.08 ? motionVec.ix * (isBotanical ? 220 : 95) : 0;
+          const effIy = motionActive && Math.abs(motionVec.iy) > 0.08 ? motionVec.iy * (isBotanical ? 220 : 95) : 0;
+          m.x += (m.vx + curl.vx * curlScaleX + Math.sin(m.phase) * swayAmpX + (motionActive ? gX * moteG : 0) + effIx + mag.ax) * dt + force.dvx * dt * (isBotanical ? 18 : 6);
+          m.y += (m.vy + curl.vy * curlScaleY + Math.cos(m.phase * 0.8) * swayAmpY + (motionActive ? gY * moteG : 0) + effIy + mag.ay) * dt + force.dvy * dt * (isBotanical ? 14 : 5);
           if ((m.leaf || m.petal) && gY > 0.15 && physics.trySettleLeaf(m.x, m.y, m.r, m.colorIdx, Boolean(m.petal))) {
             const sp = respawnOnUphillEdge(W, H, m.vx + gX * moteG, m.vy + gY * moteG, 14);
             m.x = sp.x;
@@ -2123,7 +2140,7 @@ export function AtmosphereLayer({
                         : condition === 'haze'
                           ? '217,119,6'
                           : '226,232,240';
-            const a = (0.18 + 0.35 * (0.5 + 0.5 * Math.sin(m.phase))) * (0.55 + power * 0.12);
+            const a = (0.20 + 0.12 * (0.5 + 0.5 * Math.sin(m.phase))) * (0.55 + power * 0.12);
             ctx.beginPath();
             ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
             ctx.fillStyle = `rgba(${col},${a.toFixed(3)})`;

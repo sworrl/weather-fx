@@ -22,6 +22,15 @@ export const HOLIDAY_PHOTO_SPRITE_COUNTS: Partial<Record<SpecialEventId, number>
   lunar: 10,
   easter: 10,
   stpatricks: 10,
+  mlk_day: 10,
+  inauguration_day: 10,
+  presidents_day: 10,
+  memorial_day: 10,
+  juneteenth: 10,
+  labor_day: 10,
+  columbus_indigenous_day: 10,
+  veterans_day: 10,
+  groundhog_day: 10,
 };
 
 let activeHolidayAssetBaseUrl = DEFAULT_LOCAL_HOLIDAY_ASSET_BASE_URL;
