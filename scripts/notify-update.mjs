@@ -26,6 +26,16 @@ import { resolve } from 'node:path';
 
 const TARGETS_ENV = 'WEATHER_FX_PUSH_TARGETS';
 const TIMEOUT_MS = 12_000;
+const RETRY_ATTEMPTS = 3;
+const RETRY_DELAY_MS = 5_000;
+
+// Status codes that indicate the edge (Cloudflare challenges, origin blips,
+// load balancer 502s) rather than a misconfiguration on our side. These are
+// retried and, if they persist, logged as warnings without failing the step:
+// the hosts' <=10 minute polling is the guaranteed channel anyway.
+function isEdgeBlock(status) {
+  return status === 0 || status === 403 || status === 429 || status >= 500;
+}
 
 function readPackageVersion() {
   try {
@@ -145,26 +155,47 @@ async function main() {
   console.log(`[weather-fx] broadcasting v${version} (${commitSha.slice(0, 8) || 'unknown'}) to ${targets.length} target(s)`);
   const results = await Promise.all(
     targets.map(async (target) => {
-      try {
-        const result = await postTarget(target, body);
-        console.log(
-          `[weather-fx] ${target.name}: ${result.ok ? 'accepted' : 'rejected'} HTTP ${result.status}${result.detail}`,
-        );
-        return result.ok;
-      } catch (err) {
-        console.warn(
-          `[weather-fx] ${target.name}: push failed (${err instanceof Error ? err.message : String(err)})`,
-        );
-        return false;
+      for (let attempt = 1; attempt <= RETRY_ATTEMPTS; attempt++) {
+        try {
+          const result = await postTarget(target, body);
+          const suffix = result.ok
+            ? 'accepted'
+            : result.status === 401
+              ? 'rejected: signature/secret mismatch (hard failure)'
+              : `rejected HTTP ${result.status}${result.detail}`;
+          console.log(`[weather-fx] ${target.name} (attempt ${attempt}): ${suffix}`);
+          if (result.ok) return 'accepted';
+          if (!isEdgeBlock(result.status)) return 'hard-failure';
+          if (attempt < RETRY_ATTEMPTS) {
+            console.warn(`[weather-fx] ${target.name}: edge block, retrying in ${RETRY_DELAY_MS / 1000}s`);
+            await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+          } else {
+            console.warn(`[weather-fx] ${target.name}: edge block persisted after ${RETRY_ATTEMPTS} attempts; polling fallback covers this site.`);
+            return 'edge-blocked';
+          }
+        } catch (err) {
+          console.warn(
+            `[weather-fx] ${target.name} (attempt ${attempt}): push failed (${err instanceof Error ? err.message : String(err)})`,
+          );
+          if (attempt === RETRY_ATTEMPTS) return 'edge-blocked';
+          await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+        }
       }
+      return 'edge-blocked';
     }),
   );
 
-  const failed = results.filter((ok) => !ok).length;
-  if (failed > 0) {
-    // Sites still converge through polling, so a dead endpoint must not fail the release.
-    console.warn(`[weather-fx] ${failed}/${targets.length} push target(s) failed; polling fallback remains active.`);
+  const hardFailures = results.filter((r) => r === 'hard-failure').length;
+  const edgeBlocked = results.filter((r) => r === 'edge-blocked').length;
+  if (hardFailures > 0) {
+    // A 401 means the site secret drifted from WEATHER_FX_PUSH_TARGETS; that is
+    // a real configuration error the operator must fix, so fail loudly.
+    console.error(`[weather-fx] ${hardFailures}/${targets.length} push target(s) rejected authentication; check WEATHER_FX_PUSH_TARGETS.`);
     process.exit(1);
+  }
+  if (edgeBlocked > 0) {
+    console.warn(`[weather-fx] ${edgeBlocked}/${targets.length} push target(s) edge-blocked; polling fallback remains active.`);
+    return;
   }
   console.log('[weather-fx] all push targets accepted the update flag.');
 }

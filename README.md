@@ -226,6 +226,8 @@ Weather-FX ships two independent channels so a published runtime cannot sit unap
 
 The static `weather-fx-update --out <dir>` path is pull-only by design; drive it from a systemd timer (the deployer generates one at the same `pollIntervalMinutes` cadence) or from your own scheduler.
 
+The sidecar **binary** also self-updates: [scripts/selfupdate-sidecar.sh](scripts/selfupdate-sidecar.sh) compares `/usr/local/bin/weather-fx-server` against the published `sidecars.sha256`, verifies the download, atomically installs it, and restarts the unit. Install it with a 15-minute systemd timer (`weather-fx-selfupdate.{service,timer}`) so backend fixes propagate the same way runtime fixes do. Release asset downloads go through the CDN (`github.com/.../releases/download`), so fleets that share one egress IP never burn the unauthenticated GitHub API quota with asset traffic.
+
 ## Local Development & Verification
 
 ```bash

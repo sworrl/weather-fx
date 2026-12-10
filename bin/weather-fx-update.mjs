@@ -89,7 +89,7 @@ async function syncHolidayAssets(outDir, manifest, assetMap, dlHeaders, policy, 
   if (wantSha && currentSha && wantSha === currentSha.toLowerCase() && existsSync(holidaysDir)) {
     return { synced: false, sha256: currentSha };
   }
-  const holRes = await fetch(holAsset.url || holAsset.browser_download_url, { headers: dlHeaders });
+  const holRes = await fetch(holAsset.browser_download_url || holAsset.url, { headers: dlHeaders });
   if (!holRes.ok) return { synced: false, sha256: currentSha || '' };
   const holBuf = Buffer.from(await holRes.arrayBuffer());
   if (holBuf.length < 128) return { synced: false, sha256: currentSha || '' };
@@ -267,7 +267,7 @@ if (args.outDir) {
       assetMap = Object.fromEntries((rel.assets || []).map((a) => [a.name, a]));
       const mAsset = assetMap['manifest.json'];
       if (mAsset) {
-        const mUrl = mAsset.url || mAsset.browser_download_url;
+        const mUrl = mAsset.browser_download_url || mAsset.url;
         const mRes = await fetch(mUrl, { headers: { ...baseHeaders, Accept: 'application/octet-stream' } });
         if (mRes.ok) manifest = await mRes.json();
       }
@@ -312,8 +312,8 @@ if (args.outDir) {
       process.exit(2);
     }
     const [jsRes, cssRes] = await Promise.all([
-      fetch(jsAsset.url || jsAsset.browser_download_url, { headers: dlHeaders }),
-      fetch(cssAsset.url || cssAsset.browser_download_url, { headers: dlHeaders }),
+      fetch(jsAsset.browser_download_url || jsAsset.url, { headers: dlHeaders }),
+      fetch(cssAsset.browser_download_url || cssAsset.url, { headers: dlHeaders }),
     ]);
     if (!jsRes.ok || !cssRes.ok) {
       console.error('Failed downloading runtime assets.');
@@ -437,7 +437,7 @@ if (args.manifestUrl || policy.manifestUrl) {
     const rel = await relRes.json();
     const manifestAsset = rel.assets?.find((a) => a.name === 'manifest.json');
     if (manifestAsset) {
-      const mRes = await fetch(manifestAsset.url || manifestAsset.browser_download_url, {
+      const mRes = await fetch(manifestAsset.browser_download_url || manifestAsset.url, {
         headers: { ...baseHeaders, Accept: 'application/octet-stream' },
       });
       if (mRes.ok) {

@@ -707,6 +707,13 @@ func (m *Manager) fetchReleaseCandidate(ctx context.Context, policy Policy, expl
 	}
 	assetMap := make(map[string]ghReleaseAsset, len(rel.Assets))
 	for _, a := range rel.Assets {
+		// Prefer the CDN download URL over the API asset endpoint: downloads
+		// then do not consume the shared GitHub API rate limit (60 req/hr per
+		// egress IP when unauthenticated), which matters on fleets where many
+		// hosts poll through one NAT address.
+		if a.BrowserDownloadURL != "" {
+			a.URL = a.BrowserDownloadURL
+		}
 		assetMap[a.Name] = a
 	}
 	mAsset, ok := assetMap["manifest.json"]

@@ -4,3 +4,4 @@ demo-dist
 *.tsbuildinfo
 .DS_Store
 backends/rust/target
+backends/go/weather-fx-server.linux
