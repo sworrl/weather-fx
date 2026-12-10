@@ -155,13 +155,13 @@ function rotateDeviceToScreen(x: number, y: number, angleDeg: number): { sx: num
   // Standard DeviceMotion portrait frame: +x right, +y up toward top of screen, +z out of screen.
   // Convert to screen coords where +sx = right, +sy = down (upright gravity downward = +1).
   if (norm === 90) {
-    return { sx: -y, sy: -x };
+    return { sx: -y, sy: x };
   }
   if (norm === 180) {
     return { sx: -x, sy: y };
   }
   if (norm === 270) {
-    return { sx: y, sy: x };
+    return { sx: y, sy: -x };
   }
   return { sx: x, sy: -y };
 }
@@ -631,6 +631,7 @@ export class DeviceMotionController {
       rotGammaDegS: typeof gyro?.y === 'number' ? gyro.y / DEG2RAD : null,
       rotAlphaDegS: typeof gyro?.z === 'number' ? gyro.z / DEG2RAD : null,
       orientationAngleDeg: getScreenOrientationDeg(),
+      properAcceleration: true,
       prevGravityX: this.state.gravityX ?? this.state.tiltX,
       prevGravityY: this.state.gravityY ?? this.state.tiltY,
       prevGravityZ: this.state.gravityZ ?? 0,

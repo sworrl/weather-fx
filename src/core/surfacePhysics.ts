@@ -214,6 +214,8 @@ export interface ColliderState {
   sloughCooldown?: number | undefined;
   /** Lateral surface snow slip velocity (px/s) driven by weather tribology + IMU gravity. */
   snowSlideVel?: number | undefined;
+  /** Accumulated sub-threshold snow mass spilled over a downhill edge for deterministic chunk emission. */
+  edgeSpillAccum?: number | undefined;
   /** Previous scroll-compensated frame bounds for button/animation kinematic shedding. */
   kinPrevLeft?: number | undefined;
   kinPrevTop?: number | undefined;
@@ -636,6 +638,7 @@ function createColliderState(width: number, elKey: number): ColliderState {
     pollenDust: 0,
     rimeNeedles: [],
     sloughCooldown: 0,
+    edgeSpillAccum: 0,
   };
 }
 
@@ -3265,11 +3268,11 @@ export class SurfacePhysicsEngine {
       if (slipAccelMs2 === 0 && Math.abs(st.snowSlideVel ?? 0) < 6) {
         st.snowSlideVel = 0;
       } else {
-        let nextSlide = ((st.snowSlideVel ?? 0) + slipAccelMs2 * 65 * dt) * Math.exp(-dt * (2.2 + snowFric.muKinetic * 2.4));
+        let nextSlide = ((st.snowSlideVel ?? 0) + slipAccelMs2 * 115 * dt) * Math.exp(-dt * (2.2 + snowFric.muKinetic * 2.4));
         if ((st.snowSlideVel ?? 0) !== 0 && nextSlide * (st.snowSlideVel ?? 0) < 0 && slipAccelMs2 === 0) {
           nextSlide = 0;
         }
-        st.snowSlideVel = Math.max(-420, Math.min(420, nextSlide));
+        st.snowSlideVel = Math.max(-480, Math.min(480, nextSlide));
       }
 
       const slideVel = st.snowSlideVel ?? 0;
@@ -3280,6 +3283,37 @@ export class SurfacePhysicsEngine {
         const fracPerStep = Math.min(0.44, totalShiftBins / subSteps);
         const start = dir > 0 ? bins.length - 1 : 0;
         const end = dir > 0 ? -1 : bins.length;
+        const edgeRelX = dir > 0 ? col.width - 2 : 2;
+        const edgeX = col.left + edgeRelX;
+        const edgeY = (colliderTopYAt(col, edgeRelX) ?? col.top) - 2;
+        let emittedThisStep = 0;
+        const pushLedgeSpill = (mass: number, sx: number, sy: number, baseW: number): void => {
+          if (mass <= 0) return;
+          st.edgeSpillAccum = (st.edgeSpillAccum ?? 0) + mass;
+          while ((st.edgeSpillAccum ?? 0) >= 0.95 && emittedThisStep < 3 && this.sloughChunks.length < 88) {
+            st.edgeSpillAccum = (st.edgeSpillAccum ?? 0) - 0.95;
+            emittedThisStep++;
+            this.sloughChunks.push({
+              x: sx,
+              y: sy,
+              vx: slideVel * 0.65 + gX * 65,
+              vy: gY * 65,
+              width: baseW,
+              height: Math.min(7.5, Math.max(3.6, 3.2 + Math.min(mass, 3.5))),
+              rot: (Math.random() - 0.5) * 0.4,
+              rotSpeed: dir * 3.1,
+              densityKgM3: st.snowDensityKgM3 ?? baseRho,
+              lwc: st.lwc ?? 0,
+              alpha: 0.94,
+              mode: 'slab_fracture',
+              sourceEl: col.el,
+            });
+          }
+          if ((st.edgeSpillAccum ?? 0) > 4) {
+            st.edgeSpillAccum = 4;
+          }
+        };
+
         for (let stepIdx = 0; stepIdx < subSteps; stepIdx++) {
           for (let i = start; i !== end; i -= dir) {
             const cur = bins[i] ?? 0;
@@ -3288,28 +3322,12 @@ export class SurfacePhysicsEngine {
               const t0 = col.wordart.topProfile[i] ?? -1;
               const t1 = col.wordart.topProfile[i + dir] ?? -1;
               if (t0 < 0 || t1 < 0 || Math.abs(t0 - t1) > 9) {
-                // Gap between letters: spill snow chunk off shoulder
+                // Gap between letters: accumulate & spill snow chunk off shoulder
                 const move = cur * fracPerStep;
                 bins[i] = cur - move;
-                if (move > 0.35 && this.sloughChunks.length < 52 && Math.random() < 0.45) {
-                  const sx = col.left + (i + 0.5) * st.binWidth;
-                  const sy = colliderTopYAt(col, (i + 0.5) * st.binWidth) ?? col.top;
-                  this.sloughChunks.push({
-                    x: sx,
-                    y: sy - 2,
-                    vx: slideVel * 0.55 + gX * 45,
-                    vy: gY * 45,
-                    width: 6,
-                    height: Math.min(6, 2.5 + move),
-                    rot: (Math.random() - 0.5) * 0.4,
-                    rotSpeed: dir * 2.5,
-                    densityKgM3: st.snowDensityKgM3 ?? baseRho,
-                    lwc: st.lwc ?? 0,
-                    alpha: 0.92,
-                    mode: 'slab_fracture',
-                    sourceEl: col.el,
-                  });
-                }
+                const sx = col.left + (i + 0.5) * st.binWidth;
+                const sy = (colliderTopYAt(col, (i + 0.5) * st.binWidth) ?? col.top) - 2;
+                pushLedgeSpill(move, sx, sy, 6);
                 continue;
               }
             }
@@ -3322,43 +3340,11 @@ export class SurfacePhysicsEngine {
               const keep = Math.min(move, room);
               bins[next] = (bins[next] ?? 0) + keep;
               const overflow = move - keep;
-              if (overflow > 0.35 && this.sloughChunks.length < 52 && Math.random() < 0.38) {
-                const edgeX = col.left + (dir > 0 ? col.width - 2 : 2);
-                const edgeY = colliderTopYAt(col, dir > 0 ? col.width - 2 : 2) ?? col.top;
-                this.sloughChunks.push({
-                  x: edgeX,
-                  y: edgeY - 2,
-                  vx: slideVel * 0.6 + gX * 45,
-                  vy: gY * 45,
-                  width: 6,
-                  height: Math.min(6, 2.5 + overflow),
-                  rot: (Math.random() - 0.5) * 0.4,
-                  rotSpeed: dir * 2.5,
-                  densityKgM3: st.snowDensityKgM3 ?? baseRho,
-                  lwc: st.lwc ?? 0,
-                  alpha: 0.92,
-                  mode: 'slab_fracture',
-                  sourceEl: col.el,
-                });
+              if (overflow > 0) {
+                pushLedgeSpill(overflow, edgeX, edgeY, 6);
               }
-            } else if (move > 0.3 && this.sloughChunks.length < 52 && Math.random() < 0.55) {
-              const edgeX = col.left + (dir > 0 ? col.width - 2 : 2);
-              const edgeY = colliderTopYAt(col, dir > 0 ? col.width - 2 : 2) ?? col.top;
-              this.sloughChunks.push({
-                x: edgeX,
-                y: edgeY - 2,
-                vx: slideVel * 0.65 + gX * 55,
-                vy: gY * 55,
-                width: 7,
-                height: Math.min(7, 2.8 + move),
-                rot: (Math.random() - 0.5) * 0.4,
-                rotSpeed: dir * 3.1,
-                densityKgM3: st.snowDensityKgM3 ?? baseRho,
-                lwc: st.lwc ?? 0,
-                alpha: 0.92,
-                mode: 'slab_fracture',
-                sourceEl: col.el,
-              });
+            } else {
+              pushLedgeSpill(move, edgeX, edgeY, 7);
             }
           }
         }
@@ -3372,7 +3358,7 @@ export class SurfacePhysicsEngine {
           if (cur <= 0.8) continue;
           const cut = cur * dropFrac;
           bins[i] = Math.max(0, cur - cut);
-          if (cut > 0.45 && this.sloughChunks.length < 56 && Math.random() < 0.35) {
+          if (cut > 0.35 && this.sloughChunks.length < 88 && Math.random() < 0.45) {
             const relX = (i + 0.5) * st.binWidth;
             const sy = colliderTopYAt(col, relX) ?? col.top;
             this.sloughChunks.push({

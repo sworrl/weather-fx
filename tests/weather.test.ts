@@ -2587,4 +2587,100 @@ describe('v1.12.0 cross-platform IMU signs and weather-driven slip/grip tribolog
     assert.ok(rightSum > leftSum * 1.5, `expected right bank > 1.5x left bank within 1.2s (L=${leftSum.toFixed(1)}, R=${rightSum.toFixed(1)})`);
     assert.ok(Math.abs(after - before) / Math.max(1, before) < 0.08, 'bulk snow advection should preserve mass within compaction loss');
   });
+
+  it('converges Android GravitySensor / properAcceleration right, left, and landscape 90/270 deg without inverting', () => {
+    const converge = (input: Omit<Parameters<typeof fuseImuMotionSample>[0], 'prevGravityX' | 'prevGravityY' | 'prevGravityZ' | 'dt'>) => {
+      let gx = 0;
+      let gy = 1;
+      let gz = 0;
+      let out = fuseImuMotionSample({ ...input, prevGravityX: gx, prevGravityY: gy, prevGravityZ: gz, dt: 0.016 });
+      for (let i = 0; i < 24; i++) {
+        out = fuseImuMotionSample({ ...input, prevGravityX: gx, prevGravityY: gy, prevGravityZ: gz, dt: 0.016 });
+        gx = out.gravityX;
+        gy = out.gravityY;
+        gz = out.gravityZ;
+      }
+      return out;
+    };
+
+    // Portrait tilted 45 deg right: proper accel (-6.94, +6.94, 0) -> gravityX > +0.6, gravityY > +0.6
+    const right45 = converge({ ax: -6.934, ay: 6.934, az: 0, properAcceleration: true, orientationAngleDeg: 0 });
+    assert.ok(right45.gravityX > 0.65 && right45.gravityY > 0.65, `expected (+0.707, +0.707), got (${right45.gravityX}, ${right45.gravityY})`);
+
+    // Portrait tilted 45 deg left: proper accel (+6.94, +6.94, 0) -> gravityX < -0.6, gravityY > +0.6
+    const left45 = converge({ ax: 6.934, ay: 6.934, az: 0, properAcceleration: true, orientationAngleDeg: 0 });
+    assert.ok(left45.gravityX < -0.65 && left45.gravityY > 0.65, `expected (-0.707, +0.707), got (${left45.gravityX}, ${left45.gravityY})`);
+
+    // Landscape 90 deg (CCW): upright Android proper accel (-9.81, 0, 0) / iOS Earth-down (+9.81, 0, 0) -> gy > 0.9
+    const land90Android = converge({ ax: -9.80665, ay: 0, az: 0, properAcceleration: true, orientationAngleDeg: 90 });
+    assert.ok(land90Android.gravityY > 0.95 && Math.abs(land90Android.gravityX) < 0.1, `land90 Android gy=${land90Android.gravityY}`);
+    const land90Ios = converge({ ax: 9.80665, ay: 0, az: 0, properAcceleration: false, orientationAngleDeg: 90 });
+    assert.ok(land90Ios.gravityY > 0.95 && Math.abs(land90Ios.gravityX) < 0.1, `land90 iOS gy=${land90Ios.gravityY}`);
+
+    // Landscape 270 deg (CW): upright Android proper accel (+9.81, 0, 0) / iOS Earth-down (-9.81, 0, 0) -> gy > 0.9
+    const land270Android = converge({ ax: 9.80665, ay: 0, az: 0, properAcceleration: true, orientationAngleDeg: 270 });
+    assert.ok(land270Android.gravityY > 0.95 && Math.abs(land270Android.gravityX) < 0.1, `land270 Android gy=${land270Android.gravityY}`);
+    const land270Ios = converge({ ax: -9.80665, ay: 0, az: 0, properAcceleration: false, orientationAngleDeg: 270 });
+    assert.ok(land270Ios.gravityY > 0.95 && Math.abs(land270Ios.gravityX) < 0.1, `land270 iOS gy=${land270Ios.gravityY}`);
+  });
+
+  it('deterministically sheds falling sloughChunks off ledges for thin 4px snow caps at 60fps dt when tilted', () => {
+    const engine = new SurfacePhysicsEngine();
+    const fakeEl = {
+      nodeType: 1,
+      tagName: 'BUTTON',
+      contains: () => false,
+      style: { setProperty: () => {}, removeProperty: () => {} },
+    } as unknown as Element;
+    const bins = new Float32Array(12);
+    bins.fill(4.0);
+    const col: ActiveCollider = {
+      el: fakeEl,
+      kind: 'pill',
+      fixed: false,
+      zOrder: 1,
+      borderRadius: 12,
+      borderBottomRadius: 12,
+      ringOutset: 0,
+      left: 80,
+      top: 120,
+      width: 72,
+      height: 36,
+      right: 152,
+      bottom: 156,
+      state: {
+        binWidth: 6,
+        snowBins: bins,
+        drips: [],
+        icicles: [],
+        leaves: [],
+        lastWidth: 72,
+        lwc: 0.01,
+        snowDensityKgM3: 110,
+        crustStrength: 0.02,
+        edgeSpillAccum: 0,
+      },
+    };
+    engine.colliders = [col];
+
+    const tiltRad = (45 * Math.PI) / 180;
+    engine.setDeviceMotion({
+      active: true,
+      mobile: true,
+      permission: 'granted',
+      tiltX: Math.sin(tiltRad),
+      tiltY: Math.cos(tiltRad),
+      gravityX: Math.sin(tiltRad),
+      gravityY: Math.cos(tiltRad),
+      gravityZ: 0,
+      joltX: 0,
+      joltY: 0,
+      shakeG: 0,
+    });
+
+    for (let s = 0; s < 45; s++) {
+      engine.step(0.016, 'snow', 2, 'winter', 2, [], { tempF: 18, humidity: 55 });
+    }
+    assert.ok(engine.sloughChunks.length > 0, `expected thin 4px ledge snow tilted 45 deg at 60fps to shed visible sloughChunks, got ${engine.sloughChunks.length}`);
+  });
 });
