@@ -49,6 +49,9 @@ export interface ColliderOccluder {
   top: number;
   bottom: number;
   triangle?: TriangleColliderShape | undefined;
+  rotRad?: number | undefined;
+  pivotX?: number | undefined;
+  pivotY?: number | undefined;
 }
 
 export interface SurfaceColliderOptions {
@@ -88,6 +91,8 @@ export interface ActiveCollider {
   zOrder?: number | undefined;
   /** Inverted-triangle geometry when `kind === 'triangle'`. */
   triangle?: TriangleColliderShape | undefined;
+  /** Signed CSS rotation in radians (e.g. wheel pointer deflection). */
+  rotRad?: number | undefined;
   /** Overlapping foreground colliders that carve out underlying snow accumulation bands. */
   occluders?: ColliderOccluder[] | undefined;
   /** Per-bin glyph contour profile when `kind === 'wordart'`. */
@@ -274,6 +279,8 @@ export const DEFAULT_COLLIDER_SELECTOR = [
   '[data-wfx-circle]',
   '.wfx-circle',
   '[data-jb-hero-logo]',
+  '[data-wfx-triangle]',
+  '.wfx-triangle',
   '[data-wfx-pill]',
   '.wfx-pill',
   '[data-jb-frost-pill]',
@@ -526,6 +533,9 @@ export function classifyElementGeometry(input: ElementGeometryInput): ColliderKi
 }
 
 function getExplicitColliderKind(el: Element): ColliderKind | null {
+  if (el.hasAttribute('data-wfx-triangle') || el.classList.contains('wfx-triangle')) {
+    return 'triangle';
+  }
   if (el.hasAttribute('data-wfx-wordart') || el.hasAttribute('data-wfx-text') || el.classList.contains('wfx-wordart')) {
     return 'wordart';
   }
@@ -683,21 +693,18 @@ export function colliderTopYAt(col: ActiveCollider, dxFromLeft: number): number 
     const absX = col.left + dxFromLeft;
     for (let i = 0; i < col.occluders.length; i++) {
       const occ = col.occluders[i]!;
-      if (baseY < occ.top - 2 || baseY > occ.bottom + 2) continue;
       if (occ.triangle) {
-        const occW = Math.max(1, occ.right - occ.left);
-        const occH = Math.max(1, occ.bottom - occ.top);
-        const topYAbs = occ.top + occ.triangle.topYFrac * occH;
-        const tipYAbs = occ.top + occ.triangle.tipYFrac * occH;
-        if (baseY < topYAbs - 2 || baseY > tipYAbs + 2) continue;
-        const t = Math.max(0, Math.min(1, (baseY - topYAbs) / Math.max(1, tipYAbs - topYAbs)));
-        const lFrac = occ.triangle.topLeftFrac + (occ.triangle.tipXFrac - occ.triangle.topLeftFrac) * t;
-        const rFrac = occ.triangle.topRightFrac + (occ.triangle.tipXFrac - occ.triangle.topRightFrac) * t;
-        if (absX >= occ.left + lFrac * occW - 2.5 && absX <= occ.left + rFrac * occW + 2.5) {
+        if (
+          isPointInTriangleOccluder(absX, baseY, occ, 2.5) ||
+          isPointInTriangleOccluder(absX, baseY - 6, occ, 2.5)
+        ) {
           return null;
         }
-      } else if (absX >= occ.left - 2 && absX <= occ.right + 2) {
-        return null;
+      } else {
+        if (baseY < occ.top - 2 || baseY > occ.bottom + 2) continue;
+        if (absX >= occ.left - 2 && absX <= occ.right + 2) {
+          return null;
+        }
       }
     }
   }
@@ -892,6 +899,7 @@ function isWfxUiChrome(el: Element): boolean {
 
 function isExplicitColliderAttr(el: Element): boolean {
   return (
+    el.hasAttribute('data-wfx-triangle') ||
     el.hasAttribute('data-wfx-wordart') ||
     el.hasAttribute('data-wfx-text') ||
     el.hasAttribute('data-wfx-circle') ||
@@ -902,6 +910,7 @@ function isExplicitColliderAttr(el: Element): boolean {
     el.hasAttribute('data-sensor-frost') ||
     el.hasAttribute('data-jb-hero-logo') ||
     el.hasAttribute('data-jb-frost-pill') ||
+    el.classList.contains('wfx-triangle') ||
     el.classList.contains('wfx-wordart') ||
     el.classList.contains('wfx-circle') ||
     el.classList.contains('wfx-pill') ||
@@ -1249,6 +1258,9 @@ export function computeTopClearances(colliders: ActiveCollider[]): void {
         top: fg.top,
         bottom: fg.bottom,
         triangle: fg.triangle,
+        rotRad: fg.rotRad,
+        pivotX: fg.left + fg.width * 0.5,
+        pivotY: fg.top + (fg.triangle?.topYFrac ?? 0) * fg.height,
       });
     }
   }
@@ -1435,6 +1447,87 @@ export function parseCssRotationRad(transform: string): number | null {
     if (Number.isFinite(a) && Number.isFinite(b)) return Math.atan2(b, a);
   }
   return null;
+}
+
+function readElementRotationRad(el: Element, kind: ColliderKind): number {
+  if (typeof getComputedStyle !== 'function' || typeof Element === 'undefined' || !(el instanceof Element)) {
+    return 0;
+  }
+  let ang = parseCssRotationRad(getComputedStyle(el).transform);
+  if ((ang === null || Math.abs(ang) < 1e-3) && (kind === 'circle' || kind === 'triangle')) {
+    const child = el.firstElementChild;
+    if (child && (child.tagName.toUpperCase() === 'IMG' || child.tagName.toUpperCase() === 'SVG')) {
+      const childAng = parseCssRotationRad(getComputedStyle(child).transform);
+      if (childAng !== null && Math.abs(childAng) > 1e-3) ang = childAng;
+    }
+  }
+  return ang !== null && Number.isFinite(ang) ? ang : 0;
+}
+
+/** Screen-space vertices of a foreground triangle occluder, accounting for rotation and optional outward pad. */
+export function getTriangleOccluderPolygon(
+  occ: ColliderOccluder,
+  padPx = 0,
+): [[number, number], [number, number], [number, number]] | null {
+  const tri = occ.triangle;
+  if (!tri) return null;
+  const occW = Math.max(1, occ.right - occ.left);
+  const occH = Math.max(1, occ.bottom - occ.top);
+  const px = occ.pivotX ?? occ.left + occW * 0.5;
+  const py = occ.pivotY ?? occ.top + tri.topYFrac * occH;
+  const rot = occ.rotRad ?? 0;
+  const cos = rot !== 0 ? Math.cos(rot) : 1;
+  const sin = rot !== 0 ? Math.sin(rot) : 0;
+  const xform = (x: number, y: number): [number, number] => {
+    if (rot === 0) return [x, y];
+    const dx = x - px;
+    const dy = y - py;
+    return [px + dx * cos - dy * sin, py + dx * sin + dy * cos];
+  };
+  const pts: [[number, number], [number, number], [number, number]] = [
+    xform(occ.left + tri.topLeftFrac * occW, occ.top + tri.topYFrac * occH),
+    xform(occ.left + tri.topRightFrac * occW, occ.top + tri.topYFrac * occH),
+    xform(occ.left + tri.tipXFrac * occW, occ.top + tri.tipYFrac * occH),
+  ];
+  if (padPx !== 0) {
+    const cx = (pts[0][0] + pts[1][0] + pts[2][0]) / 3;
+    const cy = (pts[0][1] + pts[1][1] + pts[2][1]) / 3;
+    for (let i = 0; i < 3; i++) {
+      const dx = pts[i]![0] - cx;
+      const dy = pts[i]![1] - cy;
+      const len = Math.max(1e-3, Math.hypot(dx, dy));
+      pts[i]![0] += (dx / len) * padPx;
+      pts[i]![1] += (dy / len) * padPx;
+    }
+  }
+  return pts;
+}
+
+function isPointInTriangleOccluder(absX: number, absY: number, occ: ColliderOccluder, padPx = 2.5): boolean {
+  const tri = occ.triangle;
+  if (!tri) return false;
+  const occW = Math.max(1, occ.right - occ.left);
+  const occH = Math.max(1, occ.bottom - occ.top);
+  const rot = occ.rotRad ?? 0;
+  let lx = absX;
+  let ly = absY;
+  if (rot !== 0) {
+    const px = occ.pivotX ?? occ.left + occW * 0.5;
+    const py = occ.pivotY ?? occ.top + tri.topYFrac * occH;
+    const cos = Math.cos(-rot);
+    const sin = Math.sin(-rot);
+    const dx = absX - px;
+    const dy = absY - py;
+    lx = px + dx * cos - dy * sin;
+    ly = py + dx * sin + dy * cos;
+  }
+  const topYAbs = occ.top + tri.topYFrac * occH;
+  const tipYAbs = occ.top + tri.tipYFrac * occH;
+  if (ly < topYAbs - padPx || ly > tipYAbs + padPx) return false;
+  const t = Math.max(0, Math.min(1, (ly - topYAbs) / Math.max(1, tipYAbs - topYAbs)));
+  const lFrac = tri.topLeftFrac + (tri.tipXFrac - tri.topLeftFrac) * t;
+  const rFrac = tri.topRightFrac + (tri.tipXFrac - tri.topRightFrac) * t;
+  return lx >= occ.left + lFrac * occW - padPx && lx <= occ.left + rFrac * occW + padPx;
 }
 
 const POLAR_RING_BINS = 72;
@@ -2149,7 +2242,11 @@ export class SurfacePhysicsEngine {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     let anyHot = false;
     for (let i = 0; i < this.colliders.length; i++) {
-      if ((this.colliders[i]!.state.hotTrackUntil ?? 0) > now) {
+      const col = this.colliders[i]!;
+      if (
+        (col.state.hotTrackUntil ?? 0) > now ||
+        (col.kind === 'triangle' && Math.abs(col.rotRad ?? 0) > 0.02)
+      ) {
         anyHot = true;
         break;
       }
@@ -2234,6 +2331,24 @@ export class SurfacePhysicsEngine {
       col.radius = Math.min(col.width, col.height) * 0.5;
       col.cx = col.left + col.width * 0.5;
       col.cy = col.top + col.height * 0.5;
+
+      if (col.kind === 'triangle') {
+        const nextRot = readElementRotationRad(col.el, col.kind);
+        const prevRot = col.rotRad ?? 0;
+        col.rotRad = nextRot;
+        if (Math.abs(nextRot - prevRot) > 0.02) {
+          st.hotTrackUntil = now + 800;
+        }
+        if (Math.abs(nextRot) > 0.08 && (st.animImpulseCooldown ?? 0) <= 0) {
+          this.dislodgeColliderMaterial(col, {
+            strength: Math.min(0.45, Math.abs(nextRot) * 0.6),
+            vx: -Math.sign(nextRot) * 40,
+            vy: -12,
+            gentleOnly: true,
+          });
+          st.animImpulseCooldown = 0.28;
+        }
+      }
 
       st.kinPrevLeft = newLeft;
       st.kinPrevTop = newTop;
@@ -2333,6 +2448,7 @@ export class SurfacePhysicsEngine {
       bottom: number;
       area: number;
       triangle?: TriangleColliderShape | undefined;
+      rotRad?: number | undefined;
       wordart?: WordartContourProfile | undefined;
     }
     const candidates: CandidateEntry[] = [];
@@ -2349,7 +2465,13 @@ export class SurfacePhysicsEngine {
 
       const cs = getComputedStyle(el);
       const explicitKind = getExplicitColliderKind(el);
-      const triShape = !explicitKind ? detectSvgTriangleShape(el, rect) : null;
+      const triShape =
+        !explicitKind || explicitKind === 'triangle'
+          ? detectSvgTriangleShape(el, rect) ??
+            (explicitKind === 'triangle'
+              ? { topLeftFrac: 0.04, topRightFrac: 0.96, topYFrac: 0, tipXFrac: 0.5, tipYFrac: 1 }
+              : null)
+          : null;
       const wordartOk =
         !triShape &&
         (explicitKind === 'wordart' || (!explicitKind && isWordartCandidate(el, rect, cs)));
@@ -2453,6 +2575,7 @@ export class SurfacePhysicsEngine {
         bottom: rect.bottom + ringOutset,
         area: effW * effH,
         triangle: triShape ?? undefined,
+        rotRad: kind === 'triangle' ? readElementRotationRad(el, kind) : undefined,
         wordart: wordartProfile,
       });
     }
@@ -2494,10 +2617,11 @@ export class SurfacePhysicsEngine {
         const overlapX = Math.min(c.right, o.right) - Math.max(c.left, o.left);
         const minW = Math.min(c.width, o.width);
         if (overlapX > minW * 0.72 && Math.abs(c.top - o.top) <= 10) {
-          // Keep explicit over implicit, keep circle/inner wordart over wrapper, otherwise keep outer surface
+          // Keep explicit over implicit, keep circle/triangle/inner wordart over wrapper, otherwise keep outer surface
           const preferInner =
             (c.explicit && !o.explicit) ||
             (c.kind === 'circle' && o.kind !== 'circle') ||
+            c.kind === 'triangle' ||
             c.kind === 'wordart';
           if (!preferInner) {
             drop = true;
@@ -2512,11 +2636,11 @@ export class SurfacePhysicsEngine {
       kept.sort((a, b) => {
         const aScore =
           (a.explicit ? 1_000_000 : 0) +
-          (a.kind === 'header' ? 500_000 : a.kind === 'wordart' ? 320_000 : a.kind === 'circle' ? 250_000 : 0) +
+          (a.kind === 'header' ? 500_000 : a.kind === 'triangle' ? 360_000 : a.kind === 'wordart' ? 320_000 : a.kind === 'circle' ? 250_000 : 0) +
           a.area;
         const bScore =
           (b.explicit ? 1_000_000 : 0) +
-          (b.kind === 'header' ? 500_000 : b.kind === 'wordart' ? 320_000 : b.kind === 'circle' ? 250_000 : 0) +
+          (b.kind === 'header' ? 500_000 : b.kind === 'triangle' ? 360_000 : b.kind === 'wordart' ? 320_000 : b.kind === 'circle' ? 250_000 : 0) +
           b.area;
         return bScore - aScore;
       });
@@ -2557,6 +2681,7 @@ export class SurfacePhysicsEngine {
         cx: c.left + c.width * 0.5,
         cy: c.top + c.height * 0.5,
         triangle: c.triangle,
+        rotRad: c.rotRad,
         wordart: c.wordart,
         state,
       });
@@ -3923,14 +4048,8 @@ export class SurfacePhysicsEngine {
       const minCssMs = hot ? 20 : 110;
       const lastCssAt = st.cssRotSampleAt;
       if (lastCssAt === undefined || now - lastCssAt >= minCssMs) {
-        let ang = parseCssRotationRad(getComputedStyle(col.el).transform);
-        if ((ang === null || Math.abs(ang) < 1e-3) && (col.kind === 'circle' || col.kind === 'triangle')) {
-          const child = col.el.firstElementChild;
-          if (child && (child.tagName.toUpperCase() === 'IMG' || child.tagName.toUpperCase() === 'SVG')) {
-            const childAng = parseCssRotationRad(getComputedStyle(child).transform);
-            if (childAng !== null && Math.abs(childAng) > 1e-3) ang = childAng;
-          }
-        }
+        const rawAng = readElementRotationRad(col.el, col.kind);
+        const ang: number | null = rawAng;
         if (ang !== null && st.prevCssAngleRad !== undefined && lastCssAt !== undefined) {
           const sampleDt = (now - lastCssAt) / 1000;
           if (sampleDt >= 0.008 && sampleDt <= 0.45) {
@@ -4303,6 +4422,32 @@ export class SurfacePhysicsEngine {
       ctx.closePath();
     };
 
+    const triOccs = col.occluders?.filter((occ) => Boolean(occ.triangle)) ?? [];
+    const tiltTri = col.kind === 'triangle' && Math.abs(col.rotRad ?? 0) > 0.005;
+    if (triOccs.length > 0 || tiltTri) {
+      ctx.save();
+      if (triOccs.length > 0) {
+        ctx.beginPath();
+        ctx.rect(col.left - 48, col.top - 72, col.width + 96, col.height + 144);
+        for (let t = 0; t < triOccs.length; t++) {
+          const poly = getTriangleOccluderPolygon(triOccs[t]!, 1.2);
+          if (!poly) continue;
+          ctx.moveTo(poly[0][0], poly[0][1]);
+          ctx.lineTo(poly[1][0], poly[1][1]);
+          ctx.lineTo(poly[2][0], poly[2][1]);
+          ctx.closePath();
+        }
+        ctx.clip('evenodd');
+      }
+      if (tiltTri) {
+        const pivX = col.cx;
+        const pivY = col.top + (col.triangle?.topYFrac ?? 0) * col.height;
+        ctx.translate(pivX, pivY);
+        ctx.rotate(col.rotRad ?? 0);
+        ctx.translate(-pivX, -pivY);
+      }
+    }
+
     buildRidgePath(1.4);
     ctx.fillStyle = isDark ? 'rgba(2,6,23,0.34)' : 'rgba(15,23,42,0.18)';
     ctx.fill();
@@ -4326,5 +4471,9 @@ export class SurfacePhysicsEngine {
     ctx.strokeStyle = 'rgba(255,255,255,0.92)';
     ctx.lineWidth = 1.1;
     ctx.stroke();
+
+    if (triOccs.length > 0 || tiltTri) {
+      ctx.restore();
+    }
   }
 }

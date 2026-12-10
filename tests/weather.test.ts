@@ -2004,6 +2004,57 @@ describe('v1.9.0 snow compaction, triangle pointer occlusion, visCache fix & bas
     assert.ok(maxSnowDepthAtBin(ticker, 4, 24) > 0);
   });
 
+  it('tracks rotated triangle pointer occlusion dynamically across wheel rim', () => {
+    const containsFalse = { contains: () => false } as unknown as Element;
+    const wheel: ActiveCollider = {
+      el: containsFalse,
+      kind: 'circle',
+      fixed: false,
+      zOrder: 0,
+      borderRadius: 180,
+      borderBottomRadius: 180,
+      ringOutset: 0,
+      left: 200,
+      top: 100,
+      width: 360,
+      height: 360,
+      right: 560,
+      bottom: 460,
+      radius: 180,
+      cx: 380,
+      cy: 280,
+      state: { binWidth: 4, snowBins: new Float32Array(90), drips: [], icicles: [], leaves: [], lastWidth: 360 },
+    };
+    // Deflected -0.35 rad (~-20 deg): tip swings right (positive X in CSS rotate(-20deg) around top-center)
+    // Wait: CSS rotate(-20deg) rotates the downward +Y axis toward +X (`x' = -y * sin(-0.35) > 0`)!
+    // Check formula: x' = dx*cos - dy*sin; dy = +38, rot = -0.35 => x' = -38*sin(-0.35) = +13.0px!
+    const ticker: ActiveCollider = {
+      el: containsFalse,
+      kind: 'triangle',
+      fixed: false,
+      zOrder: 10,
+      rotRad: -0.35,
+      borderRadius: 0,
+      borderBottomRadius: 0,
+      ringOutset: 0,
+      left: 364,
+      top: 84,
+      width: 32,
+      height: 40,
+      right: 396,
+      bottom: 124,
+      triangle: { topLeftFrac: 0.08, topRightFrac: 0.92, tipXFrac: 0.5, topYFrac: 0.05, tipYFrac: 0.96 },
+      state: { binWidth: 4, snowBins: new Float32Array(8), drips: [], icicles: [], leaves: [], lastWidth: 32 },
+    };
+
+    computeTopClearances([wheel, ticker]);
+    assert.ok(wheel.occluders && wheel.occluders[0]?.rotRad === -0.35);
+    // At pivot/top-right-shifted rim point dx = 186 (x = 386, y = ~100): occluded by rotated pointer body
+    assert.equal(colliderTopYAt(wheel, 186), null);
+    // Far left flank away from pointer dx = 156 (x = 356): unoccluded
+    assert.ok(colliderTopYAt(wheel, 156) !== null);
+  });
+
   it('tracks valid basin control cutouts cleanly in FooterBasinEngine', () => {
     const basin = new FooterBasinEngine();
     basin.resize(1200, 180);
