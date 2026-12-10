@@ -83,6 +83,8 @@ import {
   getTimeSlot,
   getBrandIconSvg,
   buildUnifiedAttributionMarkup,
+  compareAttributionSemver,
+  WFX_VERSION,
   computeCommercialLicenseSignature,
   verifyCommercialLicenseKey,
   resolveGeoConsensus,
@@ -373,6 +375,29 @@ describe('branding, commercial key verification, and deployer CLI', () => {
     assert.equal((mingledHtml.match(/by Falcon Technix/g) ?? []).length, 1);
     assert.equal((mingledHtml.match(/class="lic"/g) ?? []).length, 1);
     assert.ok(mingledHtml.includes('href="https://github.com/sworrl"'));
+
+    // Version and waiting-update rendering + package.json parity check
+    const pkg = JSON.parse(readFileSync(resolve(import.meta.dirname, '..', 'package.json'), 'utf8')) as { version: string };
+    assert.equal(WFX_VERSION, pkg.version);
+    assert.equal(compareAttributionSemver('1.9.3', '1.9.2'), 1);
+    assert.equal(compareAttributionSemver('1.9.2', '1.9.2'), 0);
+    assert.equal(compareAttributionSemver('1.9.1', '1.9.2'), -1);
+
+    const versionedHtml = buildUnifiedAttributionMarkup(
+      [
+        { ...wfxEntry, currentVersion: '1.9.2' },
+        { ...frxEntry, currentVersion: '1.3.1' },
+      ],
+      true,
+      new Map([
+        ['weather-fx', '1.9.3'],
+        ['falcon-reach', '1.3.1'],
+      ]),
+    );
+    assert.ok(versionedHtml.includes('>v1.9.2<'));
+    assert.ok(versionedHtml.includes('>v1.3.1<'));
+    assert.ok(versionedHtml.includes('Update v1.9.3'));
+    assert.ok(!versionedHtml.includes('Update v1.3.1'));
   });
 
   it('scaffolds Go and Rust deployment bundles cleanly via weather-fx-deploy CLI', () => {

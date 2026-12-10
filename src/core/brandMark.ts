@@ -3,6 +3,7 @@
 import { detectAttributionDarkMode, registerFtAttribution } from './attributionRegistry';
 
 export const WFX_BRAND_NAME = 'Weather-FX';
+export const WFX_VERSION = '1.9.2';
 export const WFX_BRAND_ADDENDUM = 'by Falcon Technix';
 export const WFX_BRAND_FULL = 'Weather-FX by Falcon Technix';
 export const WFX_BRAND_URL = 'https://falcontechnix.com/#weather-fx';
@@ -207,6 +208,9 @@ export function registerWeatherFxAttribution(
       borderDark: 'rgba(56, 189, 248, 0.24)',
       borderLight: 'rgba(2, 132, 199, 0.22)',
       legacyHostAttr: 'data-wfx-attribution-host',
+      currentVersion: WFX_VERSION,
+      latestVersionUrl: 'https://raw.githubusercontent.com/sworrl/weather-fx/main/package.json',
+      runtimeManifestUrl: '/weather-fx-runtime/manifest.json',
       getIconSvg: (iconTheme) => getBrandIconSvg('sm', { theme: iconTheme }),
     },
     dark,

@@ -70,6 +70,7 @@ For sites emitting a strict `Content-Security-Policy` header:
 | :--- | :--- | :--- |
 | `connect-src` | `https://api.open-meteo.com https://air-quality-api.open-meteo.com https://geocoding-api.open-meteo.com` | Live weather, AQI, and city search without `proxyUrl` |
 | `connect-src` | `https://ipwho.is https://ipinfo.io https://api.bigdatacloud.net https://api.zippopotam.us` | Client-side viewer GeoIP consensus & ZIP/reverse geocode (if `enableViewerLocation` is true and no `proxyUrl` is set) |
+| `connect-src` | `https://raw.githubusercontent.com` | Shared footer attribution pill (`Weather-FX` / `FalconReach`) live update check (`package.json`); fails soft if omitted |
 | `frame-src` | `https://embed.windy.com` | `<WeatherPill showRadar />` interactive Windy radar tab |
 | `img-src` / `style-src` | `'self' data:` | Procedural FFT frost textures and icicle masks via `--wfx-frost-*` / `--wfx-icicle-url` |
 
