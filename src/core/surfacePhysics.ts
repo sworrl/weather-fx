@@ -2994,7 +2994,8 @@ export class SurfacePhysicsEngine {
       st.pollenDust = pollen;
 
       const prevRho = st.snowDensityKgM3 ?? baseRho;
-      st.snowDensityKgM3 = isSnowing ? prevRho * 0.96 + baseRho * 0.04 : prevRho;
+      const freshBlend = isSnowing ? Math.min(0.06, dt * Math.max(0.05, intensity) * 0.08) : 0;
+      st.snowDensityKgM3 = freshBlend > 0 ? prevRho * (1 - freshBlend) + baseRho * freshBlend : prevRho;
       const targetLwc = Math.min(0.14, envLwc + (this.thermalThawPulse > 0 ? 0.065 : 0));
       st.lwc = (st.lwc ?? 0) * 0.92 + targetLwc * 0.08;
       st.sinterAgeSec = isSnowing ? Math.min(45, (st.sinterAgeSec ?? 2) + dt * 0.6) : (st.sinterAgeSec ?? 2) + dt;

@@ -2020,4 +2020,25 @@ describe('v1.9.0 snow compaction, triangle pointer occlusion, visCache fix & bas
     assert.equal(basin.getHudState().mode, 'snow');
     assert.ok(basin.getHudState().fillPct > 0);
   });
+
+  it('prevents inter-button snow geyser spikes across adjacent cutouts and compacts settled basin snow', () => {
+    const basin = new FooterBasinEngine();
+    basin.resize(1200, 220);
+    basin.setFillLevel('mid');
+    // Side-by-side buttons separated by a narrow 8px gap
+    basin.setControlCutouts([
+      { id: 'left-btn', x: 300, y: 120, width: 180, height: 38, borderRadius: 10 },
+      { id: 'right-btn', x: 488, y: 120, width: 180, height: 38, borderRadius: 10 },
+    ]);
+    basin.setWeather(true, 'snow', 4, 'winter', 12, 24, 72);
+    basin.triggerDemoFill('snow');
+    const peakBefore = basin.getHudState().fillPct;
+    for (let i = 0; i < 60; i++) {
+      basin.step(0.05);
+    }
+    const maxSpike = (basin as unknown as { snowBins: Float32Array }).snowBins;
+    const gapPeak = Math.max(maxSpike[Math.floor(484 / 6)]!, maxSpike[Math.floor(486 / 6)]!);
+    assert.ok(gapPeak < basin.getTargetDepthPx() * 1.12, `gap snow spike too tall: ${gapPeak}`);
+    assert.ok(basin.getHudState().fillPct < peakBefore, 'manual settled snow should visibly compact over time');
+  });
 });

@@ -1,6 +1,7 @@
 import {
   computeEvaporationRate,
   fahrenheitToCelsius,
+  freshSnowDensityKgM3,
   stepSnowCompaction,
   stepStefanIceThicknessMm,
 } from './atmosphericPhysics';
@@ -1164,38 +1165,22 @@ export class FooterBasinEngine {
     if (!this.clearing && !this.manualOverrideMode) {
       if (mode === 'snow') {
         const rate = dt * (0.65 + this.power * 0.72) * Math.sqrt(heightScale);
-        const maxCapSnow = maxCapPx;
+        let oldSum = 0;
+        let addedSum = 0;
         for (let i = 0; i < this.binsCount; i++) {
           const cur = this.snowBins[i] ?? 0;
+          oldSum += cur;
           if (cur < maxSnow) {
-            this.snowBins[i] = Math.min(maxSnow, cur + rate * (0.65 + 0.35 * Math.sin(i * 0.7 + performance.now() * 0.002)));
+            const add = rate * (0.65 + 0.35 * Math.sin(i * 0.7 + performance.now() * 0.002));
+            const next = Math.min(maxSnow, cur + add);
+            addedSum += Math.max(0, next - cur);
+            this.snowBins[i] = next;
           }
         }
-        // Viscoplastic SWE-conserving overburden + metamorphic compaction (Anderson 1976 / Jordan 1991)
-        let snowSum = 0;
-        for (let i = 0; i < this.binsCount; i++) snowSum += this.snowBins[i] ?? 0;
-        const avgSnow = snowSum / Math.max(1, this.binsCount);
-        if (avgSnow > 8) {
-          const tempC = fahrenheitToCelsius(this.tempF);
-          this.snowLwc = tempC > 0 ? Math.min(0.12, this.snowLwc + dt * 0.008 * Math.min(1, tempC / 8)) : Math.max(0, this.snowLwc - dt * 0.012);
-          const comp = stepSnowCompaction({
-            depthPx: avgSnow,
-            densityKgM3: this.snowDensityKgM3,
-            tempC,
-            lwc: this.snowLwc,
-            windMph: this.windMph,
-            dt,
-            timeAcceleration: 18,
-          });
-          this.snowDensityKgM3 = comp.nextDensityKgM3;
-          if (comp.compactionRatio < 0.99999) {
-            for (let i = 0; i < this.binsCount; i++) {
-              this.snowBins[i] = Math.min(maxCapSnow, (this.snowBins[i] ?? 0) * comp.compactionRatio);
-            }
-          }
-        } else {
-          this.snowDensityKgM3 = 105;
-          this.snowLwc = 0;
+        if (addedSum > 0.001) {
+          const freshRho = freshSnowDensityKgM3(fahrenheitToCelsius(this.tempF));
+          this.snowDensityKgM3 =
+            (this.snowDensityKgM3 * oldSum + freshRho * addedSum) / Math.max(0.1, oldSum + addedSum);
         }
       } else if (mode === 'water') {
         const rate = dt * (0.55 + this.power * 0.65) * Math.sqrt(heightScale);
@@ -1421,26 +1406,101 @@ export class FooterBasinEngine {
       }
     }
 
-    // Displace snow/leaves laterally onto control shoulders so drifts bank beside buttons
+    // Displace snow/leaves gently around submerged controls without forming sharp vertical geysers
     if (this.controlCutouts.length > 0 && !this.clearing && (mode === 'snow' || mode === 'leaves')) {
       const bins = mode === 'snow' ? this.snowBins : this.leafBins;
+      const modeTarget = mode === 'snow' ? maxSnow : maxLeavesH;
+      const shoulderCap = Math.min(maxCapPx, modeTarget * 1.04 + 6);
+      const isBinCovered = (bIdx: number): boolean => {
+        const bx = (bIdx + 0.5) * BIN_W;
+        for (const c of this.controlCutouts) {
+          if (bx >= c.x - 1 && bx <= c.x + c.width + 1) {
+            const surfY = this.height - (bins[bIdx] ?? 0);
+            if (surfY < c.y + c.height - 2 && surfY > c.y - 16) return true;
+          }
+        }
+        return false;
+      };
+
       for (const c of this.controlCutouts) {
-        const leftBin = Math.max(1, Math.min(this.binsCount - 2, Math.floor(c.x / BIN_W)));
-        const rightBin = Math.max(leftBin, Math.min(this.binsCount - 2, Math.ceil((c.x + c.width) / BIN_W)));
-        const coverDepthReq = Math.max(6, this.height - (c.y + c.height * 0.75));
+        const leftBin = Math.max(2, Math.min(this.binsCount - 3, Math.floor(c.x / BIN_W)));
+        const rightBin = Math.max(leftBin, Math.min(this.binsCount - 3, Math.ceil((c.x + c.width) / BIN_W)));
+        const coverDepthReq = Math.max(6, this.height - (c.y + c.height * 0.65));
         let displaced = 0;
         for (let b = leftBin; b <= rightBin; b++) {
           const cur = bins[b] ?? 0;
           if (cur > coverDepthReq) {
-            const take = (cur - coverDepthReq) * Math.min(0.18, dt * 1.6);
+            const take = (cur - coverDepthReq) * Math.min(0.12, dt * 1.1);
             displaced += take;
-            bins[b] = cur - take * 0.35;
+            bins[b] = cur - take * 0.25;
           }
         }
-        if (displaced > 0.05) {
-          const flank = Math.min(3.5, displaced * 0.16);
-          bins[leftBin - 1] = Math.min(maxCapPx, (bins[leftBin - 1] ?? 0) + flank);
-          bins[rightBin + 1] = Math.min(maxCapPx, (bins[rightBin + 1] ?? 0) + flank);
+        if (displaced > 0.04) {
+          const perFlank = Math.min(0.65, displaced * 0.045);
+          for (let k = 1; k <= 4; k++) {
+            const w = (5 - k) / 10;
+            const lb = leftBin - k;
+            const rb = rightBin + k;
+            if (lb >= 0 && !isBinCovered(lb) && (bins[lb] ?? 0) < shoulderCap) {
+              bins[lb] = Math.min(shoulderCap, (bins[lb] ?? 0) + perFlank * w);
+            }
+            if (rb < this.binsCount && !isBinCovered(rb) && (bins[rb] ?? 0) < shoulderCap) {
+              bins[rb] = Math.min(shoulderCap, (bins[rb] ?? 0) + perFlank * w);
+            }
+          }
+        }
+      }
+    }
+
+    // Viscoplastic SWE-conserving snow compaction runs across all accumulated snow (live or seeded)
+    if (!this.clearing) {
+      let snowSum = 0;
+      for (let i = 0; i < this.binsCount; i++) snowSum += this.snowBins[i] ?? 0;
+      const avgSnow = snowSum / Math.max(1, this.binsCount);
+      if (avgSnow > 6) {
+        const tempC = fahrenheitToCelsius(this.tempF);
+        this.snowLwc =
+          tempC > 0
+            ? Math.min(0.12, this.snowLwc + dt * 0.008 * Math.min(1, tempC / 8))
+            : Math.max(0, this.snowLwc - dt * 0.012);
+        const comp = stepSnowCompaction({
+          depthPx: avgSnow,
+          densityKgM3: this.snowDensityKgM3,
+          tempC,
+          lwc: this.snowLwc,
+          windMph: this.windMph,
+          dt,
+          timeAcceleration: 120,
+        });
+        this.snowDensityKgM3 = comp.nextDensityKgM3;
+        if (comp.compactionRatio < 0.999999) {
+          for (let i = 0; i < this.binsCount; i++) {
+            this.snowBins[i] = Math.min(maxCapPx, (this.snowBins[i] ?? 0) * comp.compactionRatio);
+          }
+        }
+      } else {
+        this.snowDensityKgM3 = 105;
+        this.snowLwc = 0;
+      }
+
+      // Multi-pass angle-of-repose relaxation prevents sharp single-bin spikes between controls
+      for (let pass = 0; pass < 3; pass++) {
+        for (let i = 0; i < this.binsCount - 1; i++) {
+          const a = this.snowBins[i] ?? 0;
+          const b = this.snowBins[i + 1] ?? 0;
+          if (a <= 0 && b <= 0) continue;
+          const diff = a - b;
+          const maxSlope = BIN_W * 0.85;
+          if (Math.abs(diff) > maxSlope) {
+            const excess = (Math.abs(diff) - maxSlope) * 0.42;
+            if (diff > 0) {
+              this.snowBins[i] = Math.max(0, a - excess);
+              this.snowBins[i + 1] = Math.min(maxCapPx, b + excess);
+            } else {
+              this.snowBins[i + 1] = Math.max(0, b - excess);
+              this.snowBins[i] = Math.min(maxCapPx, a + excess);
+            }
+          }
         }
       }
     }
@@ -2346,52 +2406,45 @@ export class FooterBasinEngine {
       const r = Math.max(2, c.borderRadius - 1);
       const submergeRatio = Math.max(0, Math.min(1, (c.y + c.height - surfY) / Math.max(12, c.height)));
 
-      // 1. Punch an unobstructed window for the interactive control surface
+      // Check whether neighboring controls sit close on the left/right so collars never pile into narrow gaps
+      let leftClear = true;
+      let rightClear = true;
+      for (const other of this.controlCutouts) {
+        if (other === c) continue;
+        const vertOverlap = other.y < c.y + c.height && other.y + other.height > c.y;
+        if (!vertOverlap) continue;
+        if (other.x + other.width <= c.x + 2 && c.x - (other.x + other.width) < 16) leftClear = false;
+        if (other.x >= c.x + c.width - 2 && other.x - (c.x + c.width) < 16) rightClear = false;
+      }
+
+      // 1. Punch an unobstructed rounded cutout for the interactive control surface
       ctx.save();
       ctx.globalCompositeOperation = 'destination-out';
       this.traceRoundedRect(ctx, cx, cy, cw, ch, r);
-      ctx.fillStyle = 'rgba(0,0,0,0.92)';
+      ctx.fillStyle = 'rgba(0,0,0,0.94)';
       ctx.fill();
       ctx.restore();
 
-      // 2. Render physical wrapping collar & corner frost buildup around the control perimeter
+      // 2. Render subtle exterior snow/ice rim & outer corner banking without intruding over button text
       ctx.save();
-      const collarTopY = Math.max(c.y + c.height * 0.32, Math.max(c.y + 4, surfY));
-      const collarHeight = Math.max(5, Math.min(12, (c.y + c.height - collarTopY) * 0.45 + 4));
-
       if (mode === 'snow') {
-        // Left & right snow drift pillows hugging the side edges of the control
-        const shoulderH = Math.min(c.height * 0.85, 8 + submergeRatio * 14);
-        for (const side of [-1, 1]) {
-          const sx = side < 0 ? c.x - 1 : c.x + c.width + 1;
-          const sy = c.y + c.height - shoulderH * 0.55;
-          const grad = ctx.createRadialGradient(sx, sy, 1, sx, sy, 10 + submergeRatio * 5);
-          grad.addColorStop(0, 'rgba(255,255,255,0.94)');
-          grad.addColorStop(0.65, isDark ? 'rgba(219,234,254,0.72)' : 'rgba(224,242,254,0.8)');
-          grad.addColorStop(1, 'rgba(255,255,255,0)');
-          ctx.fillStyle = grad;
-          ctx.beginPath();
-          ctx.arc(sx, sy, 10 + submergeRatio * 5, 0, Math.PI * 2);
-          ctx.fill();
-        }
-
-        // Front-lower rounded snow sill along the bottom corner & lower edge (clipped tightly around frame)
+        // Subtle lower-rim snow ledge strictly tracing the bottom edge beneath the button
+        const sillDrop = Math.min(4.5, 2 + submergeRatio * 2.5);
         ctx.beginPath();
-        ctx.moveTo(c.x - 3, c.y + c.height + 2);
-        ctx.quadraticCurveTo(c.x + c.width * 0.12, c.y + c.height - collarHeight, c.x + c.width * 0.5, c.y + c.height - collarHeight * 0.45);
-        ctx.quadraticCurveTo(c.x + c.width * 0.88, c.y + c.height - collarHeight, c.x + c.width + 3, c.y + c.height + 2);
+        ctx.moveTo(c.x + Math.min(12, r), c.y + c.height - 0.5);
+        ctx.lineTo(c.x + c.width - Math.min(12, r), c.y + c.height - 0.5);
+        ctx.quadraticCurveTo(c.x + c.width, c.y + c.height - 0.5, c.x + c.width + (rightClear ? 2.5 : 0), c.y + c.height + sillDrop);
+        ctx.quadraticCurveTo(c.x + c.width * 0.5, c.y + c.height + sillDrop * 1.15, c.x - (leftClear ? 2.5 : 0), c.y + c.height + sillDrop);
+        ctx.quadraticCurveTo(c.x, c.y + c.height - 0.5, c.x + Math.min(12, r), c.y + c.height - 0.5);
         ctx.closePath();
-        const sillGrad = ctx.createLinearGradient(0, c.y + c.height - collarHeight, 0, c.y + c.height + 2);
-        sillGrad.addColorStop(0, '#ffffff');
-        sillGrad.addColorStop(1, isDark ? '#cbd5e1' : '#dbeafe');
-        ctx.fillStyle = sillGrad;
+        ctx.fillStyle = isDark ? 'rgba(226, 232, 240, 0.72)' : 'rgba(219, 234, 254, 0.8)';
         ctx.fill();
 
-        // Corner & top rim frost glaze when snow rises above 40% of the control
-        if (submergeRatio > 0.35) {
+        // Perimeter ice crystal rim when snow rises above 30% of the control
+        if (submergeRatio > 0.3) {
           this.traceRoundedRect(ctx, c.x - 0.5, c.y - 0.5, c.width + 1, c.height + 1, Math.max(2, c.borderRadius));
-          ctx.strokeStyle = `rgba(224, 242, 254, ${(0.35 + submergeRatio * 0.45).toFixed(2)})`;
-          ctx.lineWidth = 1.6;
+          ctx.strokeStyle = `rgba(224, 242, 254, ${(0.32 + submergeRatio * 0.38).toFixed(2)})`;
+          ctx.lineWidth = 1.4;
           ctx.stroke();
         }
       } else if (mode === 'water') {
