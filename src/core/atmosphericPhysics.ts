@@ -1173,3 +1173,129 @@ export function logWindProfileFactor(heightNorm: number, roughnessZ0 = 0.04): nu
   const den = Math.log((1 + z0) / z0);
   return clamp(num / Math.max(1e-4, den), 0.18, 1.0);
 }
+
+/**
+ * Clift, Grace & Weber (1978, Bubbles, Drops, and Particles) aerodynamic
+ * particle relaxation timescale tau_p = v_t / g in seconds, governing how quickly
+ * snowflakes, drops, or leaves re-align when gravity/wind rotates.
+ */
+export function computeParticleRelaxationTimeSec(
+  terminalVelMs: number,
+  gravityMs2 = 9.80665,
+): number {
+  const gEff = Math.max(0.5, Math.abs(gravityMs2));
+  const vt = Math.max(0.05, Math.abs(terminalVelMs));
+  return clamp(vt / gEff, 0.04, 2.5);
+}
+
+/**
+ * Pruppacher & Beard (1970, Q.J.R. Meteorol. Soc.) / Beard & Chuang (1987, J. Atmos. Sci.)
+ * oblate spheroid raindrop equilibrium axis ratio b/a for equivalent spherical diameter in mm.
+ */
+export function computeRaindropAspectRatio(diameterMm: number): number {
+  const d = Math.max(0, diameterMm);
+  if (d <= 0.5) return 1.0;
+  return clamp(1.03 - 0.062 * d, 0.52, 1.0);
+}
+
+/**
+ * Tate's Law / Harkins & Brown (1919, JACS 41:499) gravitational Bond number
+ * Bo = (rho * g_eff * R^2) / sigma characterizing pendant drop detachment against surface tension.
+ */
+export function computeBondNumber(
+  diameterMm: number,
+  effectiveGravityMs2 = 9.80665,
+  surfaceTensionNm = 0.0728,
+): number {
+  const radiusM = Math.max(0.05, diameterMm) * 0.5 * 1e-3;
+  const rho = 999.8;
+  const gEff = Math.max(0, Math.abs(effectiveGravityMs2));
+  const sigma = Math.max(0.01, surfaceTensionNm);
+  return (rho * gEff * radiusM * radiusM) / sigma;
+}
+
+/**
+ * Evaluates pendant droplet detachment from underside ledges using Bond number threshold (Bo >= 0.84).
+ */
+export function shouldPendantDropDetach(
+  diameterMm: number,
+  effectiveGravityMs2 = 9.80665,
+): boolean {
+  return computeBondNumber(diameterMm, effectiveGravityMs2) >= 0.84;
+}
+
+/**
+ * Petrovic (2003, J. Mater. Sci. 38:1-6) cantilever tapered ice beam maximum bending stress (Pa)
+ * at the icicle root under lateral acceleration:
+ *   sigma_max = (M * R) / I, with conical beam mass m = (1/3) * pi * R^2 * L * rho,
+ *   moment M = m * a_lat * (L / 4), section modulus I / R = (pi / 4) * R^3
+ *   => sigma_max = (rho * a_lat * L^2) / (3 * R).
+ */
+export function computeIcicleFlexuralStressPa(
+  lengthPx: number,
+  baseRadiusPx: number,
+  lateralAccelMs2: number,
+  densityKgM3 = 917,
+): number {
+  const pxToM = 0.008;
+  const lengthM = Math.max(0.004, lengthPx * pxToM);
+  const radiusM = Math.max(0.002, baseRadiusPx * pxToM);
+  const aLat = Math.max(0, Math.abs(lateralAccelMs2));
+  return (densityKgM3 * aLat * lengthM * lengthM) / (3 * radiusM);
+}
+
+/**
+ * Compares cantilever bending stress against wet-notched glaze icicle basal
+ * fracture threshold (~12 kPa accounting for thermal root necking & brine channels).
+ */
+export function shouldIcicleSnap(
+  lengthPx: number,
+  baseRadiusPx: number,
+  lateralAccelMs2: number,
+): boolean {
+  return computeIcicleFlexuralStressPa(lengthPx, baseRadiusPx, lateralAccelMs2) >= 1.2e4;
+}
+
+/**
+ * Prandtl-von Karman logarithmic boundary-layer wind scaling from surface elevation frac in [0, 1].
+ */
+export function computeLogWindProfileFactor(
+  heightFracFromBottom: number,
+  roughnessZ0 = 0.03,
+): number {
+  const z = clamp(heightFracFromBottom, 0.005, 2.5);
+  const z0 = clamp(roughnessZ0, 0.001, 0.25);
+  const ratio = Math.log((z + z0) / z0) / Math.max(1e-4, Math.log((1 + z0) / z0));
+  return clamp(ratio, 0.22, 1.25);
+}
+
+/**
+ * Williamson (1996, Annu. Rev. Fluid Mech. 28:477) Strouhal vortex-shedding flutter
+ * frequency f = St * v / L in Hz.
+ */
+export function computeStrouhalFlutterHz(
+  charLengthM: number,
+  relSpeedMs: number,
+  strouhal = 0.2,
+): number {
+  const L = Math.max(0.001, charLengthM);
+  const v = Math.max(0, Math.abs(relSpeedMs));
+  return clamp((strouhal * v) / L, 0.15, 24);
+}
+
+/**
+ * Aerodynamic Magnus lift acceleration a_M = c_M * (omega x v_rel) perpendicular
+ * to instantaneous relative air velocity in 2D screen space.
+ */
+export function computeMagnusAcceleration(
+  spinRadS: number,
+  relVx: number,
+  relVy: number,
+  liftCoeff = 0.12,
+): { ax: number; ay: number } {
+  const c = liftCoeff * spinRadS;
+  return {
+    ax: -c * relVy,
+    ay: c * relVx,
+  };
+}

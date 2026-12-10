@@ -14,7 +14,7 @@ import {
   type ClearingMethodSpec,
 } from './clearingCatalog';
 import { renderClearingEffect } from './clearingVehicles';
-import type { MotionPhysicsState } from './deviceMotion';
+import { resolveMotionPhysics, type MotionPhysicsState } from './deviceMotion';
 import type { PowerLevel } from './frostGenerator';
 import { drawBotanicalLeaf, pickLeafSpecies, renderLeafMound, type LeafSpecies } from './leafRenderer';
 import type { Season } from './seasonalTheme';
@@ -192,6 +192,7 @@ export class FooterBasinEngine {
 
   private snowBins: Float32Array<ArrayBuffer> = new Float32Array(200);
   private waterH: Float32Array<ArrayBuffer> = new Float32Array(200);
+  private waterU: Float32Array<ArrayBuffer> = new Float32Array(200);
   private waterV: Float32Array<ArrayBuffer> = new Float32Array(200);
   private iceBins: Float32Array<ArrayBuffer> = new Float32Array(200);
   private iceStones: IceStone[] = [];
@@ -351,6 +352,14 @@ export class FooterBasinEngine {
     this.showLevelGuide = Boolean(show);
   }
 
+  public getSnowProfile(): Float32Array {
+    return this.snowBins;
+  }
+
+  public getWaterProfile(): Float32Array {
+    return this.waterH;
+  }
+
   private getModeTargetPx(mode: BasinMode): number {
     const target = this.getTargetDepthPx();
     switch (mode) {
@@ -467,6 +476,7 @@ export class FooterBasinEngine {
       };
       this.snowBins = resample(this.snowBins);
       this.waterH = resample(this.waterH);
+      this.waterU = new Float32Array(nextBins);
       this.waterV = new Float32Array(nextBins);
       this.iceBins = resample(this.iceBins);
       this.leafBins = resample(this.leafBins);
@@ -1183,7 +1193,7 @@ export class FooterBasinEngine {
             (this.snowDensityKgM3 * oldSum + freshRho * addedSum) / Math.max(0.1, oldSum + addedSum);
         }
       } else if (mode === 'water') {
-        const rate = dt * (0.55 + this.power * 0.65) * Math.sqrt(heightScale);
+        const rate = dt * (1.8 + this.power * 1.45) * Math.sqrt(heightScale);
         for (let i = 0; i < this.binsCount; i++) {
           if ((this.waterH[i] ?? 0) < maxWater) {
             this.waterH[i] = Math.min(maxWater, (this.waterH[i] ?? 0) + rate);
@@ -1280,21 +1290,30 @@ export class FooterBasinEngine {
       }
     }
 
-    const activeMotion = this.motion?.active ? this.motion : null;
-    const tiltBias = activeMotion ? activeMotion.tiltX * 3.4 : 0;
+    const mVec = resolveMotionPhysics(this.motion);
+    const activeMotion = mVec.active ? this.motion : null;
+    const gX = mVec.gx;
+    const gY = mVec.gy;
+    const iX = mVec.ix;
+    const iY = mVec.iy;
+    const gAngle = mVec.gAngle;
+    const tiltBias = mVec.active ? Math.tan(Math.max(-1.25, Math.min(1.25, gAngle))) * BIN_W * 0.72 + iX * 3.8 : 0;
 
-    // Snowpack Mohr-Coulomb surface smoothing + tilt avalanche flow
-    for (let i = 0; i < this.binsCount - 1; i++) {
-      const a = this.snowBins[i] ?? 0;
-      const b = this.snowBins[i + 1] ?? 0;
-      if (a <= 0 && b <= 0) continue;
-      const effDiff = a - b + tiltBias;
-      if (Math.abs(effDiff) > 1.2) {
-        let move = effDiff * Math.min(0.32, dt * 6);
-        if (move > 0) move = Math.min(move, a * 0.45);
-        else move = -Math.min(-move, b * 0.45);
-        this.snowBins[i] = Math.max(0, Math.min(maxCapPx, a - move));
-        this.snowBins[i + 1] = Math.max(0, Math.min(maxCapPx, b + move));
+    // Snowpack tilted Mohr-Coulomb surface smoothing + avalanche flow
+    const snowReposeSlope = BIN_W * (0.68 + Math.min(0.65, this.snowLwc * 1.4));
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = 0; i < this.binsCount - 1; i++) {
+        const a = this.snowBins[i] ?? 0;
+        const b = this.snowBins[i + 1] ?? 0;
+        if (a <= 0 && b <= 0) continue;
+        const effDiff = a - b + tiltBias;
+        if (Math.abs(effDiff) > Math.max(1.2, snowReposeSlope * 0.35)) {
+          let move = effDiff * Math.min(0.34, dt * 6.5);
+          if (move > 0) move = Math.min(move, a * 0.45, Math.max(0, maxCapPx - b));
+          else move = -Math.min(-move, b * 0.45, Math.max(0, maxCapPx - a));
+          this.snowBins[i] = Math.max(0, a - move);
+          this.snowBins[i + 1] = Math.max(0, b + move);
+        }
       }
     }
 
@@ -1305,48 +1324,121 @@ export class FooterBasinEngine {
         const b = this.leafBins[i + 1] ?? 0;
         if (a <= 0 && b <= 0) continue;
         const effDiff = a - b + tiltBias * 0.85;
-        let move = effDiff * Math.min(0.24, dt * 4);
-        if (move > 0) move = Math.min(move, a * 0.4);
-        else move = -Math.min(-move, b * 0.4);
-        this.leafBins[i] = Math.max(0, Math.min(maxCapPx, a - move));
-        this.leafBins[i + 1] = Math.max(0, Math.min(maxCapPx, b + move));
+        let move = effDiff * Math.min(0.28, dt * 4.5);
+        if (move > 0) move = Math.min(move, a * 0.42, Math.max(0, maxCapPx - b));
+        else move = -Math.min(-move, b * 0.42, Math.max(0, maxCapPx - a));
+        this.leafBins[i] = Math.max(0, a - move);
+        this.leafBins[i + 1] = Math.max(0, b + move);
       }
     }
 
-    // Accelerometer dynamic agitation (shake / running bounces + water slosh)
-    if (activeMotion && !this.clearing) {
-      const jx = activeMotion.joltX;
-      const jy = activeMotion.joltY;
-      const shake = activeMotion.shakeG;
-      const tiltForce = activeMotion.tiltX;
-
-      if (Math.abs(tiltForce) > 0.04 || Math.abs(jx) > 0.06) {
-        const sloshSlope = tiltForce * 5.2 + jx * 8.5;
-        for (let i = 0; i < this.binsCount - 1; i++) {
-          const a = this.waterH[i] ?? 0;
-          const b = this.waterH[i + 1] ?? 0;
-          if (a <= 0.1 && b <= 0.1) continue;
-          const pressureDiff = a - b + sloshSlope;
-          let flux = pressureDiff * Math.min(0.45, dt * 11);
-          if (flux > 0) flux = Math.min(flux, a * 0.48, Math.max(0, maxCapPx - b));
-          else flux = -Math.min(-flux, b * 0.48, Math.max(0, maxCapPx - a));
-          this.waterH[i] = Math.max(0, a - flux);
-          this.waterH[i + 1] = Math.max(0, b + flux);
-        }
+    // Mist/fog baroclinic gravity current drift across basin bins under device tilt
+    if (mVec.active && Math.abs(gX + iX * 0.5) > 0.08) {
+      const mistDrift = (gX + iX * 0.5) * Math.min(0.22, dt * 2.6);
+      for (let i = 0; i < this.binsCount - 1; i++) {
+        const a = this.mistDensity[i] ?? 0;
+        const b = this.mistDensity[i + 1] ?? 0;
+        if (a <= 0 && b <= 0) continue;
+        const flow = (a - b + mistDrift * 0.65) * Math.min(0.25, dt * 3);
+        const clamped = flow > 0 ? Math.min(flow, a * 0.35, 1 - b) : -Math.min(-flow, b * 0.35, 1 - a);
+        this.mistDensity[i] = Math.max(0, Math.min(1, a - clamped));
+        this.mistDensity[i + 1] = Math.max(0, Math.min(1, b + clamped));
       }
+    }
 
-      if (Math.abs(jx) > 0.18 || Math.abs(jy) > 0.18 || shake > 0.3) {
-        const half = Math.max(1, this.binsCount * 0.5);
-        for (let i = 0; i < this.binsCount; i++) {
-          if ((this.waterH[i] ?? 0) > 1.5) {
-            const side = (i - half) / half;
-            const bounce = Math.sin(i * 0.35 + performance.now() * 0.015) * jy * 65;
-            this.waterV[i] = (this.waterV[i] ?? 0) + (side * jx * 95 + bounce) * dt * 8;
+    // 1D Saint-Venant Shallow-Water momentum & conservative flux solver for basin water
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : 0;
+    const nWater = this.binsCount;
+    const cflMaxU = (0.45 * BIN_W) / Math.max(0.008, dt);
+    const gVertEff = Math.max(40, Math.max(0.08, gY) * 620);
+    const latAccel = (gX + iX * 1.15) * 620;
+    this.waterU[nWater - 1] = 0;
+    for (let i = 0; i < nWater - 1; i++) {
+      const hL = this.waterH[i] ?? 0;
+      const hR = this.waterH[i + 1] ?? 0;
+      const hFace = 0.5 * (hL + hR);
+      if (hFace <= 0.05) {
+        this.waterU[i] = 0;
+        continue;
+      }
+      const gradP = -gVertEff * ((hR - hL) / BIN_W);
+      const waveBounce = mVec.active && Math.abs(iY) > 0.15 ? Math.sin(i * 0.35 + nowMs * 0.015) * iY * 45 : 0;
+      const damp = Math.exp(-dt * (2.2 + 12 / Math.max(2.5, hFace)));
+      const nextU = ((this.waterU[i] ?? 0) + (gradP + latAccel + waveBounce) * dt) * damp;
+      this.waterU[i] = Math.max(-cflMaxU, Math.min(cflMaxU, nextU));
+    }
+    for (let i = 0; i < nWater - 1; i++) {
+      const u = this.waterU[i] ?? 0;
+      if (Math.abs(u) < 1e-4) continue;
+      const hL = this.waterH[i] ?? 0;
+      const hR = this.waterH[i + 1] ?? 0;
+      const rawFlux = ((u >= 0 ? hL : hR) * u * dt) / BIN_W;
+      const flux =
+        rawFlux > 0
+          ? Math.min(rawFlux, hL * 0.48, Math.max(0, maxCapPx - hR))
+          : -Math.min(-rawFlux, hR * 0.48, Math.max(0, maxCapPx - hL));
+      this.waterH[i] = Math.max(0, hL - flux);
+      this.waterH[i + 1] = Math.max(0, hR + flux);
+    }
+
+    // Accelerometer dynamic agitation, inverted spill-out, & shake ejection
+    if (activeMotion && !this.clearing) {
+      const shake = mVec.shakeG;
+
+      // Inverted basin (phone upside-down gy < -0.25): contents spill out toward true down (screen top)
+      if (gY < -0.25) {
+        const spillRate = Math.min(0.45, dt * Math.abs(gY) * 1.4);
+        for (let i = 0; i < this.binsCount; i += 3) {
+          if (mode === 'snow' && (this.snowBins[i] ?? 0) > 2 && this.particles.length < 280) {
+            const d = this.snowBins[i]!;
+            const drop = Math.min(d, Math.max(0.4, d * spillRate));
+            this.snowBins[i] = d - drop;
+            this.particles.push({
+              x: i * BIN_W,
+              y: this.height - d * 0.5,
+              vx: gX * 140 + (Math.random() - 0.5) * 40,
+              vy: gY * 140 - 15,
+              r: 1.6 + Math.random() * 1.8,
+              age: 0,
+              maxAge: 0.9,
+              kind: 'snow',
+              rot: 0,
+              rotSpeed: 0,
+              iceBlue: Math.random() > 0.5,
+            });
+          } else if (mode === 'water' && (this.waterH[i] ?? 0) > 2 && this.particles.length < 280) {
+            const d = this.waterH[i]!;
+            const drop = Math.min(d, Math.max(0.4, d * spillRate));
+            this.waterH[i] = d - drop;
+            this.particles.push({
+              x: i * BIN_W,
+              y: this.height - d * 0.6,
+              vx: gX * 150 + (Math.random() - 0.5) * 45,
+              vy: gY * 150 - 20,
+              r: 1.5 + Math.random() * 1.3,
+              age: 0,
+              maxAge: 0.75,
+              kind: 'spray',
+              rot: 0,
+              rotSpeed: 0,
+              iceBlue: true,
+            });
+          }
+        }
+        if (mode === 'leaves') {
+          for (let i = 0; i < this.leaves.length; i++) {
+            const lf = this.leaves[i]!;
+            if (lf.settled) {
+              lf.settled = false;
+              lf.vx = gX * 160 + (Math.random() - 0.5) * 60;
+              lf.vy = gY * 140;
+              lf.rotSpeed = (Math.random() - 0.5) * 8;
+            }
           }
         }
       }
 
-      if (shake > 0.65 || Math.abs(jx) > 0.55) {
+      if (shake > 0.65 || Math.abs(iX) > 0.55) {
         if (mode === 'snow' && Math.random() < Math.min(0.85, shake * 0.7) && this.particles.length < 280) {
           const idx = Math.floor(Math.random() * this.binsCount);
           const d = this.snowBins[idx] ?? 0;
@@ -1355,8 +1447,8 @@ export class FooterBasinEngine {
             this.particles.push({
               x: idx * BIN_W,
               y: this.height - d,
-              vx: tiltForce * 140 + jx * 220 + (Math.random() - 0.5) * 90,
-              vy: -55 - Math.random() * 85 - shake * 40,
+              vx: gX * 140 + iX * 220 + (Math.random() - 0.5) * 90,
+              vy: gY * -55 - Math.random() * 85 - shake * 40,
               r: 1.5 + Math.random() * 2.1,
               age: 0,
               maxAge: 0.75,
@@ -1373,7 +1465,7 @@ export class FooterBasinEngine {
             this.particles.push({
               x: idx * BIN_W,
               y: this.height - d,
-              vx: tiltForce * 120 + jx * 190 + (Math.random() - 0.5) * 110,
+              vx: gX * 120 + iX * 190 + (Math.random() - 0.5) * 110,
               vy: -75 - shake * 65 - Math.random() * 55,
               r: 1.4 + Math.random() * 1.4,
               age: 0,
@@ -1396,7 +1488,7 @@ export class FooterBasinEngine {
             const lf = this.leaves[i]!;
             if (lf.settled && Math.random() < dt * 2.4) {
               lf.settled = false;
-              lf.vx = tiltForce * 220 + jx * 340 + (Math.random() - 0.5) * 90;
+              lf.vx = gX * 220 + iX * 340 + (Math.random() - 0.5) * 90;
               lf.vy = -50 - shake * 75 - Math.random() * 45;
               lf.rotSpeed = (Math.random() - 0.5) * 10;
               lf.pitchSpeed = (Math.random() - 0.5) * 11;
@@ -1483,47 +1575,35 @@ export class FooterBasinEngine {
         this.snowLwc = 0;
       }
 
-      // Multi-pass angle-of-repose relaxation prevents sharp single-bin spikes between controls
+      // Multi-pass tilted angle-of-repose relaxation prevents sharp single-bin spikes between controls
       for (let pass = 0; pass < 3; pass++) {
         for (let i = 0; i < this.binsCount - 1; i++) {
           const a = this.snowBins[i] ?? 0;
           const b = this.snowBins[i + 1] ?? 0;
           if (a <= 0 && b <= 0) continue;
-          const diff = a - b;
-          const maxSlope = BIN_W * 0.85;
+          const diff = a - b + tiltBias;
+          const maxSlope = snowReposeSlope;
           if (Math.abs(diff) > maxSlope) {
             const excess = (Math.abs(diff) - maxSlope) * 0.42;
             if (diff > 0) {
-              this.snowBins[i] = Math.max(0, a - excess);
-              this.snowBins[i + 1] = Math.min(maxCapPx, b + excess);
+              const mv = Math.min(excess, a * 0.48, Math.max(0, maxCapPx - b));
+              this.snowBins[i] = Math.max(0, a - mv);
+              this.snowBins[i + 1] = Math.min(maxCapPx, b + mv);
             } else {
-              this.snowBins[i + 1] = Math.max(0, b - excess);
-              this.snowBins[i] = Math.min(maxCapPx, a + excess);
+              const mv = Math.min(excess, b * 0.48, Math.max(0, maxCapPx - a));
+              this.snowBins[i + 1] = Math.max(0, b - mv);
+              this.snowBins[i] = Math.min(maxCapPx, a + mv);
             }
           }
         }
       }
     }
 
-    const n = this.binsCount;
-    const tension = 0.22;
-    const dampening = 0.965;
-    for (let i = 0; i < n; i++) {
-      const left = i > 0 ? (this.waterH[i - 1] ?? 0) : (this.waterH[i] ?? 0);
-      const right = i < n - 1 ? (this.waterH[i + 1] ?? 0) : (this.waterH[i] ?? 0);
-      const cur = this.waterH[i] ?? 0;
-      const force = (left + right - 2 * cur) * tension * 320;
-      this.waterV[i] = ((this.waterV[i] ?? 0) + force * dt) * dampening;
-    }
-    for (let i = 0; i < n; i++) {
-      this.waterH[i] = Math.max(0, Math.min(maxCapPx, (this.waterH[i] ?? 0) + (this.waterV[i] ?? 0) * dt));
-    }
-
     for (let i = this.leaves.length - 1; i >= 0; i--) {
       const lf = this.leaves[i]!;
       if (!lf.settled) {
-        lf.vy += 150 * dt;
-        lf.vx += (Math.sin(performance.now() * 0.004 + i) * 28 + tiltBias * 28) * dt;
+        lf.vy += (gY + iY) * 150 * dt;
+        lf.vx += (Math.sin(nowMs * 0.004 + i) * 28 + (gX + iX) * 150) * dt;
         lf.x += lf.vx * dt;
         lf.y += lf.vy * dt;
         lf.rot += lf.rotSpeed * dt;
@@ -1531,7 +1611,7 @@ export class FooterBasinEngine {
         const bin = Math.min(this.binsCount - 1, Math.max(0, Math.floor(lf.x / BIN_W)));
         const pileH = this.leafBins[bin] ?? 0;
         const settleFloor = Math.max(12, this.height - Math.max(6, pileH * (0.35 + Math.random() * 0.65)));
-        if (lf.y >= settleFloor && lf.vy > 0) {
+        if (lf.y >= settleFloor && lf.vy > 0 && gY >= -0.1) {
           if (lf.x > this.width + 20 || lf.x < -30 || (this.clearing && this.clearMode === 'leaves')) {
             this.leaves.splice(i, 1);
             continue;
@@ -1542,7 +1622,7 @@ export class FooterBasinEngine {
           lf.rotSpeed = 0;
           lf.pitchSpeed = 0;
           lf.settled = true;
-        } else if (lf.x > this.width + 60 || lf.y < -40) {
+        } else if (lf.x > this.width + 60 || lf.x < -60 || lf.y < -40) {
           this.leaves.splice(i, 1);
         }
       }
@@ -1555,6 +1635,7 @@ export class FooterBasinEngine {
         if (this.clearMode === 'snow') this.snowBins.fill(0);
         else if (this.clearMode === 'water') {
           this.waterH.fill(0);
+          this.waterU.fill(0);
           this.waterV.fill(0);
         } else if (this.clearMode === 'ice') {
           this.iceBins.fill(0);
@@ -1600,14 +1681,17 @@ export class FooterBasinEngine {
         continue;
       }
       if (p.kind === 'steam') {
-        p.vy -= 18 * dt;
+        p.vx -= gX * 18 * dt;
+        p.vy -= gY * 18 * dt;
         p.vx *= 0.98;
         p.r += dt * 7;
       } else if (p.kind === 'bubble') {
-        p.vy = -26;
+        p.vx = -gX * 26;
+        p.vy = -gY * 26;
       } else {
-        p.vy += (p.kind === 'salt' ? 420 : 310) * dt;
-        p.vx += this.windMph * 0.4 * dt;
+        const gp = p.kind === 'salt' ? 420 : 310;
+        p.vx += ((gX + iX) * gp + this.windMph * 0.4) * dt;
+        p.vy += (gY + iY) * gp * dt;
       }
       p.x += p.vx * dt;
       p.y += p.vy * dt;

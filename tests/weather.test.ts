@@ -55,11 +55,23 @@ import {
   computeThermalIndices,
   computeConvectiveLightningRate,
   logWindProfileFactor,
+  computeParticleRelaxationTimeSec,
+  computeRaindropAspectRatio,
+  computeBondNumber,
+  shouldPendantDropDetach,
+  computeIcicleFlexuralStressPa,
+  shouldIcicleSnap,
+  computeLogWindProfileFactor,
+  computeStrouhalFlutterHz,
+  computeMagnusAcceleration,
   computeSolarPosition,
   computeLunarPosition,
   computePhysicalSkyPalette,
   detectMeteorShower,
   computeOpticalPhenomena,
+  henyeyGreensteinPhase,
+  computeAngstromOpticalDepth,
+  computeIceHaloMinDeviationDeg,
   BASIN_FILL_LEVELS,
   CLEARING_METHODS,
   FooterBasinEngine,
@@ -69,8 +81,12 @@ import {
   shouldRunRafFrame,
   AdaptivePerformanceGovernor,
   type HardwareCapabilities,
+  fuseImuMotionSample,
   computeScreenMotionSample,
   computeOrientationTilt,
+  computeOrientationGravity3D,
+  resolveMotionPhysics,
+  DeviceMotionController,
   evaluateMohrCoulombSlough,
   freshSnowDensityKgM3,
   getClearingMethodsForMode,
@@ -2174,5 +2190,195 @@ describe('v1.9.0 snow compaction, triangle pointer occlusion, visCache fix & bas
     const gapPeak = Math.max(maxSpike[Math.floor(484 / 6)]!, maxSpike[Math.floor(486 / 6)]!);
     assert.ok(gapPeak < basin.getTargetDepthPx() * 1.12, `gap snow spike too tall: ${gapPeak}`);
     assert.ok(basin.getHudState().fillPct < peakBefore, 'manual settled snow should visibly compact over time');
+  });
+});
+
+describe('v1.11.0 IMU gravity parity, peer-reviewed physics & Saint-Venant basin', () => {
+  it('fuses 3D gyro + accelerometer gravity, rejects high-G jerks, and preserves D-Alembert inertia', () => {
+    const right90 = fuseImuMotionSample({
+      ax: 9.80665,
+      ay: 0,
+      az: 0,
+      linAx: 4.9,
+      linAy: 0,
+      rotAlphaDegS: 0,
+      rotBetaDegS: 0,
+      rotGammaDegS: 0,
+      prevGravityX: 1,
+      prevGravityY: 0,
+      prevGravityZ: 0,
+      dt: 0.016,
+    });
+    assert.ok(right90.gravityX > 0.98 && Math.abs(right90.gravityY) < 0.05);
+    assert.ok(right90.accelX < -0.45 && right90.joltX < -0.45);
+    assert.ok(Math.abs(Math.hypot(right90.gravityX, right90.gravityY, right90.gravityZ) - 1) < 1e-4);
+
+    // High-G downward bounce spike should attenuate accelerometer trust instead of rotating down sideways
+    const shakeFiltered = fuseImuMotionSample({
+      ax: 28,
+      ay: -28,
+      az: 0,
+      prevGravityX: 0,
+      prevGravityY: 1,
+      prevGravityZ: 0,
+      rotAlphaDegS: 0,
+      rotBetaDegS: 0,
+      rotGammaDegS: 0,
+      dt: 0.016,
+    });
+    assert.ok(shakeFiltered.gravityY > 0.9 && Math.abs(shakeFiltered.gravityX) < 0.25);
+
+    const g3Up = computeOrientationGravity3D(0, -90, 0);
+    assert.ok(g3Up.gravityY < -0.95);
+
+    const ctrl = new DeviceMotionController();
+    ctrl.setSimulatedTilt(-90);
+    const stLeft = ctrl.getState();
+    assert.equal(stLeft.active, true);
+    assert.equal(stLeft.sensorSource, 'simulated');
+    assert.ok(stLeft.gravityX! < -0.98 && Math.abs(stLeft.gravityY!) < 0.05);
+
+    ctrl.setSimulatedTilt(180);
+    const stInv = ctrl.getState();
+    assert.ok(stInv.gravityY! < -0.98);
+
+    const resolved = resolveMotionPhysics(stInv);
+    assert.ok(resolved.gy < -0.98);
+  });
+
+  it('evaluates peer-reviewed fluid, solid-mechanics, and radiative optics equations', () => {
+    assert.ok(computeParticleRelaxationTimeSec(2.0, 9.80665) > 0.15);
+    assert.equal(computeRaindropAspectRatio(0.4), 1.0);
+    assert.ok(computeRaindropAspectRatio(4.0) < 0.85);
+    assert.ok(computeBondNumber(2.0) < 0.84);
+    assert.equal(shouldPendantDropDetach(2.0), false);
+    assert.equal(shouldPendantDropDetach(6.2), true);
+    assert.ok(computeIcicleFlexuralStressPa(28, 3, 9.81) > computeIcicleFlexuralStressPa(10, 3, 9.81));
+    assert.equal(shouldIcicleSnap(42, 2.5, 9.81), true);
+    assert.ok(computeLogWindProfileFactor(0.1) < computeLogWindProfileFactor(0.9));
+    assert.ok(computeStrouhalFlutterHz(0.01, 1.0) > 10);
+    const mag = computeMagnusAcceleration(4, 10, 0);
+    assert.ok(Math.abs(mag.ax) < 1e-6 && mag.ay > 0);
+    assert.ok(henyeyGreensteinPhase(1.0, 0.75) > henyeyGreensteinPhase(-1.0, 0.75));
+    assert.ok(computeAngstromOpticalDepth(0.45, 0.12) > computeAngstromOpticalDepth(0.65, 0.12));
+    const minDev = computeIceHaloMinDeviationDeg(1.309);
+    assert.ok(minDev > 21.5 && minDev < 22.2);
+  });
+
+  it('slides DOM surface snow laterally and snaps icicles under tilted gravity in SurfacePhysicsEngine', () => {
+    const engine = new SurfacePhysicsEngine();
+    const fakeEl = {
+      nodeType: 1,
+      tagName: 'DIV',
+      contains: () => false,
+      style: { setProperty: () => {}, removeProperty: () => {} },
+    } as unknown as Element;
+    const bins = new Float32Array(20);
+    for (let i = 0; i < 10; i++) bins[i] = 10;
+    const col: ActiveCollider = {
+      el: fakeEl,
+      kind: 'card',
+      fixed: false,
+      zOrder: 1,
+      borderRadius: 8,
+      borderBottomRadius: 8,
+      ringOutset: 0,
+      left: 100,
+      top: 100,
+      width: 120,
+      height: 80,
+      right: 220,
+      bottom: 180,
+      state: {
+        binWidth: 6,
+        snowBins: bins,
+        drips: [],
+        icicles: [{ relX: 40, length: 40, targetLength: 40, baseWidth: 4, glintPhase: 0, lean: 0 }],
+        leaves: [],
+        lastWidth: 120,
+        crustStrength: 0.1,
+      },
+    };
+    engine.colliders = [col];
+    engine.setDeviceMotion({
+      active: true,
+      mobile: true,
+      permission: 'granted',
+      tiltX: 1,
+      tiltY: 0,
+      gravityX: 1,
+      gravityY: 0,
+      gravityZ: 0,
+      joltX: 0,
+      joltY: 0,
+      shakeG: 0.2,
+    });
+    for (let s = 0; s < 10; s++) {
+      engine.step(0.05, 'snow', 3, 'winter', 4, []);
+    }
+    assert.ok((col.state.snowBins[15] ?? 0) > 0, 'snow should slide downhill into right-side bins');
+    assert.equal(col.state.icicles.length, 0, 'long brittle icicle should snap under lateral 1g torque');
+    assert.ok(engine.iceShards.length >= 1, 'snapped icicle should spawn falling shard');
+  });
+
+  it('conserves water volume and banks waves & snow downhill via 1D Saint-Venant solver in FooterBasinEngine', () => {
+    const testWaterSide = (gx: number, gy: number) => {
+      const basin = new FooterBasinEngine();
+      basin.resize(600, 320);
+      basin.setFillLevel('mid');
+      basin.setWeather(true, 'rain', 3, 'spring', 4, 55, 80);
+      basin.triggerDemoFill('water');
+      const before = Array.from(basin.getWaterProfile()).reduce((a, b) => a + b, 0);
+      basin.setDeviceMotion({
+        active: true,
+        mobile: true,
+        permission: 'granted',
+        tiltX: gx,
+        tiltY: gy,
+        gravityX: gx,
+        gravityY: gy,
+        gravityZ: 0,
+        joltX: 0,
+        joltY: 0,
+        shakeG: 0,
+      });
+      for (let t = 0; t < 40; t++) basin.step(0.04);
+      const afterArr = basin.getWaterProfile();
+      const after = Array.from(afterArr).reduce((a, b) => a + b, 0);
+      const half = Math.floor(afterArr.length / 2);
+      const leftSum = Array.from(afterArr.slice(0, half)).reduce((a, b) => a + b, 0);
+      const rightSum = Array.from(afterArr.slice(half)).reduce((a, b) => a + b, 0);
+      return { before, after, leftSum, rightSum };
+    };
+
+    const tiltRight = testWaterSide(0.85, 0.52);
+    assert.ok(tiltRight.rightSum > tiltRight.leftSum * 1.15, 'tilting right must slosh water right');
+    assert.ok(Math.abs(tiltRight.after - tiltRight.before) / Math.max(1, tiltRight.before) < 0.03);
+
+    const tiltLeft = testWaterSide(-0.85, 0.52);
+    assert.ok(tiltLeft.leftSum > tiltLeft.rightSum * 1.15, 'tilting left must slosh water left');
+
+    // Upside-down basin spills snow toward screen top
+    const snowInv = new FooterBasinEngine();
+    snowInv.resize(600, 320);
+    snowInv.setWeather(true, 'snow', 3, 'winter', 4, 24, 80);
+    snowInv.triggerDemoFill('snow');
+    const snowBefore = Array.from(snowInv.getSnowProfile()).reduce((a, b) => a + b, 0);
+    snowInv.setDeviceMotion({
+      active: true,
+      mobile: true,
+      permission: 'granted',
+      tiltX: 0,
+      tiltY: -1,
+      gravityX: 0,
+      gravityY: -1,
+      gravityZ: 0,
+      joltX: 0,
+      joltY: 0,
+      shakeG: 0,
+    });
+    for (let t = 0; t < 30; t++) snowInv.step(0.04);
+    const snowAfter = Array.from(snowInv.getSnowProfile()).reduce((a, b) => a + b, 0);
+    assert.ok(snowAfter < snowBefore * 0.9, 'inverted phone should spill snow upward out of the basin');
   });
 });

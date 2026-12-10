@@ -495,3 +495,42 @@ export function computeOpticalPhenomena(input: OpticalPhenomenaInput): OpticalPh
     meteorShower,
   };
 }
+
+/**
+ * Henyey & Greenstein (1941, ApJ 93:70) anisotropic Mie scattering phase function:
+ *   Phi(cosTheta, g) = (1 - g^2) / (4 * pi * (1 + g^2 - 2 * g * cosTheta)^(3/2)).
+ */
+export function henyeyGreensteinPhase(cosTheta: number, g: number): number {
+  const gg = clamp(g, -0.98, 0.98);
+  const mu = clamp(cosTheta, -1, 1);
+  const denom = Math.max(1e-5, 1 + gg * gg - 2 * gg * mu);
+  return (1 - gg * gg) / (4 * Math.PI * denom * Math.sqrt(denom));
+}
+
+/**
+ * Angstrom (1929, Geogr. Ann. 11:156) aerosol optical depth plus Hansen & Travis (1974)
+ * Rayleigh molecular scattering optical depth at wavelength (micrometers).
+ */
+export function computeAngstromOpticalDepth(
+  wavelengthUm: number,
+  beta: number,
+  alpha = 1.3,
+): number {
+  const lam = clamp(wavelengthUm, 0.28, 2.5);
+  const b = Math.max(0, beta);
+  const a = clamp(alpha, 0.1, 2.5);
+  const tauRayleigh = 0.008569 * Math.pow(lam, -4) * (1 + 0.0113 * Math.pow(lam, -2));
+  const tauAerosol = b * Math.pow(lam, -a);
+  return tauRayleigh + tauAerosol;
+}
+
+/**
+ * Tape (1994, Atmospheric Halos, AGU) minimum deviation angle (degrees) for light
+ * refracting through a 60-degree hexagonal ice crystal prism: ~21.84 deg at n = 1.309.
+ */
+export function computeIceHaloMinDeviationDeg(refractiveIndex = 1.309): number {
+  const n = clamp(refractiveIndex, 1.05, 1.8);
+  const halfApexRad = (60 * DEG2RAD) / 2;
+  const sinInc = clamp(n * Math.sin(halfApexRad), -0.9999, 0.9999);
+  return 2 * Math.asin(sinInc) * RAD2DEG - 60;
+}

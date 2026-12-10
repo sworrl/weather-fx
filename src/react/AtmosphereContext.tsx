@@ -198,6 +198,8 @@ export interface AtmosphereContextValue {
   deviceMotionActive: boolean;
   deviceMotionPermission: MotionPermissionState;
   requestDeviceMotionPermission: () => Promise<MotionPermissionState>;
+  simulatedTiltDeg: number | null;
+  setSimulatedTiltDeg: (deg: number | null) => void;
   demoMode: boolean;
   commercialLicenseKey?: string | undefined;
 }
@@ -321,6 +323,7 @@ function readQueryParams(): {
   night: number | undefined;
   demo: boolean | null;
   perf: PerformanceTierSetting | null;
+  tilt: number | null;
 } {
   if (typeof window === 'undefined') {
     return {
@@ -337,6 +340,7 @@ function readQueryParams(): {
       night: undefined,
       demo: null,
       perf: null,
+      tilt: null,
     };
   }
   const sp = new URLSearchParams(window.location.search);
@@ -389,7 +393,16 @@ function readQueryParams(): {
         ? (rawPerf as PerformanceTier)
         : null;
 
-  return { wx, power, intensity, humidity, windDir, aerosol, optics, event, holidayDisplay, basinLevel, night, demo, perf };
+  const rawTilt = sp.get('wfxTilt') ?? sp.get('tilt');
+  let tilt: number | null = null;
+  if (rawTilt !== null && rawTilt.trim() !== '') {
+    const parsedTilt = Number(rawTilt.trim());
+    if (Number.isFinite(parsedTilt)) {
+      tilt = Math.max(-180, Math.min(180, parsedTilt));
+    }
+  }
+
+  return { wx, power, intensity, humidity, windDir, aerosol, optics, event, holidayDisplay, basinLevel, night, demo, perf, tilt };
 }
 
 export function AtmosphereProvider({
@@ -657,10 +670,11 @@ export function AtmosphereProvider({
     }
   }, []);
   const motionControllerRef = useRef<DeviceMotionController | null>(null);
-  const [motionStatus, setMotionStatus] = useState<{ active: boolean; permission: MotionPermissionState }>({
-    active: DEFAULT_MOTION_STATE.active,
+  const [simulatedTiltDeg, setSimulatedTiltDegState] = useState<number | null>(() => readQueryParams().tilt);
+  const [motionStatus, setMotionStatus] = useState<{ active: boolean; permission: MotionPermissionState }>(() => ({
+    active: simulatedTiltDeg !== null ? true : DEFAULT_MOTION_STATE.active,
     permission: DEFAULT_MOTION_STATE.permission,
-  });
+  }));
   useEffect(() => {
     const ctrl = new DeviceMotionController();
     motionControllerRef.current = ctrl;
@@ -679,6 +693,16 @@ export function AtmosphereProvider({
         motionControllerRef.current = null;
       }
     };
+  }, []);
+  useEffect(() => {
+    motionControllerRef.current?.setSimulatedTilt(simulatedTiltDeg);
+  }, [simulatedTiltDeg]);
+  const setSimulatedTiltDeg = useCallback((deg: number | null) => {
+    if (deg === null || !Number.isFinite(deg)) {
+      setSimulatedTiltDegState(null);
+    } else {
+      setSimulatedTiltDegState(Math.max(-180, Math.min(180, Math.round(deg))));
+    }
   }, []);
   const getDeviceMotion = useCallback((): MotionPhysicsState => {
     return motionControllerRef.current?.getState() ?? DEFAULT_MOTION_STATE;
@@ -1491,6 +1515,8 @@ export function AtmosphereProvider({
       deviceMotionActive: motionStatus.active,
       deviceMotionPermission: motionStatus.permission,
       requestDeviceMotionPermission,
+      simulatedTiltDeg,
+      setSimulatedTiltDeg,
       demoMode,
       commercialLicenseKey,
     }),
@@ -1583,6 +1609,8 @@ export function AtmosphereProvider({
       motionStatus.active,
       motionStatus.permission,
       requestDeviceMotionPermission,
+      simulatedTiltDeg,
+      setSimulatedTiltDeg,
       demoMode,
       commercialLicenseKey,
     ],

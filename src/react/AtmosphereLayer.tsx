@@ -5,7 +5,11 @@ import { WeatherPill, type WeatherPillProps } from './WeatherPill';
 import {
   computeConvectiveLightningRate,
   computeEvaporationRate,
+  computeMagnusAcceleration,
+  computeParticleRelaxationTimeSec,
   computePsychrometrics,
+  computeRaindropAspectRatio,
+  computeStrouhalFlutterHz,
   fahrenheitToCelsius,
   freshSnowDensityKgM3,
   hailTerminalVelocityMs,
@@ -17,7 +21,9 @@ import {
   sampleCrystalHabit,
   sampleRaindropDiameterMm,
   selectCrystalHabitWeights,
+  shouldPendantDropDetach,
 } from '../core/atmosphericPhysics';
+import { resolveMotionPhysics } from '../core/deviceMotion';
 import { BASIN_FILL_LEVELS } from '../core/footerBasinEngine';
 import { getClearingMethodsForMode, type ClearingMethodId } from '../core/clearingCatalog';
 import { syncSensorFrostElements, type PowerLevel } from '../core/frostGenerator';
@@ -114,6 +120,9 @@ type FlakeVariant = 0 | 1 | 2 | 3 | 4 | 5;
 type SnowFlake = {
   x: number;
   y: number;
+  vx: number;
+  vy: number;
+  vtMs: number;
   r: number;
   depth: number;
   fallSpeedPx: number;
@@ -720,6 +729,33 @@ const HOLIDAY_FILTER_TABS: { id: 'all' | HolidayCategory; label: string }[] = [
   { id: 'international', label: 'Intl' },
 ];
 
+/**
+ * Spawns a particle on whichever viewport border faces the incoming net flow
+ * `(flowX, flowY)` so tilted (`+-90 deg`), inverted (`180 deg`), and crosswind regimes
+ * keep the entire viewport uniformly populated.
+ */
+function respawnOnUphillEdge(
+  W: number,
+  H: number,
+  flowX: number,
+  flowY: number,
+  pad = 14,
+): { x: number; y: number } {
+  const wTop = Math.max(0, flowY);
+  const wBottom = Math.max(0, -flowY);
+  const wLeft = Math.max(0, flowX);
+  const wRight = Math.max(0, -flowX);
+  const total = wTop + wBottom + wLeft + wRight;
+  if (total < 1e-3) {
+    return { x: Math.random() * W, y: -pad };
+  }
+  const pick = Math.random() * total;
+  if (pick < wTop) return { x: Math.random() * W, y: -pad - Math.random() * 18 };
+  if (pick < wTop + wBottom) return { x: Math.random() * W, y: H + pad + Math.random() * 18 };
+  if (pick < wTop + wBottom + wLeft) return { x: -pad - Math.random() * 18, y: Math.random() * H };
+  return { x: W + pad + Math.random() * 18, y: Math.random() * H };
+}
+
 export function AtmosphereLayer({
   colliderOptions,
   locationLabel,
@@ -799,6 +835,8 @@ export function AtmosphereLayer({
     deviceMotionActive,
     deviceMotionPermission,
     requestDeviceMotionPermission,
+    simulatedTiltDeg,
+    setSimulatedTiltDeg,
     demoMode,
     commercialLicenseKey,
   } = useAtmosphere();
@@ -1173,6 +1211,9 @@ export function AtmosphereLayer({
       return {
         x: Math.random() * W,
         y: Math.random() * H,
+        vx: 0,
+        vy: fallSpeedPx,
+        vtMs: Math.max(0.18, vtMs),
         r: isDiamondDust ? 0.6 + depth * 1.4 : 0.9 + depth * (1.5 + effInt * 1.1),
         depth,
         fallSpeedPx,
@@ -1442,7 +1483,13 @@ export function AtmosphereLayer({
 
       const centerWind = windField.sample(W * 0.5, H * 0.5, timeSec, baseWindMph, power);
       const motion = getMotionRef.current();
-      const motionActive = motion.active;
+      const motionVec = resolveMotionPhysics(motion);
+      const motionActive = motionVec.active;
+      const gX = motionVec.gx;
+      const gY = motionVec.gy;
+      const tanX = -gY;
+      const tanY = gX;
+      const effGravityMs2 = 9.80665 * Math.max(0.22, motionVec.inPlaneMag);
       physics.setDeviceMotion(motion);
 
       const releasedLeaves: EjectedLeaf[] = [];
@@ -1555,37 +1602,65 @@ export function AtmosphereLayer({
 
         for (let i = 0; i < activeFlakeCount; i++) {
           const f = flakes[i]!;
-          f.phase += dt * f.swayFreq;
-          f.rot += f.rotSpeed * dt;
           const curl = windField.sample(f.x, f.y, timeSec, baseWindMph, power);
+          const stFreq = computeStrouhalFlutterHz(0.0045 + f.depth * 0.004, Math.max(0.25, f.vtMs), 0.2);
+          f.phase += dt * Math.max(f.swayFreq, stFreq * 0.35);
+          f.rot += (f.rotSpeed + (motionActive ? motionVec.omegaZ * 0.6 : 0)) * dt;
           const ablFactor = sampleLogWindLut(Math.max(0.04, 1 - f.y * invH));
           const force = physics.applyAirForce(f, dt, 1.0);
-          const motionSnowVx = motionActive ? motion.tiltX * 190 + motion.joltX * 280 : 0;
-          const motionSnowVy = motionActive ? motion.joltY * 140 : 0;
-          f.y += (f.fallSpeedPx * (0.75 + f.depth * 0.45) + curl.vy * 0.22 * f.depth * ablFactor + force.dvy * 12 + motionSnowVy) * dt;
-          f.x += (Math.sin(f.phase) * f.swayAmp * 0.55 + curl.vx * f.depth * ablFactor + motionSnowVx) * dt + force.dvx * dt * 16;
+          const swayMag = Math.sin(f.phase) * f.swayAmp * 0.55;
+          const gravSpeed = f.fallSpeedPx * (0.75 + f.depth * 0.45) * (0.35 + 0.65 * Math.max(0.15, motionVec.inPlaneMag));
+          const relVx = f.vx - curl.vx * f.depth * ablFactor;
+          const relVy = f.vy - curl.vy * 0.22 * f.depth * ablFactor;
+          const magnus = computeMagnusAcceleration(f.rotSpeed, relVx, relVy, 0.035);
+          const targetVx =
+            gravSpeed * gX +
+            swayMag * tanX +
+            curl.vx * f.depth * ablFactor +
+            (motionActive ? motionVec.ix * 360 + motionVec.omegaZ * (f.y - H * 0.5) * 0.08 : 0);
+          const targetVy =
+            gravSpeed * gY +
+            swayMag * tanY +
+            curl.vy * 0.22 * f.depth * ablFactor +
+            (motionActive ? motionVec.iy * 360 - motionVec.omegaZ * (f.x - W * 0.5) * 0.08 : 0);
+          const tauP = computeParticleRelaxationTimeSec(f.vtMs * 0.7 + 0.3, effGravityMs2);
+          const relax = 1 - Math.exp(-dt / tauP);
+          f.vx += (targetVx - f.vx) * relax + (force.dvx * 16 + magnus.ax * dt);
+          f.vy += (targetVy - f.vy) * relax + (force.dvy * 12 + magnus.ay * dt);
+          f.x += f.vx * dt;
+          f.y += f.vy * dt;
 
-          if (isSnowing && physics.tryDepositSnowflake(f.x, f.y, f.r, power, f.iceBlue)) {
-            f.y = -10 - Math.random() * 24;
-            f.x = Math.random() * W;
+          if (isSnowing && gY > 0.12 && physics.tryDepositSnowflake(f.x, f.y, f.r, power, f.iceBlue)) {
+            const sp = respawnOnUphillEdge(W, H, gravSpeed * gX + curl.vx, gravSpeed * gY, 12);
+            f.x = sp.x;
+            f.y = sp.y;
+            f.vx = gravSpeed * gX + curl.vx * 0.5;
+            f.vy = gravSpeed * gY;
           }
 
-          if (f.y > H + 12) {
+          if (f.y > H + 14 && gY > 0.2) {
             if (isSnowing && now - lastBasinDropAt > 48 && Math.random() < 0.22) {
               lastBasinDropAt = now;
               emitToBasin({
                 kind: 'snow',
                 xNorm: Math.max(0.01, Math.min(0.99, f.x / Math.max(1, W))),
                 mass: 0.45 + f.depth * 0.4,
-                velocityY: f.fallSpeedPx,
+                velocityY: Math.hypot(f.vx, f.vy),
                 radius: f.r,
               });
             }
-            f.y = -10;
-            f.x = Math.random() * W;
+            const sp = respawnOnUphillEdge(W, H, gravSpeed * gX + curl.vx, gravSpeed * gY, 12);
+            f.x = sp.x;
+            f.y = sp.y;
+            f.vx = gravSpeed * gX + curl.vx * 0.5;
+            f.vy = gravSpeed * gY;
+          } else if (f.y < -18 || f.y > H + 18 || f.x < -18 || f.x > W + 18) {
+            const sp = respawnOnUphillEdge(W, H, gravSpeed * gX + curl.vx, gravSpeed * gY, 12);
+            f.x = sp.x;
+            f.y = sp.y;
+            f.vx = gravSpeed * gX + curl.vx * 0.5;
+            f.vy = gravSpeed * gY;
           }
-          if (f.x > W + 12) f.x = -10;
-          else if (f.x < -12) f.x = W + 10;
 
           const baseA = (0.24 + f.depth * 0.62) * Math.min(1, 0.5 + power * 0.14);
           if (isDiamondDust) {
@@ -1684,22 +1759,41 @@ export function AtmosphereLayer({
           const prevY = d.y;
           const ablFactor = sampleLogWindLut(Math.max(0.04, 1 - d.y * invH));
           const curl = windField.sample(d.x, d.y, timeSec, baseWindMph, power);
-          if (isSolidPellet) d.vy += 980 * dt;
+          if (isSolidPellet) {
+            d.vx += (980 * gX + (motionActive ? motionVec.ix * 420 : 0)) * dt;
+            d.vy += (980 * gY + (motionActive ? motionVec.iy * 420 : 0)) * dt;
+          }
           const force = physics.applyAirForce(d, dt, 0.32);
-          const motionRainVx = motionActive ? motion.tiltX * 210 + motion.joltX * 260 : 0;
-          const targetVx = d.baseVy * rainSkewBase + curl.vx * (0.45 + d.depth * 0.55) * ablFactor + motionRainVx;
-          d.vx = d.vx * 0.88 + targetVx * 0.12 + force.dvx * 2.5;
-          d.y += (d.vy + (motionActive ? motion.joltY * 140 : 0)) * dt;
+          const windSkew = d.baseVy * rainSkewBase * ablFactor;
+          const gravSpeed = d.baseVy * (0.35 + 0.65 * Math.max(0.18, motionVec.inPlaneMag));
+          const targetVx =
+            gravSpeed * gX +
+            windSkew +
+            curl.vx * (0.45 + d.depth * 0.55) * ablFactor +
+            (motionActive ? motionVec.ix * 360 : 0);
+          const targetVy =
+            gravSpeed * gY +
+            (motionActive ? motionVec.iy * 360 : 0) +
+            curl.vy * 0.16 * ablFactor;
+          const tauD = computeParticleRelaxationTimeSec(d.baseVy / 74, effGravityMs2);
+          const relaxD = 1 - Math.exp(-dt / tauD);
+          if (!isSolidPellet) {
+            d.vx += (targetVx - d.vx) * Math.max(0.14, relaxD) + force.dvx * 2.5;
+            d.vy += (targetVy - d.vy) * Math.max(0.14, relaxD) + force.dvy * 2.0;
+          } else {
+            d.vx += force.dvx * 2.5;
+          }
+          d.y += d.vy * dt;
           d.x += d.vx * dt;
-          d.spin += dt * 4.5;
+          d.spin += (4.5 + (motionActive ? Math.abs(motionVec.omegaZ) : 0)) * dt;
 
-          const curSkew = d.vx / Math.max(40, d.vy);
-          const inShadow = !isSolidPellet && physics.isInPrecipShadow(d.x, d.y, curSkew);
+          const curSkew = gY > 0.25 && d.vy > 40 ? d.vx / d.vy : 0;
+          const inShadow = !isSolidPellet && gY > 0.25 && physics.isInPrecipShadow(d.x, d.y, curSkew);
           const virgaScale = !isSolidPellet && evap.virgaEvapFactor > 0.2
             ? Math.max(0.28, 1 - (d.y / Math.max(1, H)) * evap.virgaEvapFactor * 0.72)
             : 1.0;
 
-          const surfaceHit = d.vy > 0 ? physics.tryCollideDrop(d.x, d.y, prevY, isFreezing) : null;
+          const surfaceHit = d.vy > 0 && gY > 0.15 ? physics.tryCollideDrop(d.x, d.y, prevY, isFreezing) : null;
           if (surfaceHit) {
             if (isSolidPellet && d.bounces < 1) {
               d.y = surfaceHit.hitY - 1;
@@ -1714,15 +1808,16 @@ export function AtmosphereLayer({
             if (splashes.length < 56 && Math.random() < 0.45) {
               splashes.push({ x: d.x, y: surfaceHit.hitY, age: 0, maxAge: 0.22, maxR: 4.5 + power * 1.2 });
             }
-            d.y = -25 - Math.random() * 50;
-            d.x = Math.random() * (W + 160) - 80;
-            d.vy = d.baseVy;
-            d.vx = d.vy * rainSkewBase;
+            const sp = respawnOnUphillEdge(W, H, gravSpeed * gX + windSkew, gravSpeed * gY, 24);
+            d.x = sp.x;
+            d.y = sp.y;
+            d.vx = gravSpeed * gX + windSkew;
+            d.vy = gravSpeed * gY;
             d.bounces = 0;
             continue;
           }
 
-          if (d.y >= H - 3) {
+          if (d.y >= H - 3 && gY > 0.2) {
             if (isSolidPellet && d.bounces < 1) {
               d.y = H - 3;
               d.vy = -Math.abs(d.vy) * (condition === 'hail' ? 0.36 : 0.25);
@@ -1739,21 +1834,27 @@ export function AtmosphereLayer({
                 kind: condition === 'hail' ? 'hail' : 'rain',
                 xNorm: Math.max(0.01, Math.min(0.99, d.x / Math.max(1, W))),
                 mass: condition === 'hail' ? 0.7 + d.depth * 0.6 : 0.3 + d.diameterMm * 0.14,
-                velocityY: d.vy,
+                velocityY: Math.hypot(d.vx, d.vy),
                 radius: d.r,
               });
             }
             if (!isSolidPellet && Math.random() < 0.25 && splashes.length < 42) {
               splashes.push({ x: d.x, y: H - 2, age: 0, maxAge: 0.24, maxR: 5 + power * 1.4 });
             }
-            d.y = -25 - Math.random() * 50;
-            d.x = Math.random() * (W + 160) - 80;
-            d.vy = d.baseVy;
-            d.vx = d.vy * rainSkewBase;
+            const sp = respawnOnUphillEdge(W, H, gravSpeed * gX + windSkew, gravSpeed * gY, 24);
+            d.x = sp.x;
+            d.y = sp.y;
+            d.vx = gravSpeed * gX + windSkew;
+            d.vy = gravSpeed * gY;
+            d.bounces = 0;
+          } else if (d.x > W + 90 || d.x < -90 || d.y > H + 32 || d.y < -42) {
+            const sp = respawnOnUphillEdge(W, H, gravSpeed * gX + windSkew, gravSpeed * gY, 24);
+            d.x = sp.x;
+            d.y = sp.y;
+            d.vx = gravSpeed * gX + windSkew;
+            d.vy = gravSpeed * gY;
             d.bounces = 0;
           }
-          if (d.x > W + 90) d.x = -60;
-          else if (d.x < -90) d.x = W + 60;
 
           if (inShadow) continue;
 
@@ -1784,13 +1885,17 @@ export function AtmosphereLayer({
             ctx.fillStyle = `rgba(224,242,254,${Math.min(0.88, d.alpha + 0.35).toFixed(3)})`;
             ctx.fill();
           } else {
-            const effLen = d.len * virgaScale;
+            const oblateGain = 1 + (1 - computeRaindropAspectRatio(d.diameterMm)) * 0.22;
+            const effLen = d.len * virgaScale * oblateGain;
+            const vMag = Math.max(1e-3, Math.hypot(d.vx, d.vy));
+            const ux = d.vx / vMag;
+            const uy = d.vy / vMag;
             if (d.depth < 0.55) {
-              farRainSegs.push(d.x, d.y, d.x - effLen * curSkew, d.y - effLen);
+              farRainSegs.push(d.x, d.y, d.x - effLen * ux, d.y - effLen * uy);
             } else if (d.depth < 0.82) {
-              midRainSegs.push(d.x, d.y, d.x - effLen * curSkew, d.y - effLen);
+              midRainSegs.push(d.x, d.y, d.x - effLen * ux, d.y - effLen * uy);
             } else {
-              nearRainSegs.push(d.x, d.y, d.x - effLen * curSkew, d.y - effLen);
+              nearRainSegs.push(d.x, d.y, d.x - effLen * ux, d.y - effLen * uy);
             }
           }
         }
@@ -1957,16 +2062,22 @@ export function AtmosphereLayer({
           m.rot += m.rotSpeed * dt;
           const curl = windField.sample(m.x, m.y, timeSec, baseWindMph, power);
           const force = physics.applyAirForce(m, dt, 1.35);
-          m.x += (m.vx + curl.vx * 0.48 + Math.sin(m.phase) * 10) * dt + force.dvx * dt * 18;
-          m.y += (m.vy + curl.vy * 0.36 + Math.cos(m.phase * 0.8) * 10) * dt + force.dvy * dt * 14;
-          if ((m.leaf || m.petal) && physics.trySettleLeaf(m.x, m.y, m.r, m.colorIdx, Boolean(m.petal))) {
-            m.x = -12;
-            m.y = 40 + Math.random() * (H * 0.75);
+          const moteG = m.leaf || m.petal ? 68 : 24;
+          const relVx = m.vx - curl.vx * 0.48;
+          const relVy = m.vy - curl.vy * 0.36;
+          const mag = computeMagnusAcceleration(m.rotSpeed, relVx, relVy, 0.04);
+          m.x += (m.vx + curl.vx * 0.48 + Math.sin(m.phase) * 10 + (motionActive ? gX * moteG + motionVec.ix * 220 : 0) + mag.ax) * dt + force.dvx * dt * 18;
+          m.y += (m.vy + curl.vy * 0.36 + Math.cos(m.phase * 0.8) * 10 + (motionActive ? gY * moteG + motionVec.iy * 220 : 0) + mag.ay) * dt + force.dvy * dt * 14;
+          if ((m.leaf || m.petal) && gY > 0.15 && physics.trySettleLeaf(m.x, m.y, m.r, m.colorIdx, Boolean(m.petal))) {
+            const sp = respawnOnUphillEdge(W, H, m.vx + gX * moteG, m.vy + gY * moteG, 14);
+            m.x = sp.x;
+            m.y = sp.y;
           }
-          if (m.x > W + 16) m.x = -12;
-          else if (m.x < -16) m.x = W + 12;
-          if (m.y < -16) m.y = H + 12;
-          else if (m.y > H + 16) m.y = -12;
+          if (m.x > W + 16 || m.x < -16 || m.y < -16 || m.y > H + 16) {
+            const sp = respawnOnUphillEdge(W, H, m.vx + (motionActive ? gX * moteG : 0), m.vy + (motionActive ? gY * moteG : 0), 12);
+            m.x = sp.x;
+            m.y = sp.y;
+          }
 
           if (m.leaf || m.petal) {
             m.pitch = (m.pitch ?? 0.25) + (m.pitchSpeed ?? 3.6) * dt;
@@ -2038,14 +2149,15 @@ export function AtmosphereLayer({
           const col = physics.colliders[bd.colliderIdx % physics.colliders.length];
           if (!col || col.fixed) continue;
           bd.phase += dt * 1.4;
-          const motionRelease = motionActive && motion.shakeG > 0.6 && bd.r > bd.maxR * 0.55;
+          const bondRelease = motionActive && shouldPendantDropDetach(bd.r * 1.5, Math.hypot(gX + motionVec.ix, gY + motionVec.iy) * 9.80665);
+          const motionRelease = motionActive && (motionVec.shakeG > 0.6 || bondRelease) && bd.r > bd.maxR * 0.55;
           if ((bd.creepSpeed > 0 && bd.r > bd.maxR * 0.85) || motionRelease) {
-            const slideDown = motionActive ? Math.max(0.25, motion.tiltY) : 1;
-            bd.dripY += Math.max(14, bd.creepSpeed) * slideDown * dt;
-            if (motionActive && Math.abs(motion.tiltX) > 0.08) {
-              bd.xFrac = Math.max(0.06, Math.min(0.94, bd.xFrac + (motion.tiltX * 0.18 * dt)));
+            const slideSpeed = Math.max(14, bd.creepSpeed) * Math.max(0.28, motionVec.inPlaneMag);
+            bd.dripY += gY * slideSpeed * dt;
+            if (motionActive && Math.abs(gX) > 0.06) {
+              bd.xFrac = Math.max(0.06, Math.min(0.94, bd.xFrac + (gX * Math.max(0.18, slideSpeed / Math.max(32, col.width)) * dt)));
             }
-            if (bd.dripY > Math.min(36, col.height * 0.45)) {
+            if (Math.abs(bd.dripY) > Math.min(36, col.height * 0.45) || (gY < -0.2 && bd.dripY < -2)) {
               bd.dripY = 0;
               bd.r = bd.maxR * 0.45;
             }
@@ -2434,6 +2546,35 @@ export function AtmosphereLayer({
                   </button>
                 )}
               </div>
+
+              {(demoMode || simulatedTiltDeg !== null) && (
+                <div className="wfx-studio-grid" style={{ alignItems: 'center', marginTop: 6 }}>
+                  <span className="wfx-studio-meta" style={{ margin: 0 }}>
+                    Tilt Test: {simulatedTiltDeg === null ? 'Live Sensor' : `${simulatedTiltDeg}°`}
+                  </span>
+                  <input
+                    type="range"
+                    data-wfx-ignore
+                    aria-label="Simulated device tilt angle"
+                    min={-180}
+                    max={180}
+                    step={5}
+                    value={simulatedTiltDeg ?? 0}
+                    onChange={(e) => setSimulatedTiltDeg(Number(e.target.value))}
+                    style={{ flex: 1, minWidth: 80 }}
+                  />
+                  {simulatedTiltDeg !== null && (
+                    <button
+                      type="button"
+                      data-wfx-ignore
+                      onClick={() => setSimulatedTiltDeg(null)}
+                      className="wfx-studio-chip"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+              )}
 
               {(basinHud || demoMode) && (
                 <>

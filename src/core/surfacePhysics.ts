@@ -5,10 +5,12 @@ import {
   fahrenheitToCelsius,
   freshSnowDensityKgM3,
   makkonenFreezingFraction,
+  shouldIcicleSnap,
+  shouldPendantDropDetach,
   stepSnowpackEnergy,
   type SloughMode,
 } from './atmosphericPhysics';
-import type { MotionPhysicsState } from './deviceMotion';
+import { resolveMotionPhysics, type MotionPhysicsState } from './deviceMotion';
 import { drawBotanicalLeaf, pickLeafSpecies, type LeafSpecies } from './leafRenderer';
 import {
   applyElementFrostVariation,
@@ -3052,6 +3054,11 @@ export class SurfacePhysicsEngine {
     }
 
     const tempF = env.tempF ?? (condition === 'frost' ? 24 : condition === 'snow' ? 27 : condition === 'freezing_rain' ? 29 : 48);
+    const motionVec = resolveMotionPhysics(this.motion);
+    const gX = motionVec.gx;
+    const gY = motionVec.gy;
+    const iX = motionVec.ix;
+    const iY = motionVec.iy;
     const tempC = fahrenheitToCelsius(tempF);
     const rhPct = env.humidity ?? 70;
     const intensity = Math.max(0.05, Math.min(1, env.intensity ?? power * 0.25));
@@ -3238,10 +3245,99 @@ export class SurfacePhysicsEngine {
         }
       }
 
+      // Tilted lateral snow avalanche + downhill corner spill + inversion detachment
+      const latShear = motionVec.active ? gX + iX * 0.85 : 0;
+      if (col.kind !== 'header' && Math.abs(latShear) > 0.08 && bins.length >= 2) {
+        const dir = latShear > 0 ? 1 : -1;
+        const rate = Math.min(0.42, dt * Math.abs(latShear) * 3.8);
+        const start = dir > 0 ? bins.length - 1 : 0;
+        const end = dir > 0 ? -1 : bins.length;
+        for (let i = start; i !== end; i -= dir) {
+          const cur = bins[i] ?? 0;
+          if (cur <= 0.2) continue;
+          const next = i + dir;
+          const move = cur * rate;
+          bins[i] = cur - move;
+          if (next >= 0 && next < bins.length) {
+            const cap = maxSnowDepthAtBin(col, next, globalMax);
+            const room = Math.max(0, cap - (bins[next] ?? 0));
+            const keep = Math.min(move, room);
+            bins[next] = (bins[next] ?? 0) + keep;
+            const overflow = move - keep;
+            if (overflow > 0.4 && this.sloughChunks.length < 52 && Math.random() < 0.35) {
+              const edgeX = col.left + (dir > 0 ? col.width - 2 : 2);
+              const edgeY = colliderTopYAt(col, dir > 0 ? col.width - 2 : 2) ?? col.top;
+              this.sloughChunks.push({
+                x: edgeX,
+                y: edgeY - 2,
+                vx: dir * (28 + Math.abs(latShear) * 45) + gX * 40,
+                vy: gY * 40,
+                width: 6,
+                height: Math.min(6, 2.5 + overflow),
+                rot: (Math.random() - 0.5) * 0.4,
+                rotSpeed: dir * 2.5,
+                densityKgM3: st.snowDensityKgM3 ?? baseRho,
+                lwc: st.lwc ?? 0,
+                alpha: 0.92,
+                mode: 'slab_fracture',
+                sourceEl: col.el,
+              });
+            }
+          } else if (move > 0.35 && this.sloughChunks.length < 52 && Math.random() < 0.5) {
+            const edgeX = col.left + (dir > 0 ? col.width - 2 : 2);
+            const edgeY = colliderTopYAt(col, dir > 0 ? col.width - 2 : 2) ?? col.top;
+            this.sloughChunks.push({
+              x: edgeX,
+              y: edgeY - 2,
+              vx: dir * (32 + Math.abs(latShear) * 55) + gX * 50,
+              vy: gY * 50,
+              width: 7,
+              height: Math.min(7, 2.8 + move),
+              rot: (Math.random() - 0.5) * 0.4,
+              rotSpeed: dir * 3.1,
+              densityKgM3: st.snowDensityKgM3 ?? baseRho,
+              lwc: st.lwc ?? 0,
+              alpha: 0.92,
+              mode: 'slab_fracture',
+              sourceEl: col.el,
+            });
+          }
+        }
+      }
+
+      // Inversion: when gravity points upward away from surface (gy < -0.15), loose snow detaches
+      if (col.kind !== 'header' && motionVec.active && gY < -0.15 && ((st.crustStrength ?? 0) < 0.35 || gY < -0.55)) {
+        const dropFrac = Math.min(0.65, dt * (Math.abs(gY) * 2.8 + motionVec.shakeG * 0.9));
+        for (let i = 0; i < bins.length; i += 2) {
+          const cur = bins[i] ?? 0;
+          if (cur <= 0.8) continue;
+          const cut = cur * dropFrac;
+          bins[i] = Math.max(0, cur - cut);
+          if (cut > 0.45 && this.sloughChunks.length < 56 && Math.random() < 0.35) {
+            const relX = (i + 0.5) * st.binWidth;
+            const sy = colliderTopYAt(col, relX) ?? col.top;
+            this.sloughChunks.push({
+              x: col.left + relX,
+              y: sy - cur * 0.5,
+              vx: gX * 65 + (Math.random() - 0.5) * 30,
+              vy: gY * 65,
+              width: Math.max(5, st.binWidth * 1.4),
+              height: Math.min(7, 2.5 + cut),
+              rot: (Math.random() - 0.5) * 0.5,
+              rotSpeed: (Math.random() - 0.5) * 4,
+              densityKgM3: st.snowDensityKgM3 ?? baseRho,
+              lwc: st.lwc ?? 0,
+              alpha: 0.92,
+              mode: 'slab_fracture',
+              sourceEl: col.el,
+            });
+          }
+        }
+      }
+
       // Mohr-Coulomb snow / cornice shear failure & wind saltation sloughing
-      const motion = this.motion?.active ? this.motion : null;
-      const motionTiltRad = motion ? Math.asin(Math.min(0.95, Math.abs(motion.tiltX))) * 0.85 : 0;
-      const effectiveWindMph = windMph + (motion ? motion.shakeG * 18 : 0);
+      const motionTiltRad = motionVec.active ? Math.min(Math.PI * 0.45, Math.abs(motionVec.gAngle) * 0.85) : 0;
+      const effectiveWindMph = windMph + (motionVec.active ? motionVec.shakeG * 18 : 0);
       const minBinsForSlough = col.kind === 'wordart' ? 4 : 6;
       const minPeakForSlough = col.kind === 'wordart' ? 2.4 : 3.2;
       if (col.kind !== 'header' && bins.length >= minBinsForSlough && (st.sloughCooldown ?? 0) <= 0 && this.sloughChunks.length < 44) {
@@ -3412,6 +3508,9 @@ export class SurfacePhysicsEngine {
       for (let d = st.drips.length - 1; d >= 0; d--) {
         const drip = st.drips[d]!;
         drip.shimmerPhase += dt * 4;
+        if (motionVec.active && Math.abs(gX) > 0.08) {
+          drip.relX = Math.max(0.03, Math.min(0.97, drip.relX + (gX * 42 * dt) / Math.max(24, col.width)));
+        }
         const relX = col.width * drip.relX;
         const dropX = col.left + relX;
         const attachY = colliderBottomYAt(col, relX);
@@ -3425,14 +3524,18 @@ export class SurfacePhysicsEngine {
           this.pointer.speed > 45 &&
           Math.hypot(dropX - this.pointer.x, dropY - this.pointer.y) < 34;
 
+        const effGMs2 = 9.80665 * Math.hypot(gX + iX, gY + iY);
+        const bondDetach = motionVec.active && shouldPendantDropDetach(drip.radius * 1.5, effGMs2);
+        const invertedDetach = motionVec.active && gY < -0.15;
+
         drip.radius += dt * (isWet ? 0.55 + power * 0.28 : -0.8);
-        if (drip.radius >= drip.maxRadius || wipedByMouse) {
+        if (drip.radius >= drip.maxRadius || wipedByMouse || bondDetach || invertedDetach) {
           if (this.fallingDrops.length < 48) {
             this.fallingDrops.push({
               x: dropX,
               y: dropY,
-              vx: wipedByMouse ? this.pointer.vx * 0.18 : 0,
-              vy: wipedByMouse ? Math.max(40, this.pointer.vy * 0.15) : 35,
+              vx: wipedByMouse ? this.pointer.vx * 0.18 : gX * 38 + iX * 120,
+              vy: wipedByMouse ? Math.max(40, this.pointer.vy * 0.15) : gY * 38 + iY * 120,
               r: Math.max(1.2, drip.radius * 0.72),
               alpha: 0.75,
             });
@@ -3455,39 +3558,55 @@ export class SurfacePhysicsEngine {
             lean: Math.min(2.6, windMph * 0.035) + (Math.random() - 0.5) * 0.8,
           });
         }
-        for (let k = st.icicles.length - 1; k >= 0; k--) {
-          const ic = st.icicles[k]!;
-          const attachY = colliderBottomYAt(col, ic.relX);
-          if (attachY === null) {
-            st.icicles.splice(k, 1);
-            continue;
+      }
+
+      for (let k = st.icicles.length - 1; k >= 0; k--) {
+        const ic = st.icicles[k]!;
+        const attachY = colliderBottomYAt(col, ic.relX);
+        if (attachY === null) {
+          st.icicles.splice(k, 1);
+          continue;
+        }
+        const ix = col.left + ic.relX;
+        const midY = attachY + ic.length * 0.5;
+        const swiped =
+          this.pointer.active &&
+          this.pointer.speed > 140 &&
+          Math.hypot(ix - this.pointer.x, midY - this.pointer.y) < 32;
+        const burstSnap = this.pointer.bursts.some(
+          (b) => b.age < 0.08 && Math.hypot(ix - b.x, midY - b.y) < 75,
+        );
+        const latMs2 = motionVec.active ? Math.abs(gX * 9.80665 + iX * 9.80665) : 0;
+        const flexuralSnap =
+          latMs2 > 0.5 &&
+          ic.length >= 4 &&
+          shouldIcicleSnap(ic.length, Math.max(1.3, ic.baseWidth * 0.5), latMs2);
+        if (swiped || burstSnap || flexuralSnap) {
+          if (ic.length >= 4 && this.iceShards.length < 48) {
+            this.iceShards.push({
+              x: ix + ic.lean * 0.5,
+              y: midY,
+              vx: swiped
+                ? this.pointer.vx * 0.28 + (Math.random() - 0.5) * 80
+                : flexuralSnap
+                  ? gX * 70 + iX * 160 + (Math.random() - 0.5) * 40
+                  : (Math.random() - 0.5) * 140,
+              vy: swiped
+                ? Math.max(25, this.pointer.vy * 0.2)
+                : flexuralSnap
+                  ? gY * 55 + iY * 140
+                  : -40 + Math.random() * 60,
+              rot: 0,
+              rotSpeed: (Math.random() - 0.5) * 12,
+              len: ic.length * 0.72,
+              width: ic.baseWidth * 0.85,
+              alpha: 0.92,
+            });
           }
-          const ix = col.left + ic.relX;
-          const midY = attachY + ic.length * 0.5;
-          const swiped =
-            this.pointer.active &&
-            this.pointer.speed > 140 &&
-            Math.hypot(ix - this.pointer.x, midY - this.pointer.y) < 32;
-          const burstSnap = this.pointer.bursts.some(
-            (b) => b.age < 0.08 && Math.hypot(ix - b.x, midY - b.y) < 75,
-          );
-          if (swiped || burstSnap) {
-            if (ic.length >= 4 && this.iceShards.length < 48) {
-              this.iceShards.push({
-                x: ix + ic.lean * 0.5,
-                y: midY,
-                vx: swiped ? this.pointer.vx * 0.28 + (Math.random() - 0.5) * 80 : (Math.random() - 0.5) * 140,
-                vy: swiped ? Math.max(25, this.pointer.vy * 0.2) : -40 + Math.random() * 60,
-                rot: 0,
-                rotSpeed: (Math.random() - 0.5) * 12,
-                len: ic.length * 0.72,
-                width: ic.baseWidth * 0.85,
-                alpha: 0.92,
-              });
-            }
-            st.icicles.splice(k, 1);
-            continue;
-          }
+          st.icicles.splice(k, 1);
+          continue;
+        }
+        if (isIcy) {
           ic.glintPhase += dt * 1.8;
           if (ic.length < ic.targetLength) {
             ic.length = Math.min(ic.targetLength, ic.length + dt * (1.2 + power * 0.75 * makkonen.icicleGrowthRate));
@@ -3521,10 +3640,7 @@ export class SurfacePhysicsEngine {
               alpha: 0.8,
             });
           }
-        }
-      } else {
-        for (let k = st.icicles.length - 1; k >= 0; k--) {
-          const ic = st.icicles[k]!;
+        } else {
           ic.length -= dt * 3.8;
           if (ic.length <= 0.6) st.icicles.splice(k, 1);
         }
@@ -3533,13 +3649,22 @@ export class SurfacePhysicsEngine {
       for (let l = st.leaves.length - 1; l >= 0; l--) {
         const lf = st.leaves[l]!;
         lf.flutterPhase += dt * (2.5 + windMph * 0.12);
+        if (motionVec.active && Math.abs(gX) > 0.42) {
+          lf.relX += gX * 48 * dt;
+        }
         const lx = col.left + lf.relX;
         const ly = (colliderTopYAt(col, lf.relX) ?? col.top) + 0.9;
         const nearMouse =
           this.pointer.active && this.pointer.speed > 32 && Math.hypot(lx - this.pointer.x, ly - this.pointer.y) < 42;
         const gustLift = (windMph > 26 || (condition === 'wind' && power >= 3)) && Math.random() < dt * 0.32;
         const motionLift =
-          this.motion?.active && (this.motion.shakeG > 0.75 || Math.abs(this.motion.tiltX) > 0.55) && Math.random() < dt * 1.4;
+          motionVec.active &&
+          (motionVec.shakeG > 0.75 ||
+            Math.abs(gX) > 0.55 ||
+            gY < -0.15 ||
+            lf.relX < -4 ||
+            lf.relX > col.width + 4) &&
+          (Math.random() < dt * 1.4 || gY < -0.15 || lf.relX < -4 || lf.relX > col.width + 4);
         const burstNear = this.pointer.bursts.some(
           (b) => b.age < 0.1 && Math.hypot(lx - b.x, ly - b.y) < 120,
         );
@@ -3551,10 +3676,10 @@ export class SurfacePhysicsEngine {
               y: ly - 3,
               vx: nearMouse
                 ? this.pointer.vx * 0.35 + (Math.random() - 0.3) * 80
-                : motionLift && this.motion
-                  ? this.motion.tiltX * 180 + this.motion.joltX * 260 + (Math.random() - 0.5) * 60
+                : motionLift
+                  ? gX * 180 + iX * 260 + (Math.random() - 0.5) * 60
                   : 120 + windMph * 4,
-              vy: nearMouse ? Math.min(-45, this.pointer.vy * 0.25 - 45) : -35 - Math.random() * 40,
+              vy: nearMouse ? Math.min(-45, this.pointer.vy * 0.25 - 45) : motionLift ? gY * 140 + iY * 180 - 25 : -35 - Math.random() * 40,
               r: lf.size,
               rot: lf.rot,
               rotSpeed: (Math.random() - 0.5) * 6.5,
@@ -3569,19 +3694,18 @@ export class SurfacePhysicsEngine {
 
     this._averageWetness = wetnessCount > 0 ? Number((wetnessSum / wetnessCount).toFixed(3)) : 0;
 
-    const activeMotion = this.motion?.active ? this.motion : null;
-    const motionAx = activeMotion ? activeMotion.tiltX * 520 + activeMotion.joltX * 680 : 0;
-    const motionAy = activeMotion ? activeMotion.joltY * 220 : 0;
+    const gDropAx = (gX + iX) * 880;
+    const gDropAy = (gY + iY) * 880;
 
     for (let i = this.fallingDrops.length - 1; i >= 0; i--) {
       const f = this.fallingDrops[i]!;
       const prevY = f.y;
-      f.vx += motionAx * dt;
-      f.vy += (880 + motionAy) * dt;
+      f.vx += gDropAx * dt;
+      f.vy += gDropAy * dt;
       f.x += f.vx * dt;
       f.y += f.vy * dt;
       f.alpha -= dt * 0.45;
-      if (f.vy > 60 && this.tryCollideDrop(f.x, f.y, prevY, false)) {
+      if (f.vy > 60 && gY > 0.15 && this.tryCollideDrop(f.x, f.y, prevY, false)) {
         if (this.puffs.length < 64) {
           this.puffs.push({
             x: f.x,
@@ -3606,21 +3730,24 @@ export class SurfacePhysicsEngine {
           radius: f.r,
         });
         this.fallingDrops.splice(i, 1);
-      } else if (f.alpha <= 0.05) {
+      } else if (f.alpha <= 0.05 || f.y < -36 || f.x < -36 || f.x > vw + 36) {
         this.fallingDrops.splice(i, 1);
       }
     }
 
+    const gShardAx = (gX + iX) * 920;
+    const gShardAy = (gY + iY) * 920;
+
     for (let i = this.iceShards.length - 1; i >= 0; i--) {
       const sh = this.iceShards[i]!;
       const prevY = sh.y;
-      sh.vx += motionAx * dt;
-      sh.vy += (920 + motionAy) * dt;
+      sh.vx += gShardAx * dt;
+      sh.vy += gShardAy * dt;
       sh.x += sh.vx * dt;
       sh.y += sh.vy * dt;
       sh.rot += sh.rotSpeed * dt;
       sh.alpha -= dt * 0.35;
-      if (sh.vy > 80 && this.tryCollideDrop(sh.x, sh.y, prevY, false)) {
+      if (sh.vy > 80 && gY > 0.15 && this.tryCollideDrop(sh.x, sh.y, prevY, false)) {
         sh.vy = -Math.abs(sh.vy) * 0.28;
         sh.vx += (Math.random() - 0.5) * 90;
         sh.len *= 0.65;
@@ -3638,7 +3765,7 @@ export class SurfacePhysicsEngine {
           radius: Math.max(1.8, sh.width * 0.75),
         });
         this.iceShards.splice(i, 1);
-      } else if (sh.alpha <= 0.05) {
+      } else if (sh.alpha <= 0.05 || sh.y < -36 || sh.x < -36 || sh.x > vw + 36) {
         this.iceShards.splice(i, 1);
       }
     }
@@ -3650,18 +3777,22 @@ export class SurfacePhysicsEngine {
         this.puffs.splice(i, 1);
         continue;
       }
-      p.vy += 190 * dt;
+      p.vx += (gX + iX) * 190 * dt;
+      p.vy += (gY + iY) * 190 * dt;
       p.vx *= 0.96;
       p.x += p.vx * dt;
       p.y += p.vy * dt;
     }
 
+    const gChunkAx = (gX + iX) * 680;
+    const gChunkAy = (gY + iY) * 680;
+
     // Advance sloughed snow slabs & check cascading impact onto lower ledges
     for (let i = this.sloughChunks.length - 1; i >= 0; i--) {
       const ch = this.sloughChunks[i]!;
       const prevY = ch.y;
-      ch.vx += motionAx * dt;
-      ch.vy += (680 + motionAy) * dt;
+      ch.vx += gChunkAx * dt;
+      ch.vy += gChunkAy * dt;
       ch.vx *= 0.992;
       ch.x += ch.vx * dt;
       ch.y += ch.vy * dt;
@@ -3709,7 +3840,7 @@ export class SurfacePhysicsEngine {
           radius: Math.max(2, ch.height * 0.4),
         });
         this.sloughChunks.splice(i, 1);
-      } else if (landed) {
+      } else if (landed || ch.y < -36 || ch.x < -48 || ch.x > vw + 48) {
         this.sloughChunks.splice(i, 1);
       }
     }
@@ -3766,13 +3897,18 @@ export class SurfacePhysicsEngine {
       }
 
       if (st.icicles.length > 0) {
+        const icicleMotion = resolveMotionPhysics(this.motion);
+        const leanRad = icicleMotion.active ? Math.max(-1.15, Math.min(1.15, icicleMotion.gAngle)) : 0;
         for (let k = 0; k < st.icicles.length; k++) {
           const ic = st.icicles[k]!;
           const rawIy = colliderBottomYAt(col, ic.relX);
           if (rawIy === null) continue;
           const iy = rawIy - (col.kind === 'circle' ? 1.5 : 1.0);
           const ix = col.left + ic.relX;
-          const tipX = ix + ic.lean;
+          const dynLean = ic.lean + Math.sin(leanRad) * ic.length * 0.72;
+          const dynDrop = Math.cos(leanRad * 0.7) * ic.length;
+          const tipX = ix + dynLean;
+          const tipY = iy + dynDrop;
           const hw = ic.baseWidth * 0.5;
 
           ctx.beginPath();
@@ -3780,7 +3916,7 @@ export class SurfacePhysicsEngine {
           ctx.fillStyle = isDark ? 'rgba(224,242,254,0.62)' : 'rgba(255,255,255,0.72)';
           ctx.fill();
 
-          const grad = ctx.createLinearGradient(ix, iy, tipX, iy + ic.length);
+          const grad = ctx.createLinearGradient(ix, iy, tipX, tipY);
           grad.addColorStop(0, isDark ? 'rgba(224,242,254,0.92)' : 'rgba(240,249,255,0.95)');
           grad.addColorStop(0.42, 'rgba(186,230,253,0.76)');
           grad.addColorStop(0.75, 'rgba(147,197,253,0.52)');
@@ -3788,8 +3924,8 @@ export class SurfacePhysicsEngine {
           ctx.fillStyle = grad;
           ctx.beginPath();
           ctx.moveTo(ix - hw, iy);
-          ctx.quadraticCurveTo(ix - hw * 0.32 + ic.lean * 0.45, iy + ic.length * 0.55, tipX, iy + ic.length);
-          ctx.quadraticCurveTo(ix + hw * 0.32 + ic.lean * 0.45, iy + ic.length * 0.55, ix + hw, iy);
+          ctx.quadraticCurveTo(ix - hw * 0.32 + dynLean * 0.45, iy + dynDrop * 0.55, tipX, tipY);
+          ctx.quadraticCurveTo(ix + hw * 0.32 + dynLean * 0.45, iy + dynDrop * 0.55, ix + hw, iy);
           ctx.closePath();
           ctx.fill();
 
@@ -3799,8 +3935,8 @@ export class SurfacePhysicsEngine {
             ctx.lineWidth = 0.6;
             for (const f of [0.28, 0.56]) {
               const rw = hw * (1 - f * 0.62);
-              const rx = ix + ic.lean * f;
-              const ry = iy + ic.length * f;
+              const rx = ix + dynLean * f;
+              const ry = iy + dynDrop * f;
               ctx.beginPath();
               ctx.moveTo(rx - rw, ry);
               ctx.lineTo(rx + rw, ry);
@@ -3813,12 +3949,12 @@ export class SurfacePhysicsEngine {
           ctx.lineWidth = 0.75;
           ctx.beginPath();
           ctx.moveTo(ix - hw * 0.34, iy + 1);
-          ctx.lineTo(ix + ic.lean * 0.85, iy + ic.length * 0.85);
+          ctx.lineTo(ix + dynLean * 0.85, iy + dynDrop * 0.85);
           ctx.stroke();
 
           if (ic.length >= 10) {
             ctx.beginPath();
-            ctx.arc(tipX, iy + ic.length, 0.85, 0, Math.PI * 2);
+            ctx.arc(tipX, tipY, 0.85, 0, Math.PI * 2);
             ctx.fillStyle = 'rgba(224,242,254,0.88)';
             ctx.fill();
           }

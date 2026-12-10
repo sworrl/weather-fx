@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useAtmosphere } from './AtmosphereContext';
 import { useIsDark } from './useIsDark';
+import { resolveMotionPhysics } from '../core/deviceMotion';
 import { shouldRunRafFrame } from '../core/performanceTuner';
 import type { AerosolRegime, WeatherCondition } from '../core/weatherCatalog';
 
@@ -65,6 +66,7 @@ uniform float u_rainbow;
 uniform vec2 u_mouse;
 uniform float u_mouse_power;
 uniform float u_quality;
+uniform vec2 u_gravity;
 
 vec2 hash22(vec2 p) {
   vec3 p3 = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973));
@@ -122,8 +124,14 @@ void main() {
   vec2 screenUv = gl_FragCoord.xy / u_res.xy;
   float t = u_time;
   float windSkew = clamp(u_wind_vec.x * 0.65, -0.55, 0.55);
+  vec2 gLen = length(u_gravity) > 0.01 ? normalize(u_gravity) : vec2(0.0, 1.0);
+  vec2 gRight = vec2(gLen.y, gLen.x);
+  vec2 gUp = vec2(-gLen.x, gLen.y);
+  vec2 aspCenter = vec2(0.5 * (u_res.x / max(1.0, u_res.y)), 0.5);
+  vec2 dUv = uv - aspCenter;
+  vec2 uvGrav = vec2(dot(dUv, gRight), dot(dUv, gUp)) + aspCenter;
 
-  vec2 st0 = uv * mix(20.0, 28.0, u_power);
+  vec2 st0 = uvGrav * mix(20.0, 28.0, u_power);
   vec2 id0 = floor(st0);
   vec2 gv0 = fract(st0) - 0.5;
   vec2 r0 = hash22(id0);
@@ -133,8 +141,8 @@ void main() {
   float bead = smoothstep(bRad, bRad * 0.32, bDist) * bActive;
   vec2 bNorm = bDist < bRad ? ((gv0 - (r0 - 0.5) * 0.52) / max(0.001, bRad)) * bActive : vec2(0.0);
 
-  vec3 l1 = dropLayer(uv, 7.5, mix(0.32, 0.72, u_power), t, windSkew);
-  vec3 l2 = dropLayer(uv + vec2(0.37, 0.11), 12.5, mix(0.22, 0.55, u_power), t * 1.15, windSkew);
+  vec3 l1 = dropLayer(uvGrav, 7.5, mix(0.32, 0.72, u_power), t, windSkew);
+  vec3 l2 = dropLayer(uvGrav + vec2(0.37, 0.11), 12.5, mix(0.22, 0.55, u_power), t * 1.15, windSkew);
 
   vec2 norm = l1.xy + l2.xy * 0.75 + bNorm * 0.42;
   float wipeDist = length((gl_FragCoord.xy - u_mouse * u_res.xy) / max(1.0, u_res.y));
@@ -185,6 +193,7 @@ uniform float u_dark;
 uniform vec2 u_mouse;
 uniform float u_mouse_power;
 uniform float u_quality;
+uniform vec2 u_gravity;
 
 float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
 float noise(vec2 p){
@@ -240,6 +249,7 @@ uniform float u_vis_alpha;
 uniform vec2 u_mouse;
 uniform float u_mouse_power;
 uniform float u_quality;
+uniform vec2 u_gravity;
 
 vec2 hash22(vec2 p) {
   vec3 p3 = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973));
@@ -272,23 +282,26 @@ void main() {
   vec3 col = fogCol;
   float mask = mist;
   float baseAlpha = 0.0;
+  vec2 gM = length(u_gravity) > 0.01 ? normalize(u_gravity) : vec2(0.0, 1.0);
+  float upProj = clamp(dot(uv - 0.5, vec2(-gM.x, gM.y)) + 0.5, 0.0, 1.0);
+  float crossProj = dot(uv - 0.5, vec2(gM.y, gM.x));
 
   if (u_aerosol_kind > 1.5 && u_aerosol_kind < 2.5) {
     // Wildfire smoke: deep warm-reddish Mie scattering + upper inversion band
-    float band = mix(0.65, 1.0, smoothstep(0.12, 0.88, uv.y));
+    float band = mix(0.65, 1.0, smoothstep(0.12, 0.88, upProj));
     col = smokeCol;
     baseAlpha = mask * band * max(0.08 + u_power * 0.22, u_vis_alpha * 0.55);
   } else if (u_aerosol_kind >= 2.5) {
     // Blowing dust / haboob saltation denser near ground
-    float groundBias = mix(1.0, 0.42, smoothstep(0.0, 0.82, uv.y));
+    float groundBias = mix(1.0, 0.42, smoothstep(0.0, 0.82, upProj));
     col = dustCol;
     baseAlpha = mask * groundBias * max(0.08 + u_power * 0.22, u_vis_alpha * 0.55);
   } else if (u_kind < 0.5) {
-    // Stratification: calm conditions pool radiation fog near ground; windy advection rolls across frame
+    // Stratification: calm conditions pool radiation fog near tilted ground; windy advection rolls across frame
     float windSpeed = length(u_wind_vec);
     float calmWeight = clamp(1.0 - windSpeed * 0.7, 0.0, 1.0);
-    float radGroundPool = smoothstep(0.66, 0.04, uv.y);
-    float advectSheet = mix(0.42, 1.0, smoothstep(0.74, 0.08, uv.y) * 0.55 + abs(uv.x - 0.5) * 0.85);
+    float radGroundPool = smoothstep(0.66, 0.04, upProj);
+    float advectSheet = mix(0.42, 1.0, smoothstep(0.74, 0.08, upProj) * 0.55 + abs(crossProj) * 0.85);
     float edgeWeight = mix(advectSheet, radGroundPool, calmWeight * 0.65);
     col = fogCol;
     baseAlpha = mask * edgeWeight * max(0.05 + u_power * 0.28, u_vis_alpha * 0.62);
@@ -316,7 +329,7 @@ void main() {
     col = hazeCol;
     baseAlpha = mask * (0.04 + u_power * 0.22);
   } else {
-    float topBand = smoothstep(0.32, 1.0, uv.y);
+    float topBand = smoothstep(0.32, 1.0, upProj);
     col = cloudCol;
     baseAlpha = mask * topBand * (0.06 + u_power * 0.25);
   }
@@ -336,6 +349,7 @@ uniform float u_dark;
 uniform vec2 u_mouse;
 uniform float u_mouse_power;
 uniform float u_quality;
+uniform vec2 u_gravity;
 
 vec2 hash22(vec2 p) {
   vec3 p3 = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973));
@@ -419,6 +433,8 @@ uniform float u_rainbow;
 uniform float u_halo;
 uniform float u_aurora;
 uniform float u_quality;
+uniform vec2 u_gravity;
+uniform float u_mie_g;
 
 float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
 float noise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
@@ -456,13 +472,18 @@ void main() {
   float dayMask = smoothstep(-4.0, 8.0, u_sun_elev);
   float lowSunWarmth = clamp(1.0 - u_sun_elev / 28.0, 0.0, 1.0);
 
-  // Mie forward scattering aureole + atmospheric horizon dome
+  // Henyey-Greenstein Mie forward scattering aureole + atmospheric horizon dome
+  float gMie = clamp(u_mie_g, 0.1, 0.92);
+  float cosMu = clamp(1.0 - dist * 1.15, -1.0, 1.0);
+  float hgDenom = max(0.06, 1.0 + gMie * gMie - 2.0 * gMie * cosMu);
+  float hgPhase = ((1.0 - gMie * gMie) / (hgDenom * sqrt(hgDenom))) * 0.085;
   float coreGlow = exp(-dist * 5.2);
-  float mieBloom = exp(-dist * 1.48);
+  float mieBloom = mix(exp(-dist * 1.48), hgPhase, 0.45);
   float upperWash = smoothstep(0.28, 1.02, uv.y) * exp(-abs(uv.x - src.x) * 1.85);
 
-  // Organic asymmetric downward crepuscular shafts (no striped spokes)
-  float downMask = smoothstep(0.18, -0.28, rayDir.y);
+  // Organic asymmetric downward crepuscular shafts aligned with true gravity vector
+  vec2 downG = length(u_gravity) > 0.01 ? normalize(vec2(u_gravity.x * 0.45, -max(0.35, abs(u_gravity.y)))) : vec2(0.0, -1.0);
+  float downMask = smoothstep(-0.18, 0.42, dot(rayDir, downG));
   float shaftMacro = solarFbm(vec2(rayDir.x * 3.8 + u_time * 0.015, rayDir.x * 1.4 - u_time * 0.009));
   float shaftFine = solarFbm(vec2(rayDir.x * 9.5 - u_time * 0.022, dist * 0.55 + u_time * 0.012));
   float shafts = pow(clamp(shaftMacro * 0.65 + shaftFine * 0.35, 0.0, 1.0), 2.15)
@@ -547,6 +568,7 @@ export function AtmosphereWebGL() {
     opticsOverride,
     thermal,
     visibilityKm,
+    getDeviceMotion,
     performanceProfile,
     performanceGovernor,
   } = useAtmosphere();
@@ -575,6 +597,7 @@ export function AtmosphereWebGL() {
 
   const perfProfileRef = useRef(performanceProfile);
   const perfGovernorRef = useRef(performanceGovernor);
+  const getMotionRef = useRef(getDeviceMotion);
   const resizeRef = useRef<(() => void) | null>(null);
 
   const intensityRef = useRef(intensity);
@@ -620,6 +643,7 @@ export function AtmosphereWebGL() {
     const prevDpr = perfProfileRef.current.dprCap;
     perfProfileRef.current = performanceProfile;
     perfGovernorRef.current = performanceGovernor;
+    getMotionRef.current = getDeviceMotion;
     if (prevScale !== performanceProfile.webglScale || prevDpr !== performanceProfile.dprCap) {
       resizeRef.current?.();
     }
@@ -640,6 +664,7 @@ export function AtmosphereWebGL() {
     optics.auroraStrength,
     aerosolRegime,
     visibilityKm,
+    getDeviceMotion,
     performanceProfile,
     performanceGovernor,
   ]);
@@ -727,6 +752,8 @@ export function AtmosphereWebGL() {
       mouse: gl.getUniformLocation(prog, 'u_mouse'),
       mousePower: gl.getUniformLocation(prog, 'u_mouse_power'),
       quality: gl.getUniformLocation(prog, 'u_quality'),
+      gravity: gl.getUniformLocation(prog, 'u_gravity'),
+      mieG: gl.getUniformLocation(prog, 'u_mie_g'),
     };
 
     const mouseState = { x: -1, y: -1, power: 0, lastAt: 0 };
@@ -796,6 +823,11 @@ export function AtmosphereWebGL() {
       if (U.mouse) gl.uniform2f(U.mouse, mouseState.x, mouseState.y);
       if (U.mousePower) gl.uniform1f(U.mousePower, mouseState.power);
       if (U.quality) gl.uniform1f(U.quality, perfProfileRef.current.webglQuality);
+      if (U.gravity) {
+        const mv = resolveMotionPhysics(getMotionRef.current());
+        gl.uniform2f(U.gravity, mv.gx, mv.gy);
+      }
+      if (U.mieG) gl.uniform1f(U.mieG, 0.72 + Math.min(0.16, mieBloomRef.current * 0.14));
 
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     };
