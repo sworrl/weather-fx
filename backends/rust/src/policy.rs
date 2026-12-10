@@ -58,7 +58,7 @@ impl Default for Policy {
             trigger: "both".to_string(),
             channel: "main".to_string(),
             branch: "main".to_string(),
-            poll_interval_minutes: 30,
+            poll_interval_minutes: 10,
             pinned_ref: String::new(),
             allow_prerelease: false,
             require_verified_checksum: true,

@@ -31,6 +31,19 @@ struct MockGhState {
 }
 
 #[test]
+fn default_policy_polls_inside_ten_minute_cycle() {
+    let p = Policy::default();
+    assert_eq!(p.poll_interval_minutes, 10);
+    assert_eq!(p.trigger, "both");
+
+    let normalized = weather_fx_updater::normalize_policy(Policy {
+        poll_interval_minutes: 0,
+        ..Policy::default()
+    });
+    assert_eq!(normalized.poll_interval_minutes, 1);
+}
+
+#[test]
 fn policy_modes_and_maintenance_windows() {
     let mut p = Policy::default();
     p.mode = "auto-minor".to_string();

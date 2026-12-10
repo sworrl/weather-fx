@@ -162,7 +162,7 @@ func DefaultPolicy() Policy {
 		Trigger:                 "both",
 		Channel:                 "main",
 		Branch:                  "main",
-		PollIntervalMinutes:     30,
+		PollIntervalMinutes:     10,
 		PinnedRef:               "",
 		AllowPrerelease:         false,
 		RequireVerifiedChecksum: true,
@@ -1328,7 +1328,8 @@ func VerifyWebhookSignature(secret string, body []byte, headerSig string) bool {
 }
 
 func (m *Manager) StartPoller(ctx context.Context) {
-	// Immediate startup check (3s after boot) so fresh servers activate without waiting an interval
+	// Immediate startup check (3s after boot) so a restarted server reconciles
+	// with the latest published runtime instead of waiting a full poll interval.
 	startupTimer := time.NewTimer(3 * time.Second)
 	select {
 	case <-ctx.Done():
@@ -1336,7 +1337,7 @@ func (m *Manager) StartPoller(ctx context.Context) {
 		return
 	case <-startupTimer.C:
 		st := m.Status()
-		if st.Policy.Enabled && (st.Policy.Trigger == "poll" || st.Policy.Trigger == "both") && st.ActiveSHA == "" {
+		if st.Policy.Enabled && (st.Policy.Trigger == "poll" || st.Policy.Trigger == "both") {
 			if _, err := m.CheckOrApply(ctx, "poll", false, ""); err != nil {
 				slog.Warn("weather-fx startup poll failed", "err", err)
 			}

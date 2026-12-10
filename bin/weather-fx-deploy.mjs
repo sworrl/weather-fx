@@ -389,7 +389,7 @@ Update policy: \`mode=${cfg.mode}\`, \`trigger=${cfg.trigger}\`, \`channel=${cfg
 3. ${buildStep}
 4. Install \`weather-fx-updater.service\` into \`/etc/systemd/system/\` and run \`systemctl enable --now weather-fx-updater\`.
 5. Include the generated reverse-proxy config (${cfg.proxy}) in your web server configuration and reload it.
-6. In GitHub repo settings -> Webhooks, add \`https://${cfg.domain}/webhooks/weather-fx\` with content type \`application/json\`, secret matching \`WEATHER_FX_WEBHOOK_SECRET\`, subscribing to \`release\` and \`workflow_run\` events.
+6. In GitHub repo settings -> Webhooks, add \`https://${cfg.domain}/webhooks/weather-fx\` with content type \`application/json\`, secret matching \`WEATHER_FX_WEBHOOK_SECRET\`, subscribing to \`release\` and \`workflow_run\` events. Alternatively (recommended for fleets) set the \`WEATHER_FX_PUSH_TARGETS\` repository secret so the release workflow signs and posts the same event to every site. Polling every ${cfg.pollIntervalMinutes} minute(s) remains the fallback channel.
 `;
 }
 
@@ -421,7 +421,7 @@ async function main() {
       mode,
       trigger,
       channel,
-      pollIntervalMinutes: Math.max(1, Number(cli.poll ?? 30) || 30),
+      pollIntervalMinutes: Math.max(1, Number(cli.poll ?? 10) || 10),
       pinnedRef: String(cli.pinned ?? ''),
       holidayDisplay,
       proxy,
@@ -440,7 +440,7 @@ async function main() {
       const mode = await promptChoice(rl, 'Auto-update policy mode', VALID_MODES, 'auto-latest');
       const trigger = await promptChoice(rl, 'Update trigger', VALID_TRIGGERS, 'both');
       const channel = await promptChoice(rl, 'Release channel', VALID_CHANNELS, 'main');
-      const pollStr = await promptText(rl, 'Poll interval (minutes)', '30');
+      const pollStr = await promptText(rl, 'Poll interval (minutes, 10 keeps every host within one CI cycle)', '10');
       const pinnedRef = mode === 'pinned' ? await promptText(rl, 'Pinned tag or SHA', '') : '';
       const holidayDisplay = await promptChoice(rl, 'Holiday display mode', VALID_HOLIDAYS, 'ephemeral');
       const proxy = await promptChoice(rl, 'Reverse proxy snippet', VALID_PROXIES, 'caddy');

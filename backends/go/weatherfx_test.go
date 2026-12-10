@@ -51,6 +51,20 @@ func TestEvaluateDecisionModesAndMaintenance(t *testing.T) {
 	}
 }
 
+func TestDefaultPolicyPollsInsideTenMinuteCycle(t *testing.T) {
+	p := DefaultPolicy()
+	if p.PollIntervalMinutes != 10 {
+		t.Fatalf("expected default poll interval 10 minutes, got %d", p.PollIntervalMinutes)
+	}
+	if p.Trigger != "both" {
+		t.Fatalf("expected default trigger both, got %q", p.Trigger)
+	}
+	normalized := NormalizePolicy(Policy{PollIntervalMinutes: 0, Trigger: "both"})
+	if normalized.PollIntervalMinutes != 1 {
+		t.Fatalf("expected normalized poll interval 1, got %d", normalized.PollIntervalMinutes)
+	}
+}
+
 func TestPullVerifyInstallRollbackAndHTTP(t *testing.T) {
 	jsV1 := []byte(strings.Repeat("console.log('wfx-v1');", 10))
 	cssV1 := []byte(strings.Repeat(".wfx-pill{color:#fff;}", 4))

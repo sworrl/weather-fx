@@ -227,26 +227,47 @@ export interface WatchRuntimeOptions {
   hostReact?: Record<string, unknown> | undefined;
   verifyIntegrity?: boolean | undefined;
   reportFailureUrl?: string | false | undefined;
+  /** Fire an immediate check when the watcher starts (defaults to false). */
+  immediate?: boolean | undefined;
   onUpdate: (loaded: LoadedRuntimeModule) => void;
   onError?: ((err: unknown) => void) | undefined;
 }
 
 /**
- * Periodically polls the runtime manifest URL while the tab is visible and invokes
- * `onUpdate` whenever a new verified commit SHA becomes active, enabling zero-refresh hot-swaps.
+ * Periodically polls the runtime manifest URL and invokes `onUpdate` whenever a
+ * new verified commit SHA becomes active, enabling zero-refresh hot-swaps.
+ *
+ * Guarantees requested by hosted sites:
+ * - checks at least every 10 minutes by default (5 minute cadence),
+ * - an immediate check when a hidden tab becomes visible again or the network
+ *   comes back online, so a device that was asleep does not wait a full cycle,
+ * - only one manifest request in flight at a time, with exponential backoff on
+ *   repeated failures so a broken host is not hammered.
  */
 export function watchRuntimeManifest(options: WatchRuntimeOptions): () => void {
   const manifestUrl = options.manifestUrl ?? '/weather-fx-runtime/manifest.json';
-  const intervalMs = Math.max(15_000, options.intervalMs ?? 5 * 60_000);
+  const intervalMs = Math.max(30_000, options.intervalMs ?? 5 * 60_000);
   let activeSha = options.currentSha ?? '';
   let stopped = false;
+  let inFlight = false;
+  let consecutiveFailures = 0;
+  let nextAttemptAt = 0;
 
-  const tick = async () => {
-    if (stopped) return;
+  const tick = async (): Promise<void> => {
+    if (stopped || inFlight) return;
+    if (nextAttemptAt > Date.now()) return;
     if (typeof document !== 'undefined' && document.hidden) return;
+    inFlight = true;
     try {
       const manifest = await fetchRuntimeManifest(manifestUrl);
-      if (!manifest || stopped) return;
+      if (stopped) return;
+      if (!manifest) {
+        consecutiveFailures += 1;
+        nextAttemptAt = Date.now() + Math.min(intervalMs * 4, intervalMs * 2 ** Math.min(consecutiveFailures, 3));
+        return;
+      }
+      consecutiveFailures = 0;
+      nextAttemptAt = 0;
       if (manifest.commitSha && manifest.commitSha !== activeSha) {
         const loaded = await loadRuntimeBundle(manifest, {
           baseUrl: options.baseUrl,
@@ -260,16 +281,49 @@ export function watchRuntimeManifest(options: WatchRuntimeOptions): () => void {
         }
       }
     } catch (err) {
+      consecutiveFailures += 1;
+      nextAttemptAt = Date.now() + Math.min(intervalMs * 4, intervalMs * 2 ** Math.min(consecutiveFailures, 3));
       options.onError?.(err);
+    } finally {
+      inFlight = false;
     }
   };
 
-  const timer = globalThis.setInterval(() => {
+  const requestTick = (): void => {
     void tick();
-  }, intervalMs);
+  };
+
+  const onVisibilityChange = (): void => {
+    if (typeof document === 'undefined' || document.hidden) return;
+    // Returning to a foreground tab is the single most common way a long-lived
+    // host page goes stale; check immediately instead of waiting for the timer.
+    nextAttemptAt = 0;
+    requestTick();
+  };
+  const onOnline = (): void => {
+    nextAttemptAt = 0;
+    requestTick();
+  };
+
+  const timer = globalThis.setInterval(requestTick, intervalMs);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', onOnline);
+    window.addEventListener('focus', onVisibilityChange);
+  }
+  if (options.immediate) requestTick();
 
   return () => {
     stopped = true;
     globalThis.clearInterval(timer);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('focus', onVisibilityChange);
+    }
   };
 }

@@ -1,6 +1,6 @@
 {
   "name": "@falcontechnix/weather-fx",
-  "version": "1.14.0",
+  "version": "1.14.1",
   "description": "Weather-FX by Falcon Technix: peer-reviewed humidity/condensation and winter surface physics, 60-holiday calendar, bespoke SVG branding, and Go/Rust auto-update backends.",
   "license": "AGPL-3.0-only",
   "type": "module",

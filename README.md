@@ -217,6 +217,15 @@ Direct backend modules live under:
 
 Both backends expose identical routes (`GET /weather-fx-runtime/manifest.json`, `GET /weather-fx-runtime/<sha>/<asset>`, `POST /webhooks/weather-fx`, optional bearer-gated `/api/weather-fx/*` admin endpoints).
 
+### Update propagation guarantees
+
+Weather-FX ships two independent channels so a published runtime cannot sit unapplied on a live site:
+
+- **Pull (guaranteed):** the Go and Rust backends poll GitHub every `pollIntervalMinutes` (default **10**) and also run a reconciliation check seconds after a service restart. The browser-side `watchRuntimeManifest()` helper re-checks at least every 5 minutes and immediately when a tab becomes visible again or the device comes back online.
+- **Push (low latency):** the release workflow in [.github/workflows/ci.yml](.github/workflows/ci.yml) calls [scripts/notify-update.mjs](scripts/notify-update.mjs), which HMAC-signs a GitHub-style `release` event and posts it to every site listed in the `WEATHER_FX_PUSH_TARGETS` repository secret. Each entry is `{ "name": "site", "url": "https://site.example/webhooks/weather-fx", "secret": "<same value as the site's WEATHER_FX_WEBHOOK_SECRET>" }`. With no secret configured the step logs a skip, so polling remains the only requirement.
+
+The static `weather-fx-update --out <dir>` path is pull-only by design; drive it from a systemd timer (the deployer generates one at the same `pollIntervalMinutes` cadence) or from your own scheduler.
+
 ## Local Development & Verification
 
 ```bash

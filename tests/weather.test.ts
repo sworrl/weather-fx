@@ -634,6 +634,13 @@ describe('updatePolicy engine', () => {
     assert.equal(classifySemverBump('1.2.3', '2.0.0'), 'major');
   });
 
+  it('defaults to a polling cadence that fits inside one 10 minute update cycle', () => {
+    assert.equal(DEFAULT_UPDATE_POLICY.pollIntervalMinutes, 10);
+    assert.equal(DEFAULT_UPDATE_POLICY.trigger, 'both');
+    assert.equal(normalizeUpdatePolicy({ pollIntervalMinutes: 10 }).pollIntervalMinutes, 10);
+    assert.equal(normalizeUpdatePolicy({ pollIntervalMinutes: 10081 }).pollIntervalMinutes, 10080);
+  });
+
   it('supports pinned refs, prerelease gates, triggers, and overnight maintenance windows', () => {
     const pinnedPolicy: WeatherFxUpdatePolicy = {
       ...DEFAULT_UPDATE_POLICY,

@@ -121,7 +121,11 @@ export const DEFAULT_UPDATE_POLICY: WeatherFxUpdatePolicy = {
   trigger: 'both',
   channel: 'main',
   branch: 'main',
-  pollIntervalMinutes: 30,
+  // Polling is the guaranteed channel: hosts must look at the published
+  // manifest at least every 10 minutes unless the operator opts into a slower
+  // cadence. CI additionally pushes a signed "release" event to configured
+  // `/webhooks/weather-fx` endpoints, which makes propagation near-instant.
+  pollIntervalMinutes: 10,
   pinnedRef: '',
   allowPrerelease: false,
   requireVerifiedChecksum: true,

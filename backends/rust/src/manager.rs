@@ -971,7 +971,6 @@ impl WeatherFxManager {
             let st0 = self.status().await;
             if st0.policy.enabled
                 && (st0.policy.trigger == "poll" || st0.policy.trigger == "both")
-                && st0.active_sha.is_empty()
             {
                 if let Err(err) = self.check_or_apply("poll", false, "").await {
                     tracing::warn!(%err, "weather-fx startup poll failed");
