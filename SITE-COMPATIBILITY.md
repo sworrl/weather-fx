@@ -58,7 +58,7 @@ Do NOT write per-site coordinate tables or brittle `colliderOptions` overrides w
 ## 5. Hardware Tiering and Frame-Budget Rules
 
 1. **Always default `performanceTier` / `defaultPerformanceTier` to `'auto'`**:
-   - `AdaptivePerformanceGovernor` detects Raspberry Pi / ARM SBCs (`low`, throttled DPR/particles), mid-tier laptops (`i3-7th-gen+`, steady `60 FPS`), and high-refresh desktop monitors (`120 Hz` to `240 Hz`).
+   - `AdaptivePerformanceGovernor` targets at least `60 FPS` on potato/Raspberry Pi systems (`potato`), at least `120 FPS` on medium systems (`balanced`), and `240 FPS+` (uncapped native browser vsync) on high/flagship hardware (`ultra`, e.g. RTX 5090 / 4090 / M-Max), while pushing right up to detected `displayHz` (`144 / 165 / 240 / 360 Hz`) across any monitor when frame budget permits via `observeRafTick` + `shouldRunRafFrame`.
    - Do not hard-lock `'ultra'` in shared production templates, and do not wrap `<AtmosphereLayer />` or `<FooterBasin />` inside custom RAF throttlers that fight the governor.
 2. **Mount one atmosphere stack per document**: mount `<AtmosphereProvider>`, `<AtmosphereWebGL />`, and `<AtmosphereLayer />` once near the root layout (`AtmosphereWebGL` automatically skips allocating WebGL contexts on conditions that do not use one).
 

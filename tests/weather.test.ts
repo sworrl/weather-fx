@@ -63,8 +63,10 @@ import {
   BASIN_FILL_LEVELS,
   CLEARING_METHODS,
   FooterBasinEngine,
+  PERFORMANCE_PROFILES,
   classifyHardwareTier,
   snapDisplayHz,
+  shouldRunRafFrame,
   AdaptivePerformanceGovernor,
   type HardwareCapabilities,
   computeScreenMotionSample,
@@ -1441,6 +1443,62 @@ describe('realistic atmospheric thermodynamics, ephemeris, optics, and basin cou
       gov.recordFrame(4.16, 0.7);
     }
     assert.equal(gov.getActiveTier(), 'ultra');
+
+    // Verify tier minimums (60 potato, 120 med, 240+ flagship) and 240Hz RAF discovery from potato/balanced
+    assert.ok(PERFORMANCE_PROFILES.potato.targetFps >= 60);
+    assert.ok(PERFORMANCE_PROFILES.potato.basinFps >= 60);
+    assert.ok(PERFORMANCE_PROFILES.balanced.targetFps >= 120);
+    assert.ok(PERFORMANCE_PROFILES.balanced.basinFps >= 120);
+    assert.ok(PERFORMANCE_PROFILES.balanced.webglFps >= 120);
+    assert.ok(PERFORMANCE_PROFILES.high.targetFps >= 240);
+    assert.ok(PERFORMANCE_PROFILES.ultra.targetFps >= 240);
+    assert.ok(PERFORMANCE_PROFILES.ultra.webglFps >= 240);
+
+    // Flagship RTX 5090 always classifies to 'ultra' even under startup CPU jitter
+    assert.equal(
+      classifyHardwareTier({
+        cores: 16,
+        memoryGb: 64,
+        isMobile: false,
+        isRaspberryPi: false,
+        gpuVendor: 'NVIDIA',
+        gpuRenderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 5090 Direct3D11 vs_5_0 ps_5_0, D3D11)',
+        isSoftwareGl: false,
+        isLowEndGpu: false,
+        isDiscreteHighGpu: true,
+        isFlagshipGpu: true,
+        cpuBenchMs: 4.5,
+        displayHz: 60,
+        dpr: 1,
+        reducedMotion: false,
+        saveData: false,
+      }),
+      'ultra',
+    );
+
+    // Monitor 240Hz discovery via observeRafTick works before recordFrame even on constrained hardware
+    const gov240 = new AdaptivePerformanceGovernor('auto', {
+      cores: 4,
+      memoryGb: 8,
+      isMobile: false,
+      isRaspberryPi: false,
+      gpuVendor: 'Intel Inc.',
+      gpuRenderer: 'Intel HD Graphics 620',
+      isSoftwareGl: false,
+      isLowEndGpu: false,
+      isDiscreteHighGpu: false,
+      cpuBenchMs: 3.1,
+      displayHz: 60,
+      dpr: 1,
+      reducedMotion: false,
+      saveData: false,
+    });
+    for (let i = 0; i < 24; i++) {
+      gov240.observeRafTick(4.16);
+    }
+    assert.equal(gov240.getDisplayHz(), 240);
+    assert.ok(gov240.getEffectiveTargetFps('main') >= 240);
+    assert.equal(shouldRunRafFrame(100, 95.84, 240, 240), true);
   });
 
   it('detectHolidayContext exposes overlapping active holidays and upcoming seasonal cluster members', () => {

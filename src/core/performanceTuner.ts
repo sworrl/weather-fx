@@ -29,20 +29,20 @@ export const TIER_ORDER: readonly PerformanceTier[] = ['potato', 'low', 'balance
 export const PERFORMANCE_PROFILES: Readonly<Record<PerformanceTier, PerformanceProfile>> = {
   potato: {
     tier: 'potato',
-    label: 'Minimal / Raspberry Pi 3B',
-    shortLabel: 'Minimal',
-    particleScale: 0.18,
-    maxParticlesCap: 120,
+    label: 'Minimal / Raspberry Pi 3B (60fps+)',
+    shortLabel: 'Minimal 60+',
+    particleScale: 0.16,
+    maxParticlesCap: 96,
     dprCap: 1,
     webglEnabled: false,
     webglScale: 0,
-    webglQuality: 0.2,
-    webglFps: 0,
-    basinFps: 20,
-    targetFps: 30,
+    webglQuality: 0.25,
+    webglFps: 60,
+    basinFps: 60,
+    targetFps: 60,
     maxColliders: 8,
-    colliderScanMs: 1600,
-    boundsSyncMs: 120,
+    colliderScanMs: 1400,
+    boundsSyncMs: 160,
     occlusionSamples: 2,
     frostVariants: 2,
     motifSpritePx: 52,
@@ -51,20 +51,20 @@ export const PERFORMANCE_PROFILES: Readonly<Record<PerformanceTier, PerformanceP
   },
   low: {
     tier: 'low',
-    label: 'Low Power / Legacy iGPU',
-    shortLabel: 'Low',
-    particleScale: 0.42,
-    maxParticlesCap: 280,
+    label: 'Low Power / Legacy iGPU (90fps+)',
+    shortLabel: 'Low 90+',
+    particleScale: 0.36,
+    maxParticlesCap: 240,
     dprCap: 1.25,
     webglEnabled: true,
-    webglScale: 0.35,
-    webglQuality: 0.42,
-    webglFps: 30,
-    basinFps: 30,
-    targetFps: 60,
+    webglScale: 0.42,
+    webglQuality: 0.45,
+    webglFps: 60,
+    basinFps: 90,
+    targetFps: 90,
     maxColliders: 14,
-    colliderScanMs: 900,
-    boundsSyncMs: 64,
+    colliderScanMs: 800,
+    boundsSyncMs: 90,
     occlusionSamples: 3,
     frostVariants: 3,
     motifSpritePx: 68,
@@ -73,20 +73,20 @@ export const PERFORMANCE_PROFILES: Readonly<Record<PerformanceTier, PerformanceP
   },
   balanced: {
     tier: 'balanced',
-    label: 'Balanced 60fps+',
-    shortLabel: 'Balanced',
-    particleScale: 0.72,
-    maxParticlesCap: 520,
+    label: 'Balanced 120fps+',
+    shortLabel: 'Med 120+',
+    particleScale: 0.68,
+    maxParticlesCap: 540,
     dprCap: 1.5,
     webglEnabled: true,
-    webglScale: 0.58,
-    webglQuality: 0.68,
-    webglFps: 60,
-    basinFps: 60,
-    targetFps: 60,
+    webglScale: 0.65,
+    webglQuality: 0.72,
+    webglFps: 120,
+    basinFps: 120,
+    targetFps: 120,
     maxColliders: 24,
-    colliderScanMs: 450,
-    boundsSyncMs: 28,
+    colliderScanMs: 420,
+    boundsSyncMs: 48,
     occlusionSamples: 5,
     frostVariants: 4,
     motifSpritePx: 88,
@@ -95,42 +95,42 @@ export const PERFORMANCE_PROFILES: Readonly<Record<PerformanceTier, PerformanceP
   },
   high: {
     tier: 'high',
-    label: 'High Detail 120fps+',
-    shortLabel: 'High',
-    particleScale: 1,
-    maxParticlesCap: 920,
+    label: 'High Detail 240fps+',
+    shortLabel: 'High 240+',
+    particleScale: 1.05,
+    maxParticlesCap: 1100,
     dprCap: 2,
     webglEnabled: true,
-    webglScale: 0.82,
-    webglQuality: 0.88,
-    webglFps: 120,
-    basinFps: 120,
-    targetFps: 120,
+    webglScale: 0.88,
+    webglQuality: 0.9,
+    webglFps: 240,
+    basinFps: 240,
+    targetFps: 240,
     maxColliders: 38,
     colliderScanMs: 260,
-    boundsSyncMs: 14,
+    boundsSyncMs: 32,
     occlusionSamples: 7,
     frostVariants: 6,
     motifSpritePx: 116,
-    holidaySparkScale: 1.05,
+    holidaySparkScale: 1.08,
     shadowBlurEnabled: true,
   },
   ultra: {
     tier: 'ultra',
-    label: 'Ultra 240fps+',
-    shortLabel: 'Ultra',
-    particleScale: 1.25,
-    maxParticlesCap: 1400,
+    label: 'Flagship Uncapped 240fps+',
+    shortLabel: 'Ultra 240+',
+    particleScale: 1.35,
+    maxParticlesCap: 1600,
     dprCap: 2.5,
     webglEnabled: true,
     webglScale: 1,
     webglQuality: 1,
-    webglFps: 240,
-    basinFps: 240,
-    targetFps: 240,
+    webglFps: 360,
+    basinFps: 360,
+    targetFps: 360,
     maxColliders: 56,
-    colliderScanMs: 160,
-    boundsSyncMs: 0,
+    colliderScanMs: 200,
+    boundsSyncMs: 24,
     occlusionSamples: 9,
     frostVariants: 6,
     motifSpritePx: 148,
@@ -150,6 +150,8 @@ export interface WebGlRendererProbe {
   isRaspberryPiGpu: boolean;
   isLowEndGpu: boolean;
   isDiscreteHighGpu: boolean;
+  isFlagshipGpu?: boolean | undefined;
+  maxTextureSize?: number | undefined;
 }
 
 export interface HardwareCapabilities {
@@ -162,6 +164,7 @@ export interface HardwareCapabilities {
   isSoftwareGl: boolean;
   isLowEndGpu: boolean;
   isDiscreteHighGpu: boolean;
+  isFlagshipGpu?: boolean | undefined;
   cpuBenchMs: number;
   displayHz: number;
   dpr: number;
@@ -172,11 +175,12 @@ export interface HardwareCapabilities {
 const SOFTWARE_GL_RE = /swiftshader|llvmpipe|softpipe|mesa offscreen|microsoft basic render|lavapipe|chromium software/i;
 const PI_GPU_RE = /\bvc4\b|videocore|\bv3d\b|broadcom/i;
 const LOW_GPU_RE = /mali-400|mali-450|mali-t6|powervr sgx|adreno\s*\(?tm\)?\s*[23]\d\d|intel.*hd graphics\s*[234]\d\d\d|intel.*gma/i;
-const HIGH_GPU_RE = /rtx\s*[2345]\d\d\d|gtx\s*(?:9[78]0|10\d\d|16\d\d)|radeon\s*rx|radeon\s*pro|geforce|quadro|apple\s*m[1-9]|arc\s*[ab]\d\d\d|intel.*iris\s*xe|radeon\s*[678]\d\dm/i;
+const FLAGSHIP_GPU_RE = /rtx\s*(?:30[789]0|40\d\d|50\d\d)|blackwell|radeon\s*rx\s*(?:6[89]\d\d|7[89]\d\d|90\d\d)|apple\s*m[2-9]\s*(?:pro|max|ultra)|quadro\s*rtx|rtx\s*(?:a?[456]000|pro)/i;
+const HIGH_GPU_RE = /rtx\s*[2-9]\d\d\d|gtx\s*(?:9[78]0|10\d\d|16\d\d)|radeon\s*rx|radeon\s*pro|geforce|quadro|apple\s*m[1-9]|arc\s*[ab]\d\d\d|intel.*iris\s*xe|radeon\s*[6789]\d\dm|nvidia/i;
 const PI_UA_RE = /armv[67]l|raspbian|raspberry/i;
 const MOBILE_UA_RE = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i;
 
-export function runCpuMicroBench(iterations = 100_000): number {
+function runCpuMicroBenchPass(iterations: number): number {
   const nowFn = typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? () => performance.now()
     : () => Date.now();
@@ -189,9 +193,15 @@ export function runCpuMicroBench(iterations = 100_000): number {
     }
   }
   const elapsed = nowFn() - start;
-  // Keep compiler from dead-code eliminating loop.
   if (acc < -999999) return 999;
   return Math.max(0.05, elapsed);
+}
+
+export function runCpuMicroBench(iterations = 100_000): number {
+  if (iterations <= 40_000) return runCpuMicroBenchPass(iterations);
+  const half = Math.max(10_000, Math.round(iterations * 0.45));
+  const best = Math.min(runCpuMicroBenchPass(half), runCpuMicroBenchPass(half));
+  return Math.max(0.05, best * (iterations / half));
 }
 
 export function probeWebGlRenderer(): WebGlRendererProbe {
@@ -203,6 +213,8 @@ export function probeWebGlRenderer(): WebGlRendererProbe {
       isRaspberryPiGpu: false,
       isLowEndGpu: false,
       isDiscreteHighGpu: false,
+      isFlagshipGpu: false,
+      maxTextureSize: 0,
     };
   }
   try {
@@ -210,7 +222,8 @@ export function probeWebGlRenderer(): WebGlRendererProbe {
     canvas.width = 2;
     canvas.height = 2;
     const gl = (
-      canvas.getContext('webgl', { failIfMajorPerformanceCaveat: false })
+      canvas.getContext('webgl2', { failIfMajorPerformanceCaveat: false, powerPreference: 'high-performance' })
+      || canvas.getContext('webgl', { failIfMajorPerformanceCaveat: false, powerPreference: 'high-performance' })
       || canvas.getContext('experimental-webgl')
     ) as WebGLRenderingContext | null;
     if (!gl) {
@@ -221,6 +234,8 @@ export function probeWebGlRenderer(): WebGlRendererProbe {
         isRaspberryPiGpu: false,
         isLowEndGpu: true,
         isDiscreteHighGpu: false,
+        isFlagshipGpu: false,
+        maxTextureSize: 0,
       };
     }
     const dbg = gl.getExtension('WEBGL_debug_renderer_info');
@@ -230,6 +245,7 @@ export function probeWebGlRenderer(): WebGlRendererProbe {
     const renderer = String(
       (dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)) || 'unknown',
     );
+    const maxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 0;
     const combined = `${vendor} ${renderer}`;
     const lose = gl.getExtension('WEBGL_lose_context');
     if (lose && typeof lose.loseContext === 'function') {
@@ -238,7 +254,8 @@ export function probeWebGlRenderer(): WebGlRendererProbe {
     const isSoftware = SOFTWARE_GL_RE.test(combined);
     const isRaspberryPiGpu = PI_GPU_RE.test(combined);
     const isLowEndGpu = isSoftware || isRaspberryPiGpu || LOW_GPU_RE.test(combined);
-    const isDiscreteHighGpu = !isSoftware && !isLowEndGpu && HIGH_GPU_RE.test(combined);
+    const isFlagshipGpu = !isSoftware && !isLowEndGpu && FLAGSHIP_GPU_RE.test(combined);
+    const isDiscreteHighGpu = !isSoftware && !isLowEndGpu && (isFlagshipGpu || HIGH_GPU_RE.test(combined) || maxTextureSize >= 16384);
     return {
       vendor,
       renderer,
@@ -246,6 +263,8 @@ export function probeWebGlRenderer(): WebGlRendererProbe {
       isRaspberryPiGpu,
       isLowEndGpu,
       isDiscreteHighGpu,
+      isFlagshipGpu,
+      maxTextureSize,
     };
   } catch {
     return {
@@ -255,6 +274,8 @@ export function probeWebGlRenderer(): WebGlRendererProbe {
       isRaspberryPiGpu: false,
       isLowEndGpu: false,
       isDiscreteHighGpu: false,
+      isFlagshipGpu: false,
+      maxTextureSize: 0,
     };
   }
 }
@@ -295,6 +316,7 @@ export function probeHardwareCapabilities(): HardwareCapabilities {
     isSoftwareGl: glProbe.isSoftware,
     isLowEndGpu: glProbe.isLowEndGpu,
     isDiscreteHighGpu: glProbe.isDiscreteHighGpu,
+    isFlagshipGpu: glProbe.isFlagshipGpu,
     cpuBenchMs,
     displayHz: 60,
     dpr,
@@ -318,31 +340,34 @@ export function classifyHardwareTier(caps: HardwareCapabilities): PerformanceTie
     caps.cores <= 2
     || (caps.memoryGb !== null && caps.memoryGb <= 2)
     || caps.isLowEndGpu
-    || caps.cpuBenchMs >= 7
+    || caps.cpuBenchMs >= 7.5
     || (caps.isMobile && caps.cores <= 4)
   ) {
     return 'low';
   }
+  const hasFlagshipSignal = Boolean(
+    caps.isFlagshipGpu
+    || FLAGSHIP_GPU_RE.test(`${caps.gpuVendor} ${caps.gpuRenderer}`),
+  );
   if (
     !caps.isMobile
-    && (caps.isDiscreteHighGpu || caps.displayHz >= 144)
-    && caps.cores >= 8
+    && (hasFlagshipSignal || ((caps.isDiscreteHighGpu || caps.displayHz >= 200) && caps.cores >= 8))
     && (caps.memoryGb === null || caps.memoryGb >= 8)
-    && caps.cpuBenchMs <= 3.2
+    && caps.cpuBenchMs <= 6.2
   ) {
     return 'ultra';
   }
   if (
     !caps.isMobile
     && (caps.isDiscreteHighGpu || caps.cores >= 8 || caps.displayHz >= 100)
-    && caps.cpuBenchMs <= 4.8
+    && caps.cpuBenchMs <= 6.5
   ) {
     return 'high';
   }
   return 'balanced';
 }
 
-const STANDARD_REFRESH_RATES = [60, 75, 90, 100, 120, 144, 165, 240, 360] as const;
+const STANDARD_REFRESH_RATES = [60, 75, 90, 100, 120, 144, 165, 180, 240, 300, 360] as const;
 
 export function snapDisplayHz(measuredHz: number): number {
   if (!Number.isFinite(measuredHz) || measuredHz <= 45) return 60;
@@ -356,6 +381,23 @@ export function snapDisplayHz(measuredHz: number): number {
     }
   }
   return best;
+}
+
+/**
+ * Determine whether an animation step should render on this RAF vsync without
+ * introducing uneven modulo beat-judder when target FPS matches or nears native Hz.
+ */
+export function shouldRunRafFrame(
+  nowMs: number,
+  lastRenderMs: number,
+  targetFps: number,
+  displayHz: number,
+): boolean {
+  if (!lastRenderMs) return true;
+  if (targetFps >= 200) return true;
+  if (displayHz > 0 && targetFps >= displayHz * 0.85) return true;
+  const elapsed = nowMs - lastRenderMs;
+  return elapsed >= 1000 / Math.max(30, targetFps) - 0.8;
 }
 
 export interface GovernorSnapshot {
@@ -383,6 +425,7 @@ export class AdaptivePerformanceGovernor {
   private cooldownFrames = 0;
   private deltaSamples: number[] = [];
   private listeners = new Set<() => void>();
+  private lastRafProbeCount = 0;
 
   constructor(initialSetting: PerformanceTierSetting = 'auto', initialCaps?: HardwareCapabilities) {
     this.setting = initialSetting;
@@ -423,6 +466,64 @@ export class AdaptivePerformanceGovernor {
     return this.displayHz;
   }
 
+  /**
+   * Return the target FPS to run for a subsystem (`main`, `basin`, `webgl`).
+   * Honors tier minimums (60 potato, 120 med, 240+ flagship) and pushes right up to
+   * detected monitor refresh rate (e.g. 240Hz) when main-thread frame time fits comfortably.
+   */
+  getEffectiveTargetFps(kind: 'main' | 'basin' | 'webgl' = 'main'): number {
+    const profile = this.getProfile();
+    const base =
+      kind === 'basin'
+        ? profile.basinFps
+        : kind === 'webgl'
+          ? profile.webglFps || profile.targetFps
+          : profile.targetFps;
+    if (this.displayHz > base) {
+      const displayBudget = 1000 / Math.max(60, this.displayHz);
+      if (this.workMsEma <= displayBudget * 0.72 || this.deltaSamples.length < 24) {
+        return Math.min(360, this.displayHz);
+      }
+    }
+    return base;
+  }
+
+  /**
+   * Measure true browser requestAnimationFrame vsync timing before any frame-skip check,
+   * so 144Hz/240Hz/360Hz displays are discovered immediately even on throttled presets.
+   */
+  observeRafTick(rawRafDeltaMs: number): void {
+    if (!Number.isFinite(rawRafDeltaMs) || rawRafDeltaMs <= 0.8 || rawRafDeltaMs > 24) return;
+    this.deltaSamples.push(rawRafDeltaMs);
+    if (this.deltaSamples.length > 64) {
+      this.deltaSamples.shift();
+    }
+    this.lastRafProbeCount += 1;
+    if (
+      this.deltaSamples.length === 10
+      || this.deltaSamples.length === 24
+      || (this.deltaSamples.length >= 32 && this.lastRafProbeCount % 120 === 0)
+    ) {
+      const sorted = [...this.deltaSamples].sort((a, b) => a - b);
+      const p20 = sorted[Math.floor(sorted.length * 0.2)] || 16.67;
+      const detected = snapDisplayHz(1000 / p20);
+      if (detected !== this.displayHz) {
+        this.displayHz = detected;
+        this.caps = { ...this.caps, displayHz: detected };
+        const promotedMax = classifyHardwareTier(this.caps);
+        if (
+          this.setting === 'auto'
+          && TIER_ORDER.indexOf(promotedMax) > TIER_ORDER.indexOf(this.initialTier)
+          && this.workMsEma < 3.6
+        ) {
+          this.initialTier = promotedMax;
+          this.autoTier = promotedMax;
+        }
+        this.notify();
+      }
+    }
+  }
+
   getSnapshot(): GovernorSnapshot {
     const tier = this.getActiveTier();
     return {
@@ -457,29 +558,7 @@ export class AdaptivePerformanceGovernor {
     const instFps = Math.min(480, 1000 / clampedDelta);
     this.fpsEma = this.fpsEma * 0.9 + instFps * 0.1;
     this.workMsEma = this.workMsEma * 0.88 + clampedWork * 0.12;
-
-    if (this.deltaSamples.length < 48 && clampedDelta <= 22) {
-      this.deltaSamples.push(clampedDelta);
-      if (this.deltaSamples.length === 20 || this.deltaSamples.length === 48) {
-        const sorted = [...this.deltaSamples].sort((a, b) => a - b);
-        const fastMedian = sorted[Math.floor(sorted.length * 0.25)] || 16.67;
-        const detected = snapDisplayHz(1000 / fastMedian);
-        if (detected !== this.displayHz) {
-          this.displayHz = detected;
-          this.caps = { ...this.caps, displayHz: detected };
-          const promotedMax = classifyHardwareTier(this.caps);
-          if (
-            this.setting === 'auto'
-            && TIER_ORDER.indexOf(promotedMax) > TIER_ORDER.indexOf(this.initialTier)
-            && this.workMsEma < 2.8
-          ) {
-            this.initialTier = promotedMax;
-            this.autoTier = promotedMax;
-          }
-          this.notify();
-        }
-      }
-    }
+    this.observeRafTick(clampedDelta);
 
     if (this.setting !== 'auto') return;
     if (this.cooldownFrames > 0) {
@@ -493,8 +572,8 @@ export class AdaptivePerformanceGovernor {
     const targetHz = Math.min(Math.max(60, this.displayHz), profile.targetFps);
     const frameBudgetMs = 1000 / targetHz;
     const overBudget =
-      this.workMsEma > Math.min(11, frameBudgetMs * 0.72)
-      || (this.fpsEma < targetHz * 0.72 && this.workMsEma > 3.2);
+      this.workMsEma > Math.min(11, frameBudgetMs * 0.78)
+      || (this.fpsEma < targetHz * 0.68 && this.workMsEma > 3.6);
     const lotsOfHeadroom =
       this.workMsEma < frameBudgetMs * 0.3
       && this.fpsEma >= targetHz * 0.94;

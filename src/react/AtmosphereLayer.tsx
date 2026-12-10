@@ -35,6 +35,7 @@ import {
 import { drawPhotorealisticHolidayMotif } from '../core/holidayRenderer';
 import {
   TIER_ORDER,
+  shouldRunRafFrame,
   type PerformanceTier,
   type PerformanceTierSetting,
 } from '../core/performanceTuner';
@@ -921,8 +922,8 @@ export function AtmosphereLayer({
     const canvas = canvasRef.current;
     const surfaceCanvas = surfaceCanvasRef.current;
     if (!canvas || !surfaceCanvas) return;
-    const ctx = canvas.getContext('2d');
-    const sCtx = surfaceCanvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: true, desynchronized: true }) ?? canvas.getContext('2d');
+    const sCtx = surfaceCanvas.getContext('2d', { alpha: true, desynchronized: true }) ?? surfaceCanvas.getContext('2d');
     if (!ctx || !sCtx) return;
 
     const prefersReduced = () => {
@@ -1392,6 +1393,7 @@ export function AtmosphereLayer({
 
     let rafId = 0;
     let lastT = 0;
+    let lastRafAt = 0;
     let timeSec = 0;
     let fpsEma = Math.max(60, perfGovernorRef.current.getDisplayHz());
     let workMsEma = 1;
@@ -1408,13 +1410,18 @@ export function AtmosphereLayer({
     const step = (now: number) => {
       if (document.hidden) {
         rafId = 0;
+        lastRafAt = 0;
         return;
       }
+      const rawRafDelta = lastRafAt ? now - lastRafAt : 16.67;
+      lastRafAt = now;
+      perfGovernorRef.current.observeRafTick(rawRafDelta);
+
       const perf = perfProfileRef.current;
       const govSnap = perfGovernorRef.current.getSnapshot();
-      const targetFps = Math.max(24, perf.targetFps);
-      const rawDeltaMs = lastT ? now - lastT : 16.67;
-      if (targetFps < 200 && lastT && rawDeltaMs < 1000 / targetFps - 0.8) {
+      const targetFps = Math.max(60, perfGovernorRef.current.getEffectiveTargetFps('main'));
+      const rawDeltaMs = lastT ? now - lastT : rawRafDelta;
+      if (!shouldRunRafFrame(now, lastT, targetFps, govSnap.displayHz)) {
         rafId = requestAnimationFrame(step);
         return;
       }
@@ -2230,6 +2237,7 @@ export function AtmosphereLayer({
         }
       } else if (!rafId) {
         lastT = 0;
+        lastRafAt = 0;
         rafId = requestAnimationFrame(step);
       }
     };

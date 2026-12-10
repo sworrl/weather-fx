@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useAtmosphere } from './AtmosphereContext';
 import { useIsDark } from './useIsDark';
+import { shouldRunRafFrame } from '../core/performanceTuner';
 import type { AerosolRegime, WeatherCondition } from '../core/weatherCatalog';
 
 type ShaderKind = 'drops' | 'mist' | 'solar' | 'frostglass' | 'humid' | 'none';
@@ -547,6 +548,7 @@ export function AtmosphereWebGL() {
     thermal,
     visibilityKm,
     performanceProfile,
+    performanceGovernor,
   } = useAtmosphere();
   const isDark = useIsDark();
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -572,6 +574,7 @@ export function AtmosphereWebGL() {
       : 'none';
 
   const perfProfileRef = useRef(performanceProfile);
+  const perfGovernorRef = useRef(performanceGovernor);
   const resizeRef = useRef<(() => void) | null>(null);
 
   const intensityRef = useRef(intensity);
@@ -616,6 +619,7 @@ export function AtmosphereWebGL() {
     const prevScale = perfProfileRef.current.webglScale;
     const prevDpr = perfProfileRef.current.dprCap;
     perfProfileRef.current = performanceProfile;
+    perfGovernorRef.current = performanceGovernor;
     if (prevScale !== performanceProfile.webglScale || prevDpr !== performanceProfile.dprCap) {
       resizeRef.current?.();
     }
@@ -637,6 +641,7 @@ export function AtmosphereWebGL() {
     aerosolRegime,
     visibilityKm,
     performanceProfile,
+    performanceGovernor,
   ]);
 
   useEffect(() => {
@@ -644,7 +649,13 @@ export function AtmosphereWebGL() {
     if (!cv || shaderKind === 'none') return;
 
     const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
-    const gl = cv.getContext('webgl', { antialias: false, alpha: true, premultipliedAlpha: true });
+    const gl = cv.getContext('webgl', {
+      antialias: false,
+      alpha: true,
+      premultipliedAlpha: true,
+      powerPreference: 'high-performance',
+      desynchronized: true,
+    });
     if (!gl) return;
 
     const fragSrc =
@@ -808,9 +819,10 @@ export function AtmosphereWebGL() {
 
     const loop = (now: number) => {
       raf = requestAnimationFrame(loop);
-      const targetFps = Math.max(20, perfProfileRef.current.webglFps || 60);
-      const minDelta = 1000 / targetFps;
-      if (document.hidden || (targetFps < 200 && now - last < minDelta)) return;
+      const gov = perfGovernorRef.current;
+      const targetFps = Math.max(60, gov ? gov.getEffectiveTargetFps('webgl') : perfProfileRef.current.webglFps || 60);
+      const displayHz = gov ? gov.getDisplayHz() : targetFps;
+      if (document.hidden || !shouldRunRafFrame(now, last, targetFps, displayHz)) return;
       const dt = Math.min(now - last, 50);
       last = now;
       t += dt * 0.001;

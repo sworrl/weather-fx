@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAtmosphere } from './AtmosphereContext';
 import { useIsDark } from './useIsDark';
+import { shouldRunRafFrame } from '../core/performanceTuner';
 import {
   getClearingMethodById,
   type ClearingMethodId,
@@ -98,6 +99,7 @@ export function FooterBasin({
     deviceMotionPermission,
     requestDeviceMotionPermission,
     performanceProfile,
+    performanceGovernor,
     demoMode,
     commercialLicenseKey,
   } = useAtmosphere();
@@ -108,6 +110,7 @@ export function FooterBasin({
   const brandRef = useRef(brand);
   const getMotionRef = useRef(getDeviceMotion);
   const perfProfileRef = useRef(performanceProfile);
+  const perfGovernorRef = useRef(performanceGovernor);
   const wakeRef = useRef<(() => void) | null>(null);
   const isDemo = Boolean(demo ?? showDemoFills ?? demoMode);
   const activeLevel: BasinFillLevel = fillLevel ?? basinLevel ?? defaultFillLevel ?? 'low';
@@ -144,10 +147,11 @@ export function FooterBasin({
   useEffect(() => {
     const prevDpr = perfProfileRef.current.dprCap;
     perfProfileRef.current = performanceProfile;
+    perfGovernorRef.current = performanceGovernor;
     if (prevDpr !== performanceProfile.dprCap) {
       wakeRef.current?.();
     }
-  }, [performanceProfile]);
+  }, [performanceProfile, performanceGovernor]);
 
   useEffect(() => {
     brandRef.current = brand;
@@ -159,7 +163,7 @@ export function FooterBasin({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: true, desynchronized: true }) ?? canvas.getContext('2d');
     if (!ctx) return;
 
     const engine = new FooterBasinEngine(brandRef.current);
@@ -211,8 +215,15 @@ export function FooterBasin({
 
     const syncControlCutouts = (force = false) => {
       const now = performance.now();
-      if (!force && now - lastCutoutScanAt < 180) return;
+      if (!force && now - lastCutoutScanAt < 360) return;
       lastCutoutScanAt = now;
+
+      const hud = engine.getHudState();
+      if (!hud.hasContent) {
+        if (engine.getControlCutouts().length > 0) engine.setControlCutouts([]);
+        if (wrappedEls.size > 0) clearWrappedElements();
+        return;
+      }
 
       const cRect = canvas.getBoundingClientRect();
       if (cRect.width <= 0 || cRect.height <= 0 || !document.body) {
@@ -222,7 +233,6 @@ export function FooterBasin({
       }
 
       const vw = document.documentElement.clientWidth || window.innerWidth || 1200;
-      const hud = engine.getHudState();
       const wrapActive = hud.hasContent && hud.fillPct > 4 && (hud.mode === 'snow' || hud.mode === 'ice' || hud.mode === 'water');
       const nextCutouts: BasinControlCutout[] = [];
       const nextWrapped = new Set<HTMLElement>();
@@ -311,9 +321,11 @@ export function FooterBasin({
         rafId = 0;
         return;
       }
-      const targetFps = Math.max(15, perfProfileRef.current.basinFps || 60);
+      const gov = perfGovernorRef.current;
+      const targetFps = Math.max(60, gov ? gov.getEffectiveTargetFps('basin') : perfProfileRef.current.basinFps || 60);
+      const displayHz = gov ? gov.getDisplayHz() : targetFps;
       const rawDelta = lastT ? now - lastT : 16.67;
-      if (targetFps < 200 && lastT && rawDelta < 1000 / targetFps - 0.8) {
+      if (!shouldRunRafFrame(now, lastT, targetFps, displayHz)) {
         rafId = requestAnimationFrame(step);
         return;
       }

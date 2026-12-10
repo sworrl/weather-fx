@@ -2251,15 +2251,30 @@ export class SurfacePhysicsEngine {
         break;
       }
     }
-    if (!force && !anyHot && minIntervalMs > 0 && now - this.lastBoundsSyncAt < minIntervalMs) {
-      return;
-    }
     const curScrollX = typeof window !== 'undefined' ? window.scrollX : this.lastBoundsScrollX;
     const curScrollY = typeof window !== 'undefined' ? window.scrollY : this.lastBoundsScrollY;
     const scrollDeltaX = curScrollX - this.lastBoundsScrollX;
     const scrollDeltaY = curScrollY - this.lastBoundsScrollY;
     this.lastBoundsScrollX = curScrollX;
     this.lastBoundsScrollY = curScrollY;
+
+    if (!force && !anyHot && minIntervalMs > 0 && now - this.lastBoundsSyncAt < minIntervalMs) {
+      if (scrollDeltaX !== 0 || scrollDeltaY !== 0) {
+        for (let i = 0; i < this.colliders.length; i++) {
+          const col = this.colliders[i]!;
+          if (col.fixed) continue;
+          col.left -= scrollDeltaX;
+          col.right -= scrollDeltaX;
+          col.top -= scrollDeltaY;
+          col.bottom -= scrollDeltaY;
+          if (col.cx !== undefined) col.cx -= scrollDeltaX;
+          if (col.cy !== undefined) col.cy -= scrollDeltaY;
+          if (col.state.kinPrevLeft !== undefined) col.state.kinPrevLeft -= scrollDeltaX;
+          if (col.state.kinPrevTop !== undefined) col.state.kinPrevTop -= scrollDeltaY;
+        }
+      }
+      return;
+    }
     this.lastBoundsSyncAt = now;
 
     for (let i = 0; i < this.colliders.length; i++) {
@@ -4009,7 +4024,7 @@ export class SurfacePhysicsEngine {
     let nextOmega = curOmega;
 
     if (typeof HTMLCanvasElement !== 'undefined' && col.el instanceof HTMLCanvasElement && col.kind === 'circle') {
-      const minMs = hot ? 16 : 85;
+      const minMs = hot ? 20 : 280;
       const lastAt = st.rotSampleAt;
       if (lastAt === undefined || now - lastAt >= minMs) {
         const pCtx = getSharedProbeCtx(96);
