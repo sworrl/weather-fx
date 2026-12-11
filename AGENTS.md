@@ -20,3 +20,19 @@ Weather-FX renders cold-room and probe microclimates independently of outdoor we
 ## Consumer Site Compatibility Ruleset
 
 All host site integrations and agent PRs touching DOM discovery, `WeatherPill`, `FooterBasin`, CSS stacking, hardware scaling, CSP headers, or auto-update wiring must follow [SITE-COMPATIBILITY.md](SITE-COMPATIBILITY.md). That file ships inside the npm package (`package.json` `files`) as the shared ruleset for both human developers and site coding agents.
+
+## Android WebView Host Integration
+
+Reference implementation: [`integrations/android-webview-host/README.md`](integrations/android-webview-host/README.md). Live consumer: [sworrl/ShartTv](https://github.com/sworrl/ShartTv) commit `1908d4a` (`weatherfx-host/`, `WeatherFxOverlay`, `WeatherFxSkyView`, `WeatherFxUpdater`).
+
+When changing anything the browser-facing host depends on, keep these contracts stable:
+
+1. **Host React shim.** The standalone runtime resolves React from `globalThis.__WFX_HOST_REACT__ = { React, ReactDOM, jsxRuntime }`; the host must set it before `import(runtimeUrl)`. Do not introduce a second React copy into the runtime bundle.
+2. **Collider attributes.** `AtmosphereLayer` discovers `[data-wfx-surface]` and classifies elements via `defaultClassifyElement`. Do not rename the attribute or remove the rect-based collider path; native hosts mirror their card views at ~8 Hz in viewport CSS px.
+3. **Two canvases.** `.wfx-air-canvas` carries holiday motifs + airborne particles; `.wfx-surface-canvas` carries ledge accumulation/frost. Android hosts clip only the air canvas against native card rects so holiday art hides behind cards while ledge snow remains visible. Preserve the class names and the separate canvases.
+4. **Attribution.** The full-width AGPL pill is mounted by a registry that re-adds it with an internal observer; removing it from the DOM causes an add/remove loop. ShartTV (the copyright owner) blocks the host at `appendChild` time and shows a compact bottom-right credit. Third-party hosts must keep the AGPL pill or use a commercial license key — never copy the blocker into a host that is not the licensor.
+5. **Runtime release assets.** Android updaters read `manifest.json`, `weather-fx-runtime.js`, `weather-fx-runtime.css`, and `weather-fx-holidays.tar.gz` from `releases/latest/download/`. The holiday archive starts at `holidays/<event>/<nn>.webp`; extract it into the version directory, never a nested `holidays/` dir, and do not delete the staging directory while reading the archive.
+6. **Sky mode.** `mode=sky` renders `AtmosphereWebGL` alone. It renders black on the Sony BRAVIA VH21 WebView (Chrome 81), so the integration defaults to the native sky and treats this as an experiment; keep page-level error/WebGL fallback behavior.
+7. **QA hooks.** `?wx=snow&power=3` forces a condition for screenshots; `?test=1` paints a dark test background. Do not ship either as default.
+
+If you change the runtime release layout, collider discovery, attribution mounting, or canvas classes, update this section and the reference README in the same commit.
