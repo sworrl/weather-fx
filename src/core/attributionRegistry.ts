@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import {
+  DEFAULT_FLEET_PULSE_URL,
+  type FleetPulseStats,
+  formatFleetSummary,
+  normalizePulseBaseUrl,
+  sendFleetCheckin,
+} from './fleetPulse';
+
 export interface FtAttributionEntry {
   readonly id: string;
   readonly order: number;
@@ -15,6 +23,8 @@ export interface FtAttributionEntry {
   readonly currentVersion?: string | undefined;
   readonly latestVersionUrl?: string | undefined;
   readonly runtimeManifestUrl?: string | undefined;
+  readonly pulseUrl?: string | undefined;
+  readonly disablePulse?: boolean | undefined;
   readonly getIconSvg: (theme: 'dark' | 'light') => string;
 }
 
@@ -25,6 +35,9 @@ interface RegistryRecord {
   latestVersion?: string | null | undefined;
   checkedAt?: number | undefined;
   checking?: boolean | undefined;
+  pulseStats?: FleetPulseStats | null | undefined;
+  pulseCheckedAt?: number | undefined;
+  pulseChecking?: boolean | undefined;
 }
 
 interface FtAttributionRegistry {
@@ -47,6 +60,7 @@ const HOST_ATTR = 'data-ft-attribution-host';
 const SHADOW_MAP = new WeakMap<HTMLElement, ShadowRoot>();
 const UPDATE_CACHE_PREFIX = '__ft_attr_upd_v3_';
 const UPDATE_CHECK_TTL_MS = 10 * 60 * 1000;
+const PULSE_CHECK_INTERVAL_MS = 90 * 1000;
 
 function escHtml(raw: string): string {
   return String(raw).replace(/[&<>"]/g, (ch) => {
@@ -164,6 +178,7 @@ export function buildUnifiedAttributionMarkup(
   entries: readonly FtAttributionEntry[],
   isDark: boolean,
   latestVersions?: ReadonlyMap<string, string | null | undefined>,
+  pulseStats?: ReadonlyMap<string, FleetPulseStats | null | undefined> | FleetPulseStats | null,
 ): string {
   const sorted = [...entries].sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
   if (sorted.length === 0) return '';
@@ -181,6 +196,12 @@ export function buildUnifiedAttributionMarkup(
   const badgeBg = isDark ? 'rgba(251, 191, 36, 0.14)' : 'rgba(217, 119, 6, 0.12)';
   const badgeBorder = isDark ? 'rgba(251, 191, 36, 0.34)' : 'rgba(217, 119, 6, 0.32)';
   const badgeFg = isDark ? '#fde68a' : '#92400e';
+  const fleetBg = isDark ? 'rgba(14, 165, 233, 0.14)' : 'rgba(2, 132, 199, 0.10)';
+  const fleetBorder = isDark ? 'rgba(56, 189, 248, 0.34)' : 'rgba(2, 132, 199, 0.28)';
+  const fleetFg = isDark ? '#bae6fd' : '#0369a1';
+  const fleetWarnBg = isDark ? 'rgba(245, 158, 11, 0.16)' : 'rgba(217, 119, 6, 0.12)';
+  const fleetWarnBorder = isDark ? 'rgba(251, 191, 36, 0.42)' : 'rgba(217, 119, 6, 0.36)';
+  const fleetWarnFg = isDark ? '#fde68a' : '#b45309';
 
   const first = sorted[0]!;
   const last = sorted[sorted.length - 1]!;
@@ -207,6 +228,13 @@ export function buildUnifiedAttributionMarkup(
       const latestVerRaw = latestVersions?.get(entry.id) ?? null;
       const latestVer = latestVerRaw ? latestVerRaw.trim().replace(/^v/i, '') : '';
       const hasWaitingUpdate = Boolean(curVer && latestVer && compareAttributionSemver(latestVer, curVer) > 0);
+      const entryPulse =
+        pulseStats instanceof Map
+          ? pulseStats.get(entry.id) ?? null
+          : idx === 0 || entry.id === 'weather-fx'
+            ? pulseStats ?? null
+            : null;
+      const pulseBase = normalizePulseBaseUrl(entry.pulseUrl ?? DEFAULT_FLEET_PULSE_URL);
       const verHtml = curVer
         ? `<span class="ver" title="Installed ${escHtml(entry.name)} v${escHtml(curVer)}">v${escHtml(curVer)}</span>`
         : '';
@@ -214,6 +242,15 @@ export function buildUnifiedAttributionMarkup(
         ? `<a class="upd" href="${escHtml(entry.repoUrl)}/releases" target="_blank" rel="noopener noreferrer" ` +
           `title="Waiting update for ${escHtml(entry.name)}: v${escHtml(curVer)} to v${escHtml(latestVer)}">` +
           `<span class="upd-dot" aria-hidden="true"></span><span>Update v${escHtml(latestVer)}</span></a>`
+        : '';
+      const hasOutdated = Boolean(entryPulse && (entryPulse.sites.outOfDate > 0 || entryPulse.sessions.outOfDate > 0));
+      const fleetHtml = entryPulse
+        ? `<a class="fleet${hasOutdated ? ' fleet--warn' : ''}" href="${escHtml(pulseBase ? `${pulseBase}/graph.svg` : `${entry.repoUrl}#live-fleet-tracker`)}" target="_blank" rel="noopener noreferrer" ` +
+          `title="${escHtml(formatFleetSummary(entryPulse))} | Sites: ${entryPulse.sites.upToDate} up to date, ${entryPulse.sites.outOfDate} outdated | Sessions: ${entryPulse.sessions.upToDate} up to date, ${entryPulse.sessions.outOfDate} outdated (Latest v${escHtml(entryPulse.latestVersion)})">` +
+          `<span class="fleet-dot" aria-hidden="true"></span>` +
+          `<span>${entryPulse.sites.total} ${entryPulse.sites.total === 1 ? 'site' : 'sites'} &middot; ${entryPulse.sessions.total} live` +
+          `${hasOutdated ? ` &middot; ${entryPulse.sites.outOfDate} outdated` : ''}</span>` +
+          `</a>`
         : '';
 
       return (
@@ -226,6 +263,7 @@ export function buildUnifiedAttributionMarkup(
         `</a>` +
         verHtml +
         updHtml +
+        fleetHtml +
         `</span>`
       );
     })
@@ -330,6 +368,38 @@ export function buildUnifiedAttributionMarkup(
         border-radius: 9999px;
         background: currentColor;
         animation: ft-upd-pulse 1.8s ease-in-out infinite;
+      }
+      .fleet {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 1px 6px;
+        border-radius: 9999px;
+        border: 1px solid ${fleetBorder};
+        background: ${fleetBg};
+        color: ${fleetFg};
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 9.5px;
+        font-weight: 600;
+        line-height: 1.2;
+        text-decoration: none;
+      }
+      .fleet--warn {
+        border-color: ${fleetWarnBorder};
+        background: ${fleetWarnBg};
+        color: ${fleetWarnFg};
+      }
+      .fleet:hover {
+        filter: brightness(1.12);
+      }
+      .fleet-dot {
+        width: 5px;
+        height: 5px;
+        border-radius: 9999px;
+        background: #10b981;
+      }
+      .fleet--warn .fleet-dot {
+        background: #f59e0b;
       }
       @keyframes ft-upd-pulse {
         0%, 100% { opacity: 1; }
@@ -532,13 +602,53 @@ function getOrCreateRegistry(): FtAttributionRegistry {
 
     const activeEntries: FtAttributionEntry[] = [];
     const latestVersions = new Map<string, string | null | undefined>();
+    const pulseMap = new Map<string, FleetPulseStats | null | undefined>();
     let resolvedDark = false;
     for (const rec of entries.values()) {
       activeEntries.push(rec.entry);
       latestVersions.set(rec.entry.id, rec.latestVersion);
+      pulseMap.set(rec.entry.id, rec.pulseStats);
       if (rec.isDark) resolvedDark = true;
     }
-    reg.shadow.innerHTML = buildUnifiedAttributionMarkup(activeEntries, resolvedDark, latestVersions);
+    reg.shadow.innerHTML = buildUnifiedAttributionMarkup(activeEntries, resolvedDark, latestVersions, pulseMap);
+  };
+
+  const checkEntryPulse = (rec: RegistryRecord) => {
+    const e = rec.entry;
+    if (typeof window === 'undefined' || e.disablePulse || !e.pulseUrl || !e.currentVersion) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const now = Date.now();
+    if (rec.pulseChecking || (rec.pulseCheckedAt && now - rec.pulseCheckedAt < PULSE_CHECK_INTERVAL_MS)) return;
+
+    rec.pulseChecking = true;
+    rec.pulseCheckedAt = now;
+    void sendFleetCheckin({
+      pulseUrl: e.pulseUrl,
+      version: e.currentVersion,
+      source: 'browser',
+    })
+      .then((stats) => {
+        rec.pulseChecking = false;
+        if (!stats || !entries.has(e.id)) return;
+        const prev = rec.pulseStats;
+        const changed =
+          !prev ||
+          prev.sites.total !== stats.sites.total ||
+          prev.sites.upToDate !== stats.sites.upToDate ||
+          prev.sites.outOfDate !== stats.sites.outOfDate ||
+          prev.sessions.total !== stats.sessions.total ||
+          prev.sessions.upToDate !== stats.sessions.upToDate ||
+          prev.sessions.outOfDate !== stats.sessions.outOfDate ||
+          prev.latestVersion !== stats.latestVersion;
+        rec.pulseStats = stats;
+        if (!rec.latestVersion && stats.latestVersion) {
+          rec.latestVersion = stats.latestVersion;
+        }
+        if (changed) render();
+      })
+      .catch(() => {
+        rec.pulseChecking = false;
+      });
   };
 
   const checkEntryUpdate = (rec: RegistryRecord) => {
@@ -607,6 +717,7 @@ function getOrCreateRegistry(): FtAttributionRegistry {
     }
     for (const rec of entries.values()) {
       checkEntryUpdate(rec);
+      checkEntryPulse(rec);
     }
   };
 
@@ -653,6 +764,7 @@ function getOrCreateRegistry(): FtAttributionRegistry {
       }
       render();
       checkEntryUpdate(rec);
+      checkEntryPulse(rec);
       startWatchers();
 
       let cleaned = false;

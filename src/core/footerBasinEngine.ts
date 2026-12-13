@@ -371,6 +371,10 @@ export class FooterBasinEngine {
     return this.waterH;
   }
 
+  public getLeafProfile(): Float32Array {
+    return this.leafBins;
+  }
+
   private getModeTargetPx(mode: BasinMode): number {
     const target = this.getTargetDepthPx();
     switch (mode) {
@@ -1357,11 +1361,115 @@ export class FooterBasinEngine {
     const iY = mVec.iy;
     const gAngle = mVec.gAngle;
     const tempC = fahrenheitToCelsius(this.tempF);
-    const tiltBias = mVec.active ? Math.tan(Math.max(-1.25, Math.min(1.25, gAngle))) * BIN_W * 0.72 + iX * 3.8 : 0;
     const nBins = this.binsCount;
     const pxPerM = 70;
 
-    // 1. Snowpack weather-coupled Coulomb slip + 3-substep bulk momentum advection
+    // 1 & 2. Granular overdamped slip solver with angle-of-repose deadband + simultaneous 2-pass flux
+    // Prevents checkerboard vertical comb spikes and keeps settled piles from sloshing like water.
+    const stepGranularPiles = (
+      bins: Float32Array<ArrayBuffer>,
+      vel: Float32Array<ArrayBuffer>,
+      fric: ReturnType<typeof computeMaterialFriction>,
+      substeps: number,
+      reposeRatio: number,
+      slopeFactor: number,
+      pxPerM: number,
+      dampingBase: number,
+      dampingKinetic: number,
+      maxVelPxSec: number,
+      cflScale: number,
+      slopeCap: number,
+    ): void => {
+      const subDt = dt / substeps;
+      const maxU = Math.min(maxVelPxSec, (cflScale * BIN_W) / Math.max(0.002, subDt));
+      const damp = Math.exp(-subDt * (dampingBase + fric.muKinetic * dampingKinetic));
+      const normalG = Math.max(0, gY);
+      const holdLimitG = fric.muStatic * normalG + fric.cohesionAccelMs2 / 9.80665;
+      const tiltDriveX = mVec.active ? gX + iX * 1.1 : 0;
+      const faceFlux = new Float32Array(Math.max(0, nBins - 1));
+      vel[nBins - 1] = 0;
+
+      for (let step = 0; step < substeps; step++) {
+        // Pass 1: evaluate face velocities and raw conservative fluxes from pre-step heights
+        for (let i = 0; i < nBins - 1; i++) {
+          const hL = bins[i] ?? 0;
+          const hR = bins[i + 1] ?? 0;
+          if (0.5 * (hL + hR) <= 0.15) {
+            vel[i] = 0;
+            faceFlux[i] = 0;
+            continue;
+          }
+          const rawSlope = (hR - hL) / BIN_W;
+          const excessSlope =
+            Math.abs(rawSlope) > reposeRatio
+              ? Math.sign(rawSlope) * (Math.abs(rawSlope) - reposeRatio)
+              : 0;
+
+          if (!mVec.active && excessSlope === 0 && Math.abs(vel[i] ?? 0) < 6) {
+            vel[i] = 0;
+            faceFlux[i] = 0;
+            continue;
+          }
+
+          const slopeAccelG =
+            -Math.max(0.08, Math.abs(gY)) *
+            Math.max(-slopeCap, Math.min(slopeCap, excessSlope * slopeFactor));
+          const driveGx = tiltDriveX + slopeAccelG;
+          const curU = vel[i] ?? 0;
+          const netAccelMs2 = computeCoulombSlipAccelMs2(driveGx, gY, 0, fric, Math.sign(curU));
+
+          let nextU: number;
+          if (netAccelMs2 === 0 && Math.abs(curU) < 5) {
+            nextU = 0;
+          } else {
+            nextU = (curU + netAccelMs2 * pxPerM * subDt) * damp;
+            // Hard Coulomb stick-stop on sign reversal or sub-threshold idle creep
+            if (
+              (curU !== 0 && nextU * curU <= 0 && Math.abs(driveGx) <= holdLimitG) ||
+              (Math.abs(nextU) < 3.5 && Math.abs(driveGx) <= holdLimitG)
+            ) {
+              nextU = 0;
+            }
+          }
+          nextU = Math.max(-maxU, Math.min(maxU, nextU));
+          vel[i] = nextU;
+
+          if (Math.abs(nextU) < 1e-3) {
+            faceFlux[i] = 0;
+          } else {
+            const upwindH = nextU >= 0 ? hL : hR;
+            const limitInflow = nextU >= 0 ? Math.max(0, maxCapPx - hR) : Math.max(0, maxCapPx - hL);
+            const rawF = (upwindH * nextU * subDt) / BIN_W;
+            faceFlux[i] =
+              rawF >= 0
+                ? Math.min(rawF, hL * 0.42, limitInflow)
+                : -Math.min(-rawF, hR * 0.42, limitInflow);
+          }
+        }
+
+        // Clamp total outgoing flux per cell so simultaneous neighbors cannot over-drain a cell
+        for (let i = 0; i < nBins; i++) {
+          const curH = bins[i] ?? 0;
+          const outRight = i < nBins - 1 ? Math.max(0, faceFlux[i] ?? 0) : 0;
+          const outLeft = i > 0 ? Math.max(0, -(faceFlux[i - 1] ?? 0)) : 0;
+          const totalOut = outRight + outLeft;
+          const maxAllow = curH * 0.42;
+          if (totalOut > maxAllow && totalOut > 1e-5) {
+            const scale = maxAllow / totalOut;
+            if (i < nBins - 1 && (faceFlux[i] ?? 0) > 0) faceFlux[i] = (faceFlux[i] ?? 0) * scale;
+            if (i > 0 && (faceFlux[i - 1] ?? 0) < 0) faceFlux[i - 1] = (faceFlux[i - 1] ?? 0) * scale;
+          }
+        }
+
+        // Pass 2: simultaneous conservative height update
+        for (let i = 0; i < nBins; i++) {
+          const inLeft = i > 0 ? (faceFlux[i - 1] ?? 0) : 0;
+          const outRight = i < nBins - 1 ? (faceFlux[i] ?? 0) : 0;
+          bins[i] = Math.max(0, Math.min(maxCapPx, (bins[i] ?? 0) + inLeft - outRight));
+        }
+      }
+    };
+
     const snowFric = computeMaterialFriction({
       material: 'snow',
       tempC,
@@ -1371,93 +1479,29 @@ export class FooterBasinEngine {
       crustStrength: tempC < -1 && this.snowLwc > 0.01 ? 0.45 : 0.12,
       wetness: Math.min(1, this.snowLwc * 8),
     });
-    const snowSubDt = dt / 4;
-    const snowCflMax = (0.46 * BIN_W) / Math.max(0.002, snowSubDt);
-    const snowPxPerM = 135;
-    const snowReposeSlope = BIN_W * Math.max(0.28, snowFric.muStatic * 1.45 + Math.min(0.45, this.snowLwc * 1.2));
-    this.snowU[nBins - 1] = 0;
-    for (let step = 0; step < 4; step++) {
-      for (let i = 0; i < nBins - 1; i++) {
-        const hL = this.snowBins[i] ?? 0;
-        const hR = this.snowBins[i + 1] ?? 0;
-        const hFace = 0.5 * (hL + hR);
-        if (hFace <= 0.15) {
-          this.snowU[i] = 0;
-          continue;
-        }
-        const curU = this.snowU[i] ?? 0;
-        const slopeAccelG = -Math.max(0.08, Math.abs(gY)) * ((hR - hL) / BIN_W) * 0.42;
-        const driveGx = (mVec.active ? gX + iX * 1.15 : 0) + slopeAccelG;
-        const netAccelMs2 = computeCoulombSlipAccelMs2(driveGx, gY, 0, snowFric, Math.sign(curU));
-        if (netAccelMs2 === 0 && Math.abs(curU) < 4) {
-          this.snowU[i] = 0;
-        } else {
-          let nextU = (curU + netAccelMs2 * snowPxPerM * snowSubDt) * Math.exp(-snowSubDt * (2.0 + snowFric.muKinetic * 2.4));
-          if (curU !== 0 && nextU * curU < 0 && Math.abs(driveGx) <= snowFric.muStatic * Math.max(0, gY) + snowFric.cohesionAccelMs2 / 9.80665) {
-            nextU = 0;
-          }
-          this.snowU[i] = Math.max(-snowCflMax, Math.min(snowCflMax, nextU));
-        }
-      }
-      for (let i = 0; i < nBins - 1; i++) {
-        const u = this.snowU[i] ?? 0;
-        if (Math.abs(u) < 1e-3) continue;
-        const hL = this.snowBins[i] ?? 0;
-        const hR = this.snowBins[i + 1] ?? 0;
-        const rawFlux = ((u >= 0 ? hL : hR) * u * snowSubDt) / BIN_W;
-        const flux =
-          rawFlux > 0
-            ? Math.min(rawFlux, hL * 0.48, Math.max(0, maxCapPx - hR))
-            : -Math.min(-rawFlux, hR * 0.48, Math.max(0, maxCapPx - hL));
-        this.snowBins[i] = Math.max(0, hL - flux);
-        this.snowBins[i + 1] = Math.max(0, hR + flux);
-      }
-    }
+    const snowReposeRatio = Math.max(0.55, snowFric.muStatic * 1.45 + Math.min(0.45, this.snowLwc * 1.2));
+    const snowReposeSlope = BIN_W * snowReposeRatio;
+    const snowTiltExceedsStatic =
+      mVec.active && Math.abs(computeCoulombSlipAccelMs2(gX + iX * 1.1, gY, 0, snowFric, 0)) > 0.05;
+    const snowTiltBias = snowTiltExceedsStatic
+      ? Math.tan(Math.max(-1.1, Math.min(1.1, gAngle))) * BIN_W * 0.35 + iX * 1.8
+      : 0;
+    stepGranularPiles(this.snowBins, this.snowU, snowFric, 4, snowReposeRatio, 0.25, 96, 5.5, 9.0, 210, 0.44, 1.2);
 
-    // 2. Leaf pile weather-driven Coulomb bulk slip (dry leaves slide easily; wet leaves cling tightly)
     const leafFric = computeMaterialFriction({
       material: 'leaves',
       tempC,
       rhPct: this.humidityPct,
       wetness: this.humidityPct >= 80 ? 0.72 : 0.14,
     });
-    const leafSubDt = dt * 0.5;
-    const leafCflMax = (0.45 * BIN_W) / Math.max(0.003, leafSubDt);
-    this.leafU[nBins - 1] = 0;
-    for (let step = 0; step < 2; step++) {
-      for (let i = 0; i < nBins - 1; i++) {
-        const hL = this.leafBins[i] ?? 0;
-        const hR = this.leafBins[i + 1] ?? 0;
-        const hFace = 0.5 * (hL + hR);
-        if (hFace <= 0.15) {
-          this.leafU[i] = 0;
-          continue;
-        }
-        const curU = this.leafU[i] ?? 0;
-        const slopeAccelG = -Math.max(0.08, Math.abs(gY)) * ((hR - hL) / BIN_W) * 0.35;
-        const driveGx = (mVec.active ? gX + iX * 1.1 : 0) + slopeAccelG;
-        const netAccelMs2 = computeCoulombSlipAccelMs2(driveGx, gY, 0, leafFric, Math.sign(curU));
-        if (netAccelMs2 === 0 && Math.abs(curU) < 4) {
-          this.leafU[i] = 0;
-        } else {
-          const nextU = (curU + netAccelMs2 * pxPerM * leafSubDt) * Math.exp(-leafSubDt * 3.0);
-          this.leafU[i] = Math.max(-leafCflMax, Math.min(leafCflMax, nextU));
-        }
-      }
-      for (let i = 0; i < nBins - 1; i++) {
-        const u = this.leafU[i] ?? 0;
-        if (Math.abs(u) < 1e-3) continue;
-        const hL = this.leafBins[i] ?? 0;
-        const hR = this.leafBins[i + 1] ?? 0;
-        const rawFlux = ((u >= 0 ? hL : hR) * u * leafSubDt) / BIN_W;
-        const flux =
-          rawFlux > 0
-            ? Math.min(rawFlux, hL * 0.45, Math.max(0, maxCapPx - hR))
-            : -Math.min(-rawFlux, hR * 0.45, Math.max(0, maxCapPx - hL));
-        this.leafBins[i] = Math.max(0, hL - flux);
-        this.leafBins[i + 1] = Math.max(0, hR + flux);
-      }
-    }
+    const leafReposeRatio = Math.max(0.65, leafFric.muStatic * 1.65);
+    const leafReposeSlope = BIN_W * leafReposeRatio;
+    const leafTiltExceedsStatic =
+      mVec.active && Math.abs(computeCoulombSlipAccelMs2(gX + iX * 1.1, gY, 0, leafFric, 0)) > 0.05;
+    const leafTiltBias = leafTiltExceedsStatic
+      ? Math.tan(Math.max(-1.1, Math.min(1.1, gAngle))) * BIN_W * 0.28 + iX * 1.4
+      : 0;
+    stepGranularPiles(this.leafBins, this.leafU, leafFric, 2, leafReposeRatio, 0.2, 42, 9.5, 12.0, 115, 0.42, 0.9);
 
     // Break loose settled individual leaves when tilt exceeds weather leaf grip
     if (mVec.active && this.leaves.length > 0) {
@@ -1758,28 +1802,38 @@ export class FooterBasinEngine {
         this.snowLwc = 0;
       }
 
-      // Multi-pass tilted angle-of-repose relaxation prevents sharp single-bin spikes between controls
-      for (let pass = 0; pass < 3; pass++) {
-        for (let i = 0; i < this.binsCount - 1; i++) {
-          const a = this.snowBins[i] ?? 0;
-          const b = this.snowBins[i + 1] ?? 0;
-          if (a <= 0 && b <= 0) continue;
-          const diff = a - b + tiltBias;
-          const maxSlope = snowReposeSlope;
-          if (Math.abs(diff) > maxSlope) {
-            const excess = (Math.abs(diff) - maxSlope) * 0.42;
-            if (diff > 0) {
-              const mv = Math.min(excess, a * 0.48, Math.max(0, maxCapPx - b));
-              this.snowBins[i] = Math.max(0, a - mv);
-              this.snowBins[i + 1] = Math.min(maxCapPx, b + mv);
-            } else {
-              const mv = Math.min(excess, b * 0.48, Math.max(0, maxCapPx - a));
-              this.snowBins[i + 1] = Math.max(0, b - mv);
-              this.snowBins[i] = Math.min(maxCapPx, a + mv);
+      // Simultaneous multi-pass angle-of-repose relaxation prevents sharp single-bin spikes
+      // on both snow and leaf mounds without bypassing static Coulomb friction under gentle tilt.
+      const relaxRepose = (bins: Float32Array<ArrayBuffer>, maxSlope: number, bias: number): void => {
+        const pairMove = new Float32Array(Math.max(0, this.binsCount - 1));
+        for (let pass = 0; pass < 3; pass++) {
+          for (let i = 0; i < this.binsCount - 1; i++) {
+            const a = bins[i] ?? 0;
+            const b = bins[i + 1] ?? 0;
+            if (a <= 0 && b <= 0) {
+              pairMove[i] = 0;
+              continue;
             }
+            const diff = a - b + bias;
+            if (Math.abs(diff) <= maxSlope) {
+              pairMove[i] = 0;
+              continue;
+            }
+            const excess = (Math.abs(diff) - maxSlope) * 0.36;
+            pairMove[i] =
+              diff > 0
+                ? Math.min(excess, a * 0.35, Math.max(0, maxCapPx - b))
+                : -Math.min(excess, b * 0.35, Math.max(0, maxCapPx - a));
+          }
+          for (let i = 0; i < this.binsCount; i++) {
+            const leftIn = i > 0 ? (pairMove[i - 1] ?? 0) : 0;
+            const rightOut = i < this.binsCount - 1 ? (pairMove[i] ?? 0) : 0;
+            bins[i] = Math.max(0, Math.min(maxCapPx, (bins[i] ?? 0) + leftIn - rightOut));
           }
         }
-      }
+      };
+      relaxRepose(this.snowBins, snowReposeSlope, snowTiltBias);
+      relaxRepose(this.leafBins, leafReposeSlope, leafTiltBias);
     }
 
     for (let i = this.leaves.length - 1; i >= 0; i--) {

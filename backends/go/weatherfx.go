@@ -117,6 +117,8 @@ type Config struct {
 	GitHubToken      string
 	WebhookSecret    string
 	NotifyWebhookURL string
+	PulseURL         string
+	SiteHost         string
 	PolicyFilePath   string
 	FailureThreshold int
 	HTTPClient       *http.Client
@@ -137,6 +139,9 @@ type Manager struct {
 	githubToken      string
 	webhookSecret    string
 	notifyWebhookURL string
+	pulseURL         string
+	siteHost         string
+	lastPulseAt      int64
 	policyFilePath   string
 	failureThreshold int
 	etags            map[string]string
@@ -254,6 +259,25 @@ func NewManager(cfg Config) (*Manager, error) {
 	if notifyURL == "" {
 		notifyURL = strings.TrimSpace(os.Getenv("WEATHER_FX_NOTIFY_WEBHOOK"))
 	}
+	pulseURL := strings.TrimSpace(cfg.PulseURL)
+	if pulseURL == "" {
+		pulseURL = strings.TrimSpace(os.Getenv("WEATHER_FX_PULSE_URL"))
+	}
+	if pulseURL == "" && !strings.Contains(apiBase, "127.0.0.1") && !strings.Contains(apiBase, "localhost") {
+		pulseURL = "https://weather-fx-pulse.falcontechnix.com/api/checkin"
+	}
+	if strings.EqualFold(pulseURL, "off") || strings.EqualFold(pulseURL, "none") {
+		pulseURL = ""
+	}
+	siteHost := strings.TrimSpace(cfg.SiteHost)
+	if siteHost == "" {
+		siteHost = strings.TrimSpace(os.Getenv("WEATHER_FX_SITE_HOST"))
+	}
+	if siteHost == "" {
+		if hn, err := os.Hostname(); err == nil {
+			siteHost = strings.TrimSpace(hn)
+		}
+	}
 	policyFile := strings.TrimSpace(cfg.PolicyFilePath)
 	if policyFile == "" {
 		policyFile = strings.TrimSpace(os.Getenv("WEATHER_FX_POLICY_FILE"))
@@ -284,6 +308,8 @@ func NewManager(cfg Config) (*Manager, error) {
 		githubToken:      token,
 		webhookSecret:    secret,
 		notifyWebhookURL: notifyURL,
+		pulseURL:         pulseURL,
+		siteHost:         siteHost,
 		policyFilePath:   policyFile,
 		failureThreshold: failThresh,
 		etags:            make(map[string]string),
@@ -799,6 +825,46 @@ func (m *Manager) sendNotification(event, reason, version, sha string, policy Po
 	}()
 }
 
+func (m *Manager) sendPulseCheckin(version, sha string, force bool) {
+	if m.pulseURL == "" || strings.TrimSpace(version) == "" || strings.TrimSpace(m.siteHost) == "" {
+		return
+	}
+	now := time.Now().Unix()
+	m.mu.Lock()
+	if !force && now-m.lastPulseAt < 600 {
+		m.mu.Unlock()
+		return
+	}
+	m.lastPulseAt = now
+	target := m.pulseURL
+	site := m.siteHost
+	m.mu.Unlock()
+
+	payload := map[string]any{
+		"site":      site,
+		"version":   strings.TrimPrefix(strings.TrimSpace(version), "v"),
+		"commitSha": sha,
+		"source":    "go",
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+		if reqErr != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, doErr := m.httpClient.Do(req)
+		if doErr == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+}
+
 func extractHolidaysTarGz(tarGzBytes []byte, destHolidaysDir string) error {
 	gzr, err := gzip.NewReader(bytes.NewReader(tarGzBytes))
 	if err != nil {
@@ -960,6 +1026,7 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 			m.state.LastTrigger = trigger
 			_ = m.saveStateLocked()
 			m.mu.Unlock()
+			m.sendPulseCheckin(activeVer, activeSHA, false)
 			return map[string]any{
 				"ok":        true,
 				"applied":   false,
@@ -1031,6 +1098,7 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 		if decision.ShouldNotify && decision.HasUpdate {
 			m.sendNotification("update_available", decision.Reason, manifest.Version, manifest.CommitSHA, policy)
 		}
+		m.sendPulseCheckin(activeVer, activeSHA, false)
 		return map[string]any{
 			"ok":             true,
 			"applied":        false,
@@ -1144,6 +1212,7 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 
 	m.pruneReleases(shaKey, prevKeep, 5)
 	m.sendNotification("updated", "activated "+shaKey[:min(7, len(shaKey))], manifest.Version, shaKey, policy)
+	m.sendPulseCheckin(manifest.Version, shaKey, true)
 	return map[string]any{
 		"ok":             true,
 		"applied":        true,

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { detectAttributionDarkMode, registerFtAttribution } from './attributionRegistry';
+import { DEFAULT_FLEET_PULSE_URL } from './fleetPulse';
 
 export const WFX_BRAND_NAME = 'Weather-FX';
-export const WFX_VERSION = '1.15.0';
+export const WFX_VERSION = '1.16.0';
 export const WFX_BRAND_ADDENDUM = 'by Falcon Technix';
 export const WFX_BRAND_FULL = 'Weather-FX by Falcon Technix';
 export const WFX_BRAND_URL = 'https://falcontechnix.com/#weather-fx';
@@ -173,6 +174,8 @@ export function verifyCommercialLicenseKey(
 export interface WeatherFxAttributionOptions {
   commercialLicenseKey?: string | undefined;
   isDark?: boolean | undefined;
+  pulseUrl?: string | undefined;
+  disablePulse?: boolean | undefined;
 }
 
 export interface AttributionHandle {
@@ -211,6 +214,8 @@ export function registerWeatherFxAttribution(
       currentVersion: WFX_VERSION,
       latestVersionUrl: 'https://raw.githubusercontent.com/sworrl/weather-fx/main/package.json',
       runtimeManifestUrl: '/weather-fx-runtime/manifest.json',
+      pulseUrl: options.pulseUrl ?? DEFAULT_FLEET_PULSE_URL,
+      disablePulse: options.disablePulse,
       getIconSvg: (iconTheme) => getBrandIconSvg('sm', { theme: iconTheme }),
     },
     dark,

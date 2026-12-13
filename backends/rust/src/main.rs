@@ -36,6 +36,8 @@ async fn main() {
             github_token: std::env::var("WEATHER_FX_GITHUB_TOKEN").ok(),
             webhook_secret: std::env::var("WEATHER_FX_WEBHOOK_SECRET").ok(),
             notify_webhook_url: std::env::var("WEATHER_FX_NOTIFY_WEBHOOK").ok(),
+            pulse_url: std::env::var("WEATHER_FX_PULSE_URL").ok(),
+            site_host: std::env::var("WEATHER_FX_SITE_HOST").ok(),
             policy_file_path,
             failure_threshold: None,
             default_policy,

@@ -1,5 +1,7 @@
 # Weather-FX by Falcon Technix (`@falcontechnix/weather-fx`)
 
+[![Weather-FX Live Fleet](https://weather-fx-pulse.falcontechnix.com/badge.svg)](https://weather-fx-pulse.falcontechnix.com/graph.svg)
+
 Standalone client-side weather physics, coastal humidity condensation, inverse FFT spectral turbulence, and WebGL optics engine with optional React bindings, reusable Go and Rust runtime updaters, and an interactive deployment CLI. One stylesheet (`@falcontechnix/weather-fx/styles.css`) handles procedural frost borders, glass humidity sheen, thermal sensor overlays, the studio switcher, and the interactive footer basin.
 
 **Interactive Demo:** [demo/](demo/) | **Product Home:** <https://falcontechnix.com/#weather-fx>
@@ -188,6 +190,20 @@ All math, spectral synthesis, ephemeris, physics, holiday calculators, brand ico
 - `getBrandIconSvg`, `verifyCommercialLicenseKey`, `WFX_BRAND_FULL`
 - `fetchLiveWeather`, `fetchNoaaKpIndex`, `fetchNwsAlerts`
 - `getSeason`, `getTimeSlot`, `brandGradient`, `tintGradientForHour`
+
+## Live Fleet Tracker
+
+The attribution pill (`AttributionFooter`) reports active site hosts and open browser sessions to `https://weather-fx-pulse.falcontechnix.com` and displays live counts alongside up-to-date vs outdated status. Loopback/local hosts are ignored so dev builds never skew counts.
+
+![Weather-FX Live Fleet Tracker](https://weather-fx-pulse.falcontechnix.com/graph.svg?theme=dark&hours=24)
+
+Embed on any website or README:
+
+```html
+<img src="https://weather-fx-pulse.falcontechnix.com/graph.svg?theme=dark&hours=24" alt="Weather-FX Live Fleet Tracker" />
+```
+
+Query JSON counts directly from `https://weather-fx-pulse.falcontechnix.com/api/stats` (`sites: { total, upToDate, outOfDate }`, `sessions: { total, upToDate, outOfDate }`, `versions`, and `history`).
 
 ## URL Query Preview Parameters
 

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "weather-fx-pulse",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-13",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "weather-fx-pulse",
+      "database_id": "0e1b8d92-627b-4226-bcc9-9d2cc93a4435"
+    }
+  ],
+  "routes": [
+    {
+      "pattern": "weather-fx-pulse.falcontechnix.com",
+      "custom_domain": true
+    }
+  ]
+}

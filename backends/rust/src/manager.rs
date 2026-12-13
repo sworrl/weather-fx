@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
@@ -75,6 +76,8 @@ pub struct ManagerConfig {
     pub github_token: Option<String>,
     pub webhook_secret: Option<String>,
     pub notify_webhook_url: Option<String>,
+    pub pulse_url: Option<String>,
+    pub site_host: Option<String>,
     pub policy_file_path: Option<PathBuf>,
     pub failure_threshold: Option<usize>,
     pub default_policy: Option<Policy>,
@@ -89,6 +92,8 @@ impl Default for ManagerConfig {
             github_token: None,
             webhook_secret: None,
             notify_webhook_url: None,
+            pulse_url: None,
+            site_host: None,
             policy_file_path: None,
             failure_threshold: None,
             default_policy: None,
@@ -130,6 +135,9 @@ pub struct WeatherFxManager {
     github_token: String,
     webhook_secret: String,
     notify_webhook_url: String,
+    pulse_url: String,
+    site_host: String,
+    last_pulse_at: Arc<AtomicI64>,
     policy_file_path: Option<PathBuf>,
     failure_threshold: usize,
     etags: Arc<Mutex<HashMap<String, String>>>,
@@ -318,6 +326,31 @@ impl WeatherFxManager {
             .trim()
             .to_string();
 
+        let raw_pulse = cfg
+            .pulse_url
+            .or_else(|| std::env::var("WEATHER_FX_PULSE_URL").ok())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let pulse_url = if raw_pulse.eq_ignore_ascii_case("off") || raw_pulse.eq_ignore_ascii_case("none") {
+            String::new()
+        } else if !raw_pulse.is_empty() {
+            raw_pulse
+        } else if api_base.contains("127.0.0.1") || api_base.contains("localhost") {
+            String::new()
+        } else {
+            "https://weather-fx-pulse.falcontechnix.com/api/checkin".to_string()
+        };
+
+        let site_host = cfg
+            .site_host
+            .or_else(|| std::env::var("WEATHER_FX_SITE_HOST").ok())
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .or_else(|| std::env::var("COMPUTERNAME").ok())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
         let policy_file_path = cfg.policy_file_path.or_else(|| {
             std::env::var("WEATHER_FX_POLICY_FILE")
                 .ok()
@@ -371,6 +404,9 @@ impl WeatherFxManager {
             github_token,
             webhook_secret,
             notify_webhook_url,
+            pulse_url,
+            site_host,
+            last_pulse_at: Arc::new(AtomicI64::new(0)),
             policy_file_path,
             failure_threshold,
             etags: Arc::new(Mutex::new(HashMap::new())),
@@ -681,6 +717,29 @@ impl WeatherFxManager {
         });
     }
 
+    fn send_pulse_checkin(&self, version: &str, sha: &str, force: bool) {
+        if self.pulse_url.is_empty() || version.trim().is_empty() || self.site_host.trim().is_empty() {
+            return;
+        }
+        let now = Utc::now().timestamp();
+        let prev = self.last_pulse_at.load(Ordering::Relaxed);
+        if !force && now - prev < 600 {
+            return;
+        }
+        self.last_pulse_at.store(now, Ordering::Relaxed);
+        let payload = serde_json::json!({
+            "site": self.site_host,
+            "version": version.trim().trim_start_matches('v'),
+            "commitSha": sha,
+            "source": "rust",
+        });
+        let target = self.pulse_url.clone();
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            let _ = client.post(target).json(&payload).send().await;
+        });
+    }
+
     pub async fn check_or_apply(
         &self,
         trigger: &str,
@@ -727,6 +786,8 @@ impl WeatherFxManager {
                 st.last_reason = "not modified (ETag 304)".to_string();
                 st.last_trigger = trigger.to_string();
                 let _ = self.save_state(&mut st);
+                drop(st);
+                self.send_pulse_checkin(&active_ver, &active_sha, false);
                 return Ok(serde_json::json!({
                     "ok": true,
                     "applied": false,
@@ -817,6 +878,7 @@ impl WeatherFxManager {
                     &policy,
                 );
             }
+            self.send_pulse_checkin(&active_ver, &active_sha, false);
             return Ok(serde_json::json!({
                 "ok": true,
                 "applied": false,
@@ -955,6 +1017,7 @@ impl WeatherFxManager {
             &sha_key,
             &policy,
         );
+        self.send_pulse_checkin(&manifest.version, &sha_key, true);
         Ok(serde_json::json!({
             "ok": true,
             "applied": true,

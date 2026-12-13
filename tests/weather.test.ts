@@ -8,6 +8,13 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import {
+  compareSemver as comparePulseSemver,
+  isLoopbackHost,
+  renderFleetBadgeSvg,
+  renderFleetGraphSvg,
+  sanitizeSiteKey,
+} from '../workers/pulse/src/index.ts';
+import {
   WEATHER_CATALOG,
   isValidWeatherCondition,
   getTierLabel,
@@ -2884,5 +2891,181 @@ describe('v1.15.0 extreme terrestrial weather, optics, WebGPU caps, carving, and
     assert.equal(carved, true);
     const minDepth = Math.min(...profile);
     assert.ok(minDepth < 24);
+  });
+});
+
+describe('v1.16.0 granular leaf/snow stability and fleet pulse tracker', () => {
+  it('keeps dry autumn leaf mounds free of checkerboard spikes and preserves mass on flat basins', () => {
+    const basin = new FooterBasinEngine();
+    basin.resize(720, 240);
+    basin.setFillLevel('mid');
+    basin.setWeather(true, 'wind', 2, 'autumn', 6, 54, 48);
+    basin.seedInitialFill('leaves', 2);
+
+    const leaves = basin.getLeafProfile();
+    const initialMass = Array.from(leaves).reduce((a, b) => a + b, 0);
+    assert.ok(initialMass > 50, 'expected seeded leaf mass');
+
+    for (let f = 0; f < 180; f++) {
+      basin.step(0.016);
+    }
+
+    const afterLeaves = basin.getLeafProfile();
+    const afterMass = Array.from(afterLeaves).reduce((a, b) => a + b, 0);
+    assert.ok(
+      afterMass >= initialMass * 0.97 && afterMass <= initialMass * 1.12,
+      `leaf mound mass drifted unexpectedly: before=${initialMass.toFixed(1)}, after=${afterMass.toFixed(1)}`,
+    );
+
+    let maxAdjDelta = 0;
+    let maxLeafDepth = 0;
+    for (let i = 0; i < afterLeaves.length; i++) {
+      const cur = afterLeaves[i] ?? 0;
+      if (cur > maxLeafDepth) maxLeafDepth = cur;
+      if (i + 1 < afterLeaves.length) {
+        maxAdjDelta = Math.max(maxAdjDelta, Math.abs((afterLeaves[i + 1] ?? 0) - cur));
+      }
+    }
+    assert.ok(maxAdjDelta < 14, `expected smooth leaf mounds without comb spikes, got maxAdjDelta=${maxAdjDelta.toFixed(2)}`);
+    assert.ok(maxLeafDepth < 140, `expected bounded leaf depth, got ${maxLeafDepth.toFixed(1)}`);
+
+    const vel = (basin as unknown as { leafU: Float32Array }).leafU;
+    const maxVel = Math.max(...Array.from(vel, (v) => Math.abs(v)));
+    assert.equal(maxVel, 0, `expected settled leaf velocities to stick at 0, got maxVel=${maxVel}`);
+  });
+
+  it('holds granular snow still under gentle 12-deg phone tilt and arrests cleanly when leveled', () => {
+    const basin = new FooterBasinEngine();
+    basin.resize(600, 320);
+    basin.setFillLevel('mid');
+    basin.setWeather(true, 'snow', 3, 'winter', 4, 18, 52);
+    basin.seedInitialFill('snow', 2);
+
+    const initialArr = Array.from(basin.getSnowProfile());
+    const half = Math.floor(initialArr.length / 2);
+    const initialRight = initialArr.slice(half).reduce((a, b) => a + b, 0);
+
+    const gentleRad = (12 * Math.PI) / 180;
+    basin.setDeviceMotion({
+      active: true,
+      mobile: true,
+      permission: 'granted',
+      tiltX: Math.sin(gentleRad),
+      tiltY: Math.cos(gentleRad),
+      gravityX: Math.sin(gentleRad),
+      gravityY: Math.cos(gentleRad),
+      gravityZ: 0,
+      joltX: 0,
+      joltY: 0,
+      shakeG: 0,
+    });
+    for (let t = 0; t < 40; t++) {
+      basin.step(0.025);
+    }
+    const gentleRight = Array.from(basin.getSnowProfile().slice(half)).reduce((a, b) => a + b, 0);
+    assert.ok(
+      Math.abs(gentleRight - initialRight) / Math.max(1, initialRight) < 0.02,
+      `expected 12-deg gentle tilt to respect Coulomb grip without water-like flow (before=${initialRight.toFixed(1)}, after=${gentleRight.toFixed(1)})`,
+    );
+
+    const steepRad = (50 * Math.PI) / 180;
+    basin.setDeviceMotion({
+      active: true,
+      mobile: true,
+      permission: 'granted',
+      tiltX: Math.sin(steepRad),
+      tiltY: Math.cos(steepRad),
+      gravityX: Math.sin(steepRad),
+      gravityY: Math.cos(steepRad),
+      gravityZ: 0,
+      joltX: 0,
+      joltY: 0,
+      shakeG: 0,
+    });
+    for (let t = 0; t < 25; t++) basin.step(0.03);
+
+    // Level phone back to 0 deg and verify granular snow stops without sloshing back and forth
+    basin.setDeviceMotion({
+      active: true,
+      mobile: true,
+      permission: 'granted',
+      tiltX: 0,
+      tiltY: 1,
+      gravityX: 0,
+      gravityY: 1,
+      gravityZ: 0,
+      joltX: 0,
+      joltY: 0,
+      shakeG: 0,
+    });
+    for (let t = 0; t < 15; t++) basin.step(0.02);
+    const snowU = (basin as unknown as { snowU: Float32Array }).snowU;
+    const residualU = Math.max(...Array.from(snowU, (v) => Math.abs(v)));
+    assert.ok(residualU < 1.0, `expected leveled snow velocity to arrest cleanly, got max|u|=${residualU.toFixed(2)}`);
+  });
+
+  it('renders live fleet count & outdated status in attribution pill and validates pulse Worker SVG helpers', () => {
+    const entries = [
+      {
+        id: 'weather-fx',
+        order: 10,
+        name: 'Weather-FX',
+        brandUrl: 'https://falcontechnix.com/#weather-fx',
+        repoUrl: 'https://github.com/sworrl/weather-fx',
+        licenseLabel: 'AGPL-3.0',
+        accentDark: '#38bdf8',
+        accentLight: '#0369a1',
+        borderDark: 'rgba(56, 189, 248, 0.24)',
+        borderLight: 'rgba(2, 132, 199, 0.22)',
+        currentVersion: '1.16.0',
+        getIconSvg: (t: 'dark' | 'light') => getBrandIconSvg('sm', { theme: t }),
+      },
+    ];
+
+    const plainMarkup = buildUnifiedAttributionMarkup(entries, true);
+    assert.equal(plainMarkup.includes('class="fleet'), false);
+
+    const pulseMarkup = buildUnifiedAttributionMarkup(entries, true, undefined, {
+      latestVersion: '1.16.0',
+      updatedAt: 1797180000,
+      sites: { total: 4, upToDate: 3, outOfDate: 1 },
+      sessions: { total: 19, upToDate: 16, outOfDate: 3 },
+    });
+    assert.ok(pulseMarkup.includes('4 sites &middot; 19 live &middot; 1 outdated'));
+    assert.ok(pulseMarkup.includes('fleet--warn'));
+    assert.ok(pulseMarkup.includes('Sites: 3 up to date, 1 outdated'));
+
+    assert.equal(comparePulseSemver('1.16.0', '1.15.0'), 1);
+    assert.equal(comparePulseSemver('1.15.0', '1.16.0'), -1);
+    assert.equal(sanitizeSiteKey('https://New.JordanBanana.com:8443/path'), 'new.jordanbanana.com');
+    assert.equal(isLoopbackHost('localhost'), true);
+    assert.equal(isLoopbackHost('127.0.0.1'), true);
+    assert.equal(isLoopbackHost('falcontechnix.com'), false);
+
+    const sampleStats = {
+      latestVersion: '1.16.0',
+      updatedAt: 1797180000,
+      sites: { total: 3, upToDate: 2, outOfDate: 1 },
+      sessions: { total: 12, upToDate: 9, outOfDate: 3 },
+      versions: [
+        { version: '1.16.0', sites: 2, sessions: 9, upToDate: true },
+        { version: '1.15.0', sites: 1, sessions: 3, upToDate: false },
+      ],
+      history: [
+        { ts: 1797179100, sitesTotal: 2, sitesUpToDate: 1, sitesOutOfDate: 1, sessionsTotal: 8, sessionsUpToDate: 5, sessionsOutOfDate: 3 },
+        { ts: 1797180000, sitesTotal: 3, sitesUpToDate: 2, sitesOutOfDate: 1, sessionsTotal: 12, sessionsUpToDate: 9, sessionsOutOfDate: 3 },
+      ],
+    };
+
+    const badgeSvg = renderFleetBadgeSvg(sampleStats);
+    assert.ok(badgeSvg.includes('<svg'));
+    assert.ok(badgeSvg.includes('3 sites | 12 live | 2 ok / 1 old'));
+
+    const graphSvg = renderFleetGraphSvg(sampleStats, { theme: 'dark', hours: 24 });
+    assert.ok(graphSvg.includes('<svg'));
+    assert.ok(graphSvg.includes('Weather-FX Live Fleet Tracker'));
+    assert.ok(graphSvg.includes('Sites Up to Date'));
+    assert.ok(graphSvg.includes('Sites Out of Date'));
+    assert.ok(graphSvg.includes('v1.16.0: 2 sites / 9 live (current)'));
   });
 });

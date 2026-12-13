@@ -24,3 +24,4 @@ export * from './holidayRenderer';
 export * from './wordartContour';
 export * from './webgpuAtmosphere';
 export * from './weatherAudio';
+export * from './fleetPulse';
