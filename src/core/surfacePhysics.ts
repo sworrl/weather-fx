@@ -2727,6 +2727,59 @@ export class SurfacePhysicsEngine {
     this.pointer.y = y;
     this.pointer.active = true;
     this.pointer.lastMoveAt = now;
+
+    if (this.pointer.speed > 60 && this.colliders.length > 0) {
+      this.carveSnowAtPointer(x, y, this.pointer.vx);
+    }
+  }
+
+  private carveSnowAtPointer(x: number, y: number, vx: number): void {
+    const dir = vx >= 0 ? 1 : -1;
+    for (let c = 0; c < this.colliders.length; c++) {
+      const col = this.colliders[c]!;
+      if (col.kind === 'header' || x < col.left - 8 || x > col.right + 8) continue;
+      if (y < col.top - 26 || y > col.bottom + 8) continue;
+      const bins = col.state.snowBins;
+      const bw = Math.max(1, col.state.binWidth);
+      const centerBin = Math.floor((x - col.left) / bw);
+      if (centerBin < 0 || centerBin >= bins.length) continue;
+      const topY = colliderTopYAt(col, x - col.left) ?? col.top;
+      const depthAtPtr = bins[centerBin] ?? 0;
+      if (depthAtPtr < 1.2 || y < topY - depthAtPtr - 14 || y > topY + 14) continue;
+
+      let carved = 0;
+      for (let k = -2; k <= 2; k++) {
+        const idx = centerBin + k;
+        if (idx < 0 || idx >= bins.length) continue;
+        const cur = bins[idx] ?? 0;
+        if (cur < 0.8) continue;
+        const cut = cur * (0.28 - Math.abs(k) * 0.06);
+        bins[idx] = Math.max(0, cur - cut);
+        const pushIdx = idx + dir * 2;
+        if (pushIdx >= 0 && pushIdx < bins.length) {
+          bins[pushIdx] = Math.min(18, (bins[pushIdx] ?? 0) + cut * 0.6);
+        }
+        carved += cut;
+      }
+      if (carved > 0.45 && this.sloughChunks.length < 88) {
+        this.sloughChunks.push({
+          x,
+          y: topY - 2,
+          vx: vx * 0.25 + (Math.random() - 0.5) * 35,
+          vy: -42 - Math.random() * 28,
+          width: 5.5,
+          height: 3.5,
+          rot: (Math.random() - 0.5) * 0.5,
+          rotSpeed: dir * 3.5,
+          densityKgM3: col.state.snowDensityKgM3 ?? 110,
+          lwc: col.state.lwc ?? 0,
+          alpha: 0.9,
+          mode: 'slab_fracture',
+          sourceEl: col.el,
+        });
+      }
+      break;
+    }
   }
 
   public onPointerLeave(): void {

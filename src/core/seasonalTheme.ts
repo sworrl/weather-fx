@@ -72,17 +72,23 @@ export function conditionToKind(c: WeatherCondition): WeatherKind {
   switch (c) {
     case 'rain':
     case 'freezing_rain':
+    case 'hurricane':
       return 'rain';
     case 'snow':
+    case 'blizzard':
     case 'sleet':
     case 'frost':
       return 'snow';
     case 'storm':
     case 'hail':
+    case 'tornado':
       return 'storm';
     case 'fog':
     case 'freezing_fog':
     case 'haze':
+    case 'sandstorm':
+    case 'wildfire':
+    case 'volcanic_ash':
       return 'fog';
     case 'cloudy':
       return 'cloudy';
@@ -126,6 +132,12 @@ export function brandGradient(
   if (event?.id === 'halloween') return { a: '#f97316', b: '#7e22ce', accent: '#fbbf24' };
 
   if (wx === 'storm' || wx === 'hail') return { a: '#64748b', b: '#334155', accent: '#facc15' };
+  if (wx === 'tornado') return { a: '#4d7c0f', b: '#1e293b', accent: '#bef264' };
+  if (wx === 'hurricane') return { a: '#334155', b: '#0f172a', accent: '#38bdf8' };
+  if (wx === 'blizzard') return { a: '#e0f2fe', b: '#1e40af', accent: '#ffffff' };
+  if (wx === 'sandstorm') return { a: '#d97706', b: '#78350f', accent: '#fcd34d' };
+  if (wx === 'wildfire') return { a: '#ea580c', b: '#7f1d1d', accent: '#fde047' };
+  if (wx === 'volcanic_ash') return { a: '#64748b', b: '#1e293b', accent: '#f97316' };
   if (wx === 'freezing_rain' || wx === 'sleet' || wx === 'freezing_fog') {
     return { a: '#bae6fd', b: '#0284c7', accent: '#e0f2fe' };
   }

@@ -21,11 +21,17 @@ export type WeatherCondition =
   | 'freezing_rain'
   | 'sleet'
   | 'snow'
+  | 'blizzard'
   | 'storm'
   | 'hail'
+  | 'tornado'
+  | 'hurricane'
   | 'wind'
+  | 'sandstorm'
   | 'heat'
-  | 'haze';
+  | 'haze'
+  | 'wildfire'
+  | 'volcanic_ash';
 
 export interface ConditionMeta {
   id: WeatherCondition;
@@ -89,25 +95,49 @@ export const WEATHER_CATALOG: readonly ConditionMeta[] = [
     id: 'snow',
     shortLabel: 'Snow',
     label: 'Snow',
-    tiers: ['Flurries', 'Steady Snow', 'Heavy Lake-Effect', 'Blizzard'],
+    tiers: ['Flurries', 'Steady Snow', 'Heavy Lake-Effect', 'Heavy Powder'],
+  },
+  {
+    id: 'blizzard',
+    shortLabel: 'Blizzard',
+    label: 'Severe Blizzard',
+    tiers: ['Snow Squall', 'Ground Blizzard', 'Whiteout', 'Historic Nor-Easter'],
   },
   {
     id: 'storm',
     shortLabel: 'Storm',
     label: 'Thunderstorm',
-    tiers: ['Isolated Cell', 'Thunderstorm', 'Squall Line', 'Severe Storm'],
+    tiers: ['Isolated Cell', 'Thunderstorm', 'Squall Line', 'Supercell'],
   },
   {
     id: 'hail',
     shortLabel: 'Hail',
     label: 'Hail Squall',
-    tiers: ['Pea Hail', 'Marble Hail', 'Quarter Hail', 'Severe Hail'],
+    tiers: ['Pea Hail', 'Marble Hail', 'Quarter Hail', 'Giant Hail'],
+  },
+  {
+    id: 'tornado',
+    shortLabel: 'Tornado',
+    label: 'Supercell Tornado',
+    tiers: ['Funnel Cloud', 'EF1 Vortex', 'EF3 Wedge', 'EF5 Violent'],
+  },
+  {
+    id: 'hurricane',
+    shortLabel: 'Hurricane',
+    label: 'Tropical Cyclone',
+    tiers: ['Tropical Storm', 'Cat 1 Hurricane', 'Major Cat 3', 'Cat 5 Eyewall'],
   },
   {
     id: 'wind',
     shortLabel: 'Wind',
     label: 'High Wind',
     tiers: ['Breezy', 'Windy', 'Strong Gusts', 'Damaging Gale'],
+  },
+  {
+    id: 'sandstorm',
+    shortLabel: 'Sandstorm',
+    label: 'Haboob & Sandstorm',
+    tiers: ['Blowing Dust', 'Sand Squall', 'Advancing Haboob', 'Black Dust Storm'],
   },
   {
     id: 'heat',
@@ -120,6 +150,18 @@ export const WEATHER_CATALOG: readonly ConditionMeta[] = [
     shortLabel: 'Haze',
     label: 'Valley Haze & Smoke',
     tiers: ['Light Inversion', 'Summer Haze', 'Smoke Haze', 'Air Alert'],
+  },
+  {
+    id: 'wildfire',
+    shortLabel: 'Wildfire',
+    label: 'Wildfire & Ember Fall',
+    tiers: ['Brush Smoke', 'Ember Drift', 'Pyrocumulus Plume', 'Firestorm Glow'],
+  },
+  {
+    id: 'volcanic_ash',
+    shortLabel: 'Ashfall',
+    label: 'Volcanic Tephra & Ash',
+    tiers: ['Trace Ash', 'Steady Tephra', 'Heavy Ashfall', 'Volcanic Night'],
   },
 ] as const;
 
@@ -139,8 +181,17 @@ export function getTierLabel(condition: WeatherCondition, power: PowerLevel, isD
   return meta.tiers[power - 1] ?? meta.label;
 }
 
+export interface WeatherAlertSummary {
+  event: string;
+  severity: 'Extreme' | 'Severe' | 'Moderate' | 'Minor' | 'Unknown';
+  headline?: string | undefined;
+  expires?: string | undefined;
+}
+
 export interface TelemetrySample {
   available: boolean;
+  kpIndex?: number | undefined;
+  alerts?: WeatherAlertSummary[] | undefined;
   tempF?: number | undefined;
   feelsF?: number | undefined;
   windMph?: number | undefined;
@@ -174,7 +225,8 @@ export type AerosolRegime =
   | 'urban_haze'
   | 'wildfire_smoke'
   | 'blowing_dust'
-  | 'pollen';
+  | 'pollen'
+  | 'volcanic_ash';
 
 export type SecondaryHazard =
   | 'blowing_snow'
@@ -187,7 +239,13 @@ export type SecondaryHazard =
   | 'heat_stress'
   | 'sunbreaks'
   | 'glaze_risk'
-  | 'lightning_risk';
+  | 'lightning_risk'
+  | 'tornado_watch'
+  | 'cyclone_surge'
+  | 'light_pillars'
+  | 'mammatus'
+  | 'virga'
+  | 'ember_fall';
 
 export type WeatherRarity = 'marginal' | 'moderate' | 'strong' | 'extreme';
 
@@ -263,7 +321,7 @@ export function surfacePowerForCondition(
   if (condition === 'frost') {
     return { frostPower: power, glazePower: 0, frostLevel: 0.06 + curved * 0.92 };
   }
-  if (condition === 'snow') {
+  if (condition === 'snow' || condition === 'blizzard') {
     return { frostPower: power, glazePower: 0, frostLevel: 0.1 + curved * 0.88 };
   }
   if (condition === 'sleet') {
@@ -280,7 +338,15 @@ export function surfacePowerForCondition(
   if (typeof tempF === 'number' && tempF <= 38) {
     const fp: PowerLevel = tempF <= 14 ? 4 : tempF <= 26 ? 3 : tempF <= 33 ? 2 : 1;
     const coldFrac = clamp01((38 - tempF) / 38);
-    if (condition === 'rain' || condition === 'storm' || condition === 'hail') {
+    if (
+      condition === 'rain' ||
+      condition === 'storm' ||
+      condition === 'hail' ||
+      condition === 'tornado' ||
+      condition === 'hurricane' ||
+      condition === 'wildfire' ||
+      condition === 'volcanic_ash'
+    ) {
       return { frostPower: 0, glazePower: tempF <= 32 ? 1 : 0, frostLevel: 0 };
     }
     return { frostPower: fp, glazePower: 0, frostLevel: 0.06 + coldFrac * 0.82 };
@@ -356,7 +422,35 @@ export function deriveLiveWeatherAndPower(
   let intensity = 0.22;
 
   if (wx.available) {
-    if (code === 96 || code === 99) {
+    const alertText = (wx.alerts ?? []).map((a) => `${a.event} ${a.headline ?? ''}`).join(' ').toLowerCase();
+    if (/tornado\s+warning/.test(alertText)) {
+      condition = 'tornado';
+      intensity = clamp01(Math.max(0.76, peakWind / 90, capeJKg / 2800));
+      power = intensity >= 0.9 ? 4 : 3;
+    } else if (/hurricane\s+warning|typhoon\s+warning/.test(alertText) || (peakWind >= 74 && precip >= 2)) {
+      condition = 'hurricane';
+      intensity = clamp01(Math.max(0.62, peakWind / 135, precip / 20));
+      power = peakWind >= 111 ? 4 : peakWind >= 96 ? 3 : 2;
+    } else if (/volcanic\s+ash|ashfall/.test(alertText)) {
+      condition = 'volcanic_ash';
+      aerosolRegime = 'volcanic_ash';
+      intensity = clamp01(Math.max(0.65, pm25 / 120));
+      power = intensity >= 0.84 ? 4 : 3;
+    } else if (/blizzard\s+warning/.test(alertText) || (snowfall > 0.05 && windMph >= 35)) {
+      condition = 'blizzard';
+      intensity = clamp01(Math.max(0.72, snowfall / 3.2, peakWind / 55));
+      power = peakWind >= 55 || snowfall >= 3 ? 4 : 3;
+    } else if (/dust\s+storm/.test(alertText) || dust >= 250 || (dust >= 120 && peakWind >= 28)) {
+      condition = 'sandstorm';
+      aerosolRegime = 'blowing_dust';
+      intensity = clamp01(Math.max(0.55, dust / 350, peakWind / 48));
+      power = intensity >= 0.84 ? 4 : intensity >= 0.56 ? 3 : 2;
+    } else if (/red\s+flag|wildfire/.test(alertText) && pm25 >= 65 || pm25 >= 150) {
+      condition = 'wildfire';
+      aerosolRegime = 'wildfire_smoke';
+      intensity = clamp01(Math.max(0.6, pm25 / 220));
+      power = pm25 >= 200 ? 4 : 3;
+    } else if (code === 96 || code === 99) {
       condition = 'hail';
       intensity = clamp01(Math.max(code === 99 ? 0.88 : 0.32, precip / 12, peakWind / 55));
       power = intensity >= 0.84 ? 4 : intensity >= 0.56 ? 3 : intensity >= 0.28 ? 2 : 1;
@@ -460,10 +554,10 @@ export function deriveLiveWeatherAndPower(
 
   const secondaryHazards: SecondaryHazard[] = [];
   if (wx.available) {
-    if ((condition === 'snow' || condition === 'sleet') && peakWind >= 22) {
+    if ((condition === 'snow' || condition === 'blizzard' || condition === 'sleet') && peakWind >= 22) {
       secondaryHazards.push('blowing_snow');
     }
-    if (peakWind >= 18 && condition !== 'wind') {
+    if (peakWind >= 18 && condition !== 'wind' && condition !== 'tornado' && condition !== 'hurricane') {
       secondaryHazards.push('high_wind');
     }
     if (humidity >= 92 && condition !== 'fog' && condition !== 'freezing_fog') {
@@ -475,6 +569,13 @@ export function deriveLiveWeatherAndPower(
     if (aerosolRegime === 'wildfire_smoke') secondaryHazards.push('wildfire_smoke');
     else if (aerosolRegime === 'blowing_dust') secondaryHazards.push('blowing_dust');
     else if (aerosolRegime === 'pollen') secondaryHazards.push('pollen_drift');
+    if (condition === 'wildfire') secondaryHazards.push('ember_fall');
+    if (condition === 'tornado' || (capeJKg >= 2400 && peakWind >= 42)) secondaryHazards.push('tornado_watch');
+    if (condition === 'hurricane') secondaryHazards.push('cyclone_surge');
+    if (tempF <= 12 && !isDay && windMph < 12) secondaryHazards.push('light_pillars');
+    if (capeJKg >= 1800 && (condition === 'storm' || condition === 'hail' || condition === 'tornado')) {
+      secondaryHazards.push('mammatus');
+    }
     if (feelsF >= 90 && condition !== 'heat') secondaryHazards.push('heat_stress');
     if ((condition === 'rain' || condition === 'storm') && clouds < 72 && isDay) {
       secondaryHazards.push('sunbreaks');

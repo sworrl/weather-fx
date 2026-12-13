@@ -1,11 +1,16 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useAtmosphere } from './AtmosphereContext';
 import { useIsDark } from './useIsDark';
 import { resolveMotionPhysics } from '../core/deviceMotion';
 import { shouldRunRafFrame } from '../core/performanceTuner';
+import {
+  createWebGpuAtmosphereRenderer,
+  type WebGpuAtmosphereRenderer,
+  type WebGpuUniformFrame,
+} from '../core/webgpuAtmosphere';
 import type { AerosolRegime, WeatherCondition } from '../core/weatherCatalog';
 
-type ShaderKind = 'drops' | 'mist' | 'solar' | 'frostglass' | 'humid' | 'none';
+type ShaderKind = 'drops' | 'mist' | 'solar' | 'frostglass' | 'humid' | 'vortex' | 'none';
 
 function resolveShaderKind(
   condition: WeatherCondition,
@@ -18,6 +23,13 @@ function resolveShaderKind(
 ): ShaderKind {
   if (forceSolarOptics) return 'solar';
   switch (condition) {
+    case 'tornado':
+    case 'hurricane':
+    case 'sandstorm':
+    case 'wildfire':
+    case 'volcanic_ash':
+    case 'blizzard':
+      return 'vortex';
     case 'rain':
     case 'freezing_rain':
     case 'storm':
@@ -435,6 +447,7 @@ uniform float u_shimmer;
 uniform float u_rainbow;
 uniform float u_halo;
 uniform float u_aurora;
+uniform float u_light_pillar;
 uniform float u_quality;
 uniform vec2 u_gravity;
 uniform float u_mie_g;
@@ -538,6 +551,16 @@ void main() {
     a = clamp(a + hA, 0.0, 0.36);
   }
 
+  // Sub-zero vertical light pillars above ground/horizon reflections
+  if (u_light_pillar > 0.04) {
+    float p1 = exp(-abs(uv.x - 0.24) * 32.0) * smoothstep(0.05, 0.65, uv.y);
+    float p2 = exp(-abs(uv.x - 0.52) * 26.0) * smoothstep(0.02, 0.72, uv.y);
+    float p3 = exp(-abs(uv.x - 0.79) * 30.0) * smoothstep(0.08, 0.68, uv.y);
+    float pil = clamp((p1 * 0.7 + p2 + p3 * 0.8) * u_light_pillar * 0.28, 0.0, 0.28);
+    premul += vec3(0.78, 0.92, 1.0) * pil;
+    a = clamp(a + pil, 0.0, 0.40);
+  }
+
   // Geomagnetic aurora curtains across upper night sky
   if (u_aurora > 0.04) {
     float wave = sin(uv.x * 6.2 + u_time * 0.28 + noise(vec2(uv.x * 3.2, u_time * 0.15)) * 3.0);
@@ -552,6 +575,74 @@ void main() {
   }
 
   gl_FragColor = vec4(premul, a);
+}
+`;
+
+const VORTEX_FRAG = `
+precision highp float;
+uniform float u_time;
+uniform vec2 u_res;
+uniform float u_power;
+uniform float u_kind;
+uniform vec2 u_wind_vec;
+uniform float u_quality;
+
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
+float noise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x), mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x), f.y); }
+float fbm3(vec2 p){ float v=0.0, a=0.5; for(int i=0;i<3;i++){ v+=a*noise(p); p*=2.02; a*=0.5; } return v; }
+float fbm4(vec2 p){ float v=0.0, a=0.5; for(int i=0;i<4;i++){ v+=a*noise(p); p*=2.04; a*=0.5; } return v; }
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_res.xy;
+  vec2 asp = vec2(u_res.x / max(1.0, u_res.y), 1.0);
+  vec2 p = uv * asp;
+  float t = u_time * 0.18;
+  vec3 col = vec3(0.18, 0.26, 0.22);
+  float outA = 0.0;
+
+  if (u_kind < 0.5) {
+    float cx = 0.5 + sin(u_time * 0.22) * 0.16 + noise(vec2(uv.y * 2.4 - u_time * 0.65, 1.3)) * 0.08 * (1.0 - uv.y);
+    float fw = mix(0.025, 0.18, pow(uv.y, 1.65)) * (0.75 + u_power * 0.35);
+    float dx = abs(uv.x - cx);
+    float swirl = fbm4(vec2((uv.x - cx) * 14.0 + sin(uv.y * 12.0 - u_time * 4.2), uv.y * 8.0 - u_time * 2.4));
+    float funnel = smoothstep(fw * 1.45, fw * 0.22, dx + (swirl - 0.5) * 0.045);
+    float greenVault = fbm3(p * 1.7 + vec2(t * 0.9, t * 0.2)) * smoothstep(0.25, 1.0, uv.y);
+    col = mix(vec3(0.14, 0.34, 0.24), vec3(0.42, 0.48, 0.52), funnel);
+    outA = clamp(greenVault * (0.12 + u_power * 0.18) + funnel * (0.18 + u_power * 0.22), 0.0, 0.48);
+  } else if (u_kind < 1.5) {
+    vec2 ctr = vec2(0.5, 0.54) * asp;
+    vec2 d = p - ctr;
+    float r = max(0.02, length(d));
+    float ang = atan(d.y, d.x);
+    float spiral = fbm4(vec2(log(r + 0.08) * 3.2 - u_time * 0.45, ang * 2.0 + r * 4.5 - u_time * 0.85));
+    float eye = smoothstep(0.09, 0.28, r);
+    col = mix(vec3(0.12, 0.20, 0.28), vec3(0.56, 0.72, 0.82), spiral * 0.65);
+    outA = clamp(spiral * eye * (0.16 + u_power * 0.26), 0.0, 0.48);
+  } else if (u_kind < 2.5) {
+    float wave = fbm4(p * 1.9 - vec2(u_wind_vec.x * u_time * 0.14, u_time * 0.05));
+    float wall = smoothstep(0.95, 0.08, uv.y + (wave - 0.5) * 0.32);
+    col = mix(vec3(0.76, 0.48, 0.20), vec3(0.90, 0.70, 0.38), wave);
+    outA = clamp(wall * (0.28 + wave * 0.72) * (0.14 + u_power * 0.28), 0.0, 0.48);
+  } else if (u_kind < 3.5) {
+    float smoke = fbm4(p * 1.7 + vec2(t * 0.4, -t * 0.65));
+    float crown = exp(-uv.y * 2.4) * (0.45 + 0.55 * fbm3(vec2(uv.x * 5.0 - u_time * 0.35, u_time * 0.2)));
+    col = mix(vec3(0.36, 0.18, 0.12), vec3(0.96, 0.42, 0.10), clamp(crown * 1.3, 0.0, 1.0));
+    outA = clamp((smoke * 0.22 + crown * 0.28) * (0.45 + u_power * 0.45), 0.0, 0.48);
+  } else if (u_kind < 4.5) {
+    float ash = fbm4(p * 2.1 - vec2(u_time * 0.05, -u_time * 0.09));
+    float umbrella = smoothstep(0.18, 0.96, uv.y + (ash - 0.5) * 0.22);
+    col = mix(vec3(0.18, 0.19, 0.22), vec3(0.42, 0.38, 0.36), ash * 0.5);
+    outA = clamp((0.25 + ash * 0.75) * mix(0.45, 1.0, umbrella) * (0.14 + u_power * 0.26), 0.0, 0.50);
+  } else {
+    float streak = fbm4(vec2(p.x * 1.2 - u_time * 0.65, p.y * 6.5 - u_time * 0.22));
+    col = vec3(0.90, 0.96, 1.0);
+    outA = clamp(smoothstep(0.28, 0.88, streak) * (0.14 + u_power * 0.26), 0.0, 0.46);
+  }
+
+  float dither = (hash(gl_FragCoord.xy) - 0.5) / 255.0;
+  outA = clamp(outA + dither, 0.0, 0.52);
+  gl_FragColor = vec4(col * outA, outA);
 }
 `;
 
@@ -577,12 +668,14 @@ export function AtmosphereWebGL() {
   } = useAtmosphere();
   const isDark = useIsDark();
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [gpuFallbackNonce, setGpuFallbackNonce] = useState(0);
 
   const isDay = weather.available ? weather.isDay !== false : slot !== 'night' && slot !== 'pre-dawn' && slot !== 'dusk';
   const hasOptics =
     optics.rainbowStrength >= 0.08 ||
     optics.iceHaloStrength >= 0.08 ||
-    optics.auroraStrength >= 0.08;
+    optics.auroraStrength >= 0.08 ||
+    optics.lightPillarStrength >= 0.08;
   const forceSolarOptics =
     opticsOverride === 'rainbow' || opticsOverride === 'halo' || opticsOverride === 'aurora';
   const shaderKind =
@@ -615,6 +708,7 @@ export function AtmosphereWebGL() {
   const rainbowRef = useRef(optics.rainbowStrength);
   const haloRef = useRef(optics.iceHaloStrength);
   const auroraRef = useRef(optics.auroraStrength);
+  const lightPillarRef = useRef(optics.lightPillarStrength);
   const aerosolKindRef = useRef(0);
   const visAlphaRef = useRef(0);
   const smoothGravRef = useRef<[number, number]>([0, 1]);
@@ -634,10 +728,11 @@ export function AtmosphereWebGL() {
     rainbowRef.current = optics.rainbowStrength;
     haloRef.current = optics.iceHaloStrength;
     auroraRef.current = optics.auroraStrength;
+    lightPillarRef.current = optics.lightPillarStrength;
     aerosolKindRef.current =
       aerosolRegime === 'wildfire_smoke'
         ? 2
-        : aerosolRegime === 'blowing_dust'
+        : aerosolRegime === 'blowing_dust' || aerosolRegime === 'volcanic_ash'
           ? 3
           : aerosolRegime === 'urban_haze'
             ? 1
@@ -666,6 +761,7 @@ export function AtmosphereWebGL() {
     optics.rainbowStrength,
     optics.iceHaloStrength,
     optics.auroraStrength,
+    optics.lightPillarStrength,
     aerosolRegime,
     visibilityKm,
     getDeviceMotion,
@@ -677,90 +773,15 @@ export function AtmosphereWebGL() {
     const cv = canvasRef.current;
     if (!cv || shaderKind === 'none') return;
 
+    let disposed = false;
+    let raf = 0;
+    let last = performance.now();
+    let t = 0;
+    let gpuRenderer: WebGpuAtmosphereRenderer | null = null;
+    let glCleanup: (() => void) | null = null;
     const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
-    const gl = cv.getContext('webgl', {
-      antialias: false,
-      alpha: true,
-      premultipliedAlpha: true,
-      powerPreference: 'high-performance',
-      desynchronized: true,
-    });
-    if (!gl) return;
-
-    const fragSrc =
-      shaderKind === 'drops'
-        ? DROPS_FRAG
-        : shaderKind === 'mist'
-          ? MIST_FRAG
-          : shaderKind === 'frostglass'
-            ? FROSTGLASS_FRAG
-            : shaderKind === 'humid'
-              ? HUMID_FRAG
-              : SOLAR_FRAG;
-
-    const compile = (type: number, src: string) => {
-      const sh = gl.createShader(type);
-      if (!sh) return null;
-      gl.shaderSource(sh, src);
-      gl.compileShader(sh);
-      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-        console.warn('[weather-fx WebGL] shader compile error', gl.getShaderInfoLog(sh));
-        gl.deleteShader(sh);
-        return null;
-      }
-      return sh;
-    };
-
-    const vs = compile(gl.VERTEX_SHADER, VERT);
-    const fs = compile(gl.FRAGMENT_SHADER, fragSrc);
-    if (!vs || !fs) return;
-
-    const prog = gl.createProgram();
-    if (!prog) return;
-    gl.attachShader(prog, vs);
-    gl.attachShader(prog, fs);
-    gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      gl.deleteProgram(prog);
-      return;
-    }
-    gl.useProgram(prog);
-
-    const buf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    const loc = gl.getAttribLocation(prog, 'p');
-    gl.enableVertexAttribArray(loc);
-    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-
-    const U = {
-      time: gl.getUniformLocation(prog, 'u_time'),
-      res: gl.getUniformLocation(prog, 'u_res'),
-      power: gl.getUniformLocation(prog, 'u_power'),
-      icy: gl.getUniformLocation(prog, 'u_icy'),
-      storm: gl.getUniformLocation(prog, 'u_storm'),
-      dark: gl.getUniformLocation(prog, 'u_dark'),
-      kind: gl.getUniformLocation(prog, 'u_kind'),
-      heat: gl.getUniformLocation(prog, 'u_heat'),
-      humidity: gl.getUniformLocation(prog, 'u_humidity'),
-      mie: gl.getUniformLocation(prog, 'u_mie'),
-      sunPos: gl.getUniformLocation(prog, 'u_sun_pos'),
-      sunElev: gl.getUniformLocation(prog, 'u_sun_elev'),
-      windVec: gl.getUniformLocation(prog, 'u_wind_vec'),
-      shimmer: gl.getUniformLocation(prog, 'u_shimmer'),
-      rainbow: gl.getUniformLocation(prog, 'u_rainbow'),
-      halo: gl.getUniformLocation(prog, 'u_halo'),
-      aurora: gl.getUniformLocation(prog, 'u_aurora'),
-      aerosolKind: gl.getUniformLocation(prog, 'u_aerosol_kind'),
-      visAlpha: gl.getUniformLocation(prog, 'u_vis_alpha'),
-      mouse: gl.getUniformLocation(prog, 'u_mouse'),
-      mousePower: gl.getUniformLocation(prog, 'u_mouse_power'),
-      quality: gl.getUniformLocation(prog, 'u_quality'),
-      gravity: gl.getUniformLocation(prog, 'u_gravity'),
-      mieG: gl.getUniformLocation(prog, 'u_mie_g'),
-    };
-
     const mouseState = { x: -1, y: -1, power: 0, lastAt: 0 };
+
     const onPointerMove = (e: PointerEvent) => {
       const vw = Math.max(1, window.innerWidth || 1280);
       const vh = Math.max(1, window.innerHeight || 720);
@@ -775,116 +796,308 @@ export function AtmosphereWebGL() {
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerleave', onPointerLeave, { passive: true });
 
-    const resize = () => {
+    const computeCanvasSize = () => {
       const prof = perfProfileRef.current;
       const scale = prof.webglScale > 0 ? prof.webglScale : 0.55;
       const dpr = Math.min(window.devicePixelRatio || 1, prof.dprCap) * scale;
       const w = Math.max(1, Math.floor((window.innerWidth || 1280) * dpr));
       const h = Math.max(1, Math.floor((window.innerHeight || 720) * dpr));
-      if (cv.width !== w || cv.height !== h) {
-        cv.width = w;
-        cv.height = h;
-        gl.viewport(0, 0, w, h);
-      }
+      return { w, h };
     };
-    resizeRef.current = resize;
-    resize();
-    window.addEventListener('resize', resize);
 
-    const renderFrame = (t: number, dtSec: number) => {
+    const buildUniformFrame = (timeSec: number, dtSec: number): WebGpuUniformFrame => {
       const cond = conditionRef.current;
       const pNorm = 0.06 + Math.pow(Math.max(0, Math.min(1, intensityRef.current)), 1.05) * 1.19;
-      const dark = darkRef.current ? 1 : 0;
+      if (mouseState.power > 0.005 && performance.now() - mouseState.lastAt > 90) {
+        mouseState.power = Math.max(0, mouseState.power - 0.032);
+      }
+      const mv = resolveMotionPhysics(getMotionRef.current());
+      const alphaG = 1 - Math.exp(-Math.max(0.001, dtSec) * 5.5);
+      const sx = smoothGravRef.current[0] + (mv.gx - smoothGravRef.current[0]) * alphaG;
+      const sy = smoothGravRef.current[1] + (mv.gy - smoothGravRef.current[1]) * alphaG;
+      smoothGravRef.current[0] = sx;
+      smoothGravRef.current[1] = sy;
 
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.uniform1f(U.time, t);
-      gl.uniform2f(U.res, cv.width, cv.height);
-      gl.uniform1f(U.power, pNorm);
-      if (U.dark) gl.uniform1f(U.dark, dark);
-      if (U.icy) gl.uniform1f(U.icy, cond === 'freezing_rain' || cond === 'hail' ? 1.0 : 0.0);
-      if (U.storm) gl.uniform1f(U.storm, cond === 'storm' || cond === 'hail' ? 1.0 : 0.0);
-      if (U.kind) {
-        const k = cond === 'fog' ? 0 : cond === 'freezing_fog' ? 1 : cond === 'haze' ? 2 : 3;
-        gl.uniform1f(U.kind, k);
-      }
-      if (U.heat) gl.uniform1f(U.heat, cond === 'heat' ? 1.0 : 0.0);
-      if (U.humidity) gl.uniform1f(U.humidity, humidityCondRef.current);
-      if (U.mie) gl.uniform1f(U.mie, mieBloomRef.current);
-      if (U.sunPos) gl.uniform2f(U.sunPos, sunPosRef.current[0], sunPosRef.current[1]);
-      if (U.sunElev) gl.uniform1f(U.sunElev, sunElevRef.current);
-      if (U.windVec) gl.uniform2f(U.windVec, windVecRef.current[0], windVecRef.current[1]);
-      if (U.shimmer) gl.uniform1f(U.shimmer, shimmerRef.current);
-      if (U.rainbow) gl.uniform1f(U.rainbow, rainbowRef.current);
-      if (U.halo) gl.uniform1f(U.halo, haloRef.current);
-      if (U.aurora) gl.uniform1f(U.aurora, auroraRef.current);
-      if (U.aerosolKind) gl.uniform1f(U.aerosolKind, aerosolKindRef.current);
-      if (U.visAlpha) gl.uniform1f(U.visAlpha, visAlphaRef.current);
-      if (mouseState.power > 0.005) {
-        const idleMs = performance.now() - mouseState.lastAt;
-        if (idleMs > 90) mouseState.power = Math.max(0, mouseState.power - 0.032);
-      }
-      if (U.mouse) gl.uniform2f(U.mouse, mouseState.x, mouseState.y);
-      if (U.mousePower) gl.uniform1f(U.mousePower, mouseState.power);
-      if (U.quality) gl.uniform1f(U.quality, perfProfileRef.current.webglQuality);
-      if (U.gravity) {
-        const mv = resolveMotionPhysics(getMotionRef.current());
-        const alphaG = 1 - Math.exp(-Math.max(0.001, dtSec) * 5.5);
-        const sx = smoothGravRef.current[0] + (mv.gx - smoothGravRef.current[0]) * alphaG;
-        const sy = smoothGravRef.current[1] + (mv.gy - smoothGravRef.current[1]) * alphaG;
-        smoothGravRef.current[0] = sx;
-        smoothGravRef.current[1] = sy;
-        gl.uniform2f(U.gravity, sx, sy);
-      }
-      if (U.mieG) gl.uniform1f(U.mieG, 0.72 + Math.min(0.16, mieBloomRef.current * 0.14));
+      const kindVal =
+        shaderKind === 'vortex'
+          ? cond === 'tornado'
+            ? 0
+            : cond === 'hurricane'
+              ? 1
+              : cond === 'sandstorm'
+                ? 2
+                : cond === 'wildfire'
+                  ? 3
+                  : cond === 'volcanic_ash'
+                    ? 4
+                    : 5
+          : cond === 'fog'
+            ? 0
+            : cond === 'freezing_fog'
+              ? 1
+              : cond === 'haze'
+                ? 2
+                : 3;
 
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      return {
+        timeSec,
+        width: cv.width,
+        height: cv.height,
+        power: pNorm,
+        dark: darkRef.current ? 1 : 0,
+        icy: cond === 'freezing_rain' || cond === 'hail' ? 1 : 0,
+        storm: cond === 'storm' || cond === 'hail' || cond === 'hurricane' || cond === 'tornado' ? 1 : 0,
+        kind: kindVal,
+        heat: cond === 'heat' ? 1 : 0,
+        humidity: humidityCondRef.current,
+        mie: mieBloomRef.current,
+        sunX: sunPosRef.current[0],
+        sunY: sunPosRef.current[1],
+        sunElev: sunElevRef.current,
+        windX: windVecRef.current[0],
+        windY: windVecRef.current[1],
+        shimmer: shimmerRef.current,
+        rainbow: rainbowRef.current,
+        halo: haloRef.current,
+        aurora: auroraRef.current,
+        lightPillar: lightPillarRef.current,
+        aerosolKind: aerosolKindRef.current,
+        visAlpha: visAlphaRef.current,
+        mouseX: mouseState.x,
+        mouseY: mouseState.y,
+        mousePower: mouseState.power,
+        quality: perfProfileRef.current.webglQuality,
+        gravityX: sx,
+        gravityY: sy,
+        mieG: 0.72 + Math.min(0.16, mieBloomRef.current * 0.14),
+      };
     };
 
-    if (reduce) {
-      renderFrame(1.5, 0.016);
-      return () => {
-        window.removeEventListener('resize', resize);
-        window.removeEventListener('pointermove', onPointerMove);
-        window.removeEventListener('pointerleave', onPointerLeave);
+    const initWebGl = () => {
+      if (disposed) return;
+      const glOpts: WebGLContextAttributes = {
+        antialias: false,
+        alpha: true,
+        premultipliedAlpha: true,
+        powerPreference: 'high-performance',
+        desynchronized: true,
+      };
+      const gl2 = cv.getContext('webgl2', glOpts) as WebGLRenderingContext | null;
+      const gl = gl2 ?? (cv.getContext('webgl', glOpts) as WebGLRenderingContext | null);
+      if (!gl) return;
+      cv.setAttribute('data-wfx-gpu', gl2 ? 'webgl2' : 'webgl1');
+
+      const fragSrc =
+        shaderKind === 'drops'
+          ? DROPS_FRAG
+          : shaderKind === 'mist'
+            ? MIST_FRAG
+            : shaderKind === 'frostglass'
+              ? FROSTGLASS_FRAG
+              : shaderKind === 'humid'
+                ? HUMID_FRAG
+                : shaderKind === 'vortex'
+                  ? VORTEX_FRAG
+                  : SOLAR_FRAG;
+
+      const compile = (type: number, src: string) => {
+        const sh = gl.createShader(type);
+        if (!sh) return null;
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+          console.warn('[weather-fx WebGL] shader compile error', gl.getShaderInfoLog(sh));
+          gl.deleteShader(sh);
+          return null;
+        }
+        return sh;
+      };
+
+      const vs = compile(gl.VERTEX_SHADER, VERT);
+      const fs = compile(gl.FRAGMENT_SHADER, fragSrc);
+      if (!vs || !fs) return;
+
+      const prog = gl.createProgram();
+      if (!prog) return;
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        gl.deleteProgram(prog);
+        return;
+      }
+      gl.useProgram(prog);
+
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+      const loc = gl.getAttribLocation(prog, 'p');
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+      const U = {
+        time: gl.getUniformLocation(prog, 'u_time'),
+        res: gl.getUniformLocation(prog, 'u_res'),
+        power: gl.getUniformLocation(prog, 'u_power'),
+        icy: gl.getUniformLocation(prog, 'u_icy'),
+        storm: gl.getUniformLocation(prog, 'u_storm'),
+        dark: gl.getUniformLocation(prog, 'u_dark'),
+        kind: gl.getUniformLocation(prog, 'u_kind'),
+        heat: gl.getUniformLocation(prog, 'u_heat'),
+        humidity: gl.getUniformLocation(prog, 'u_humidity'),
+        mie: gl.getUniformLocation(prog, 'u_mie'),
+        sunPos: gl.getUniformLocation(prog, 'u_sun_pos'),
+        sunElev: gl.getUniformLocation(prog, 'u_sun_elev'),
+        windVec: gl.getUniformLocation(prog, 'u_wind_vec'),
+        shimmer: gl.getUniformLocation(prog, 'u_shimmer'),
+        rainbow: gl.getUniformLocation(prog, 'u_rainbow'),
+        halo: gl.getUniformLocation(prog, 'u_halo'),
+        aurora: gl.getUniformLocation(prog, 'u_aurora'),
+        lightPillar: gl.getUniformLocation(prog, 'u_light_pillar'),
+        aerosolKind: gl.getUniformLocation(prog, 'u_aerosol_kind'),
+        visAlpha: gl.getUniformLocation(prog, 'u_vis_alpha'),
+        mouse: gl.getUniformLocation(prog, 'u_mouse'),
+        mousePower: gl.getUniformLocation(prog, 'u_mouse_power'),
+        quality: gl.getUniformLocation(prog, 'u_quality'),
+        gravity: gl.getUniformLocation(prog, 'u_gravity'),
+        mieG: gl.getUniformLocation(prog, 'u_mie_g'),
+      };
+
+      const onResize = () => {
+        const { w, h } = computeCanvasSize();
+        if (cv.width !== w || cv.height !== h) {
+          cv.width = w;
+          cv.height = h;
+          gl.viewport(0, 0, w, h);
+        }
+      };
+      resizeRef.current = onResize;
+      onResize();
+      window.addEventListener('resize', onResize);
+
+      const renderGl = (timeSec: number, dtSec: number) => {
+        const f = buildUniformFrame(timeSec, dtSec);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.uniform1f(U.time, f.timeSec);
+        gl.uniform2f(U.res, f.width, f.height);
+        gl.uniform1f(U.power, f.power);
+        if (U.dark) gl.uniform1f(U.dark, f.dark);
+        if (U.icy) gl.uniform1f(U.icy, f.icy);
+        if (U.storm) gl.uniform1f(U.storm, f.storm);
+        if (U.kind) gl.uniform1f(U.kind, f.kind);
+        if (U.heat) gl.uniform1f(U.heat, f.heat);
+        if (U.humidity) gl.uniform1f(U.humidity, f.humidity);
+        if (U.mie) gl.uniform1f(U.mie, f.mie);
+        if (U.sunPos) gl.uniform2f(U.sunPos, f.sunX, f.sunY);
+        if (U.sunElev) gl.uniform1f(U.sunElev, f.sunElev);
+        if (U.windVec) gl.uniform2f(U.windVec, f.windX, f.windY);
+        if (U.shimmer) gl.uniform1f(U.shimmer, f.shimmer);
+        if (U.rainbow) gl.uniform1f(U.rainbow, f.rainbow);
+        if (U.halo) gl.uniform1f(U.halo, f.halo);
+        if (U.aurora) gl.uniform1f(U.aurora, f.aurora);
+        if (U.lightPillar) gl.uniform1f(U.lightPillar, f.lightPillar);
+        if (U.aerosolKind) gl.uniform1f(U.aerosolKind, f.aerosolKind);
+        if (U.visAlpha) gl.uniform1f(U.visAlpha, f.visAlpha);
+        if (U.mouse) gl.uniform2f(U.mouse, f.mouseX, f.mouseY);
+        if (U.mousePower) gl.uniform1f(U.mousePower, f.mousePower);
+        if (U.quality) gl.uniform1f(U.quality, f.quality);
+        if (U.gravity) gl.uniform2f(U.gravity, f.gravityX, f.gravityY);
+        if (U.mieG) gl.uniform1f(U.mieG, f.mieG);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      };
+
+      glCleanup = () => {
+        window.removeEventListener('resize', onResize);
         gl.deleteProgram(prog);
         gl.deleteShader(vs);
         gl.deleteShader(fs);
         gl.deleteBuffer(buf);
       };
+
+      if (reduce) {
+        renderGl(1.5, 0.016);
+        return;
+      }
+
+      const loop = (now: number) => {
+        if (disposed) return;
+        raf = requestAnimationFrame(loop);
+        const gov = perfGovernorRef.current;
+        const targetFps = Math.max(60, gov ? gov.getEffectiveTargetFps('webgl') : perfProfileRef.current.webglFps || 60);
+        const displayHz = gov ? gov.getDisplayHz() : targetFps;
+        if (document.hidden || !shouldRunRafFrame(now, last, targetFps, displayHz)) return;
+        const dt = Math.min(now - last, 50);
+        last = now;
+        t += dt * 0.001;
+        renderGl(t, dt * 0.001);
+      };
+      raf = requestAnimationFrame(loop);
+    };
+
+    const tryWebGpu =
+      perfProfileRef.current.webgpuEnabled &&
+      gpuFallbackNonce === 0 &&
+      typeof navigator !== 'undefined' &&
+      'gpu' in navigator;
+
+    if (tryWebGpu) {
+      void createWebGpuAtmosphereRenderer(cv, shaderKind, () => {
+        if (!disposed) setGpuFallbackNonce((n) => n + 1);
+      }).then((renderer) => {
+        if (disposed) {
+          renderer?.destroy();
+          return;
+        }
+        if (!renderer) {
+          initWebGl();
+          return;
+        }
+        gpuRenderer = renderer;
+        cv.setAttribute('data-wfx-gpu', 'webgpu');
+        const onResizeGpu = () => {
+          const { w, h } = computeCanvasSize();
+          renderer.resize(w, h);
+        };
+        resizeRef.current = onResizeGpu;
+        onResizeGpu();
+        window.addEventListener('resize', onResizeGpu);
+        glCleanup = () => window.removeEventListener('resize', onResizeGpu);
+
+        if (reduce) {
+          renderer.render(buildUniformFrame(1.5, 0.016));
+          return;
+        }
+        const loopGpu = (now: number) => {
+          if (disposed) return;
+          raf = requestAnimationFrame(loopGpu);
+          const gov = perfGovernorRef.current;
+          const targetFps = Math.max(60, gov ? gov.getEffectiveTargetFps('webgl') : perfProfileRef.current.webglFps || 60);
+          const displayHz = gov ? gov.getDisplayHz() : targetFps;
+          if (document.hidden || !shouldRunRafFrame(now, last, targetFps, displayHz)) return;
+          const dt = Math.min(now - last, 50);
+          last = now;
+          t += dt * 0.001;
+          renderer.render(buildUniformFrame(t, dt * 0.001));
+        };
+        raf = requestAnimationFrame(loopGpu);
+      });
+    } else {
+      initWebGl();
     }
 
-    let raf = 0;
-    let last = performance.now();
-    let t = 0;
-
-    const loop = (now: number) => {
-      raf = requestAnimationFrame(loop);
-      const gov = perfGovernorRef.current;
-      const targetFps = Math.max(60, gov ? gov.getEffectiveTargetFps('webgl') : perfProfileRef.current.webglFps || 60);
-      const displayHz = gov ? gov.getDisplayHz() : targetFps;
-      if (document.hidden || !shouldRunRafFrame(now, last, targetFps, displayHz)) return;
-      const dt = Math.min(now - last, 50);
-      last = now;
-      t += dt * 0.001;
-      renderFrame(t, dt * 0.001);
-    };
-    raf = requestAnimationFrame(loop);
-
     return () => {
+      disposed = true;
       cancelAnimationFrame(raf);
       resizeRef.current = null;
-      window.removeEventListener('resize', resize);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerleave', onPointerLeave);
-      gl.deleteProgram(prog);
-      gl.deleteShader(vs);
-      gl.deleteShader(fs);
-      gl.deleteBuffer(buf);
+      glCleanup?.();
+      gpuRenderer?.destroy();
     };
-  }, [shaderKind]);
+  }, [shaderKind, gpuFallbackNonce]);
 
   if (shaderKind === 'none') return null;
 
-  return <canvas ref={canvasRef} aria-hidden="true" className="wfx-webgl-canvas" />;
+  return <canvas key={gpuFallbackNonce} ref={canvasRef} aria-hidden="true" className="wfx-webgl-canvas" />;
 }

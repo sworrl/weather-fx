@@ -72,6 +72,10 @@ pub fn build_router(manager: Arc<WeatherFxManager>, admin_token: Option<String>)
     let mut router = Router::new()
         .route("/weather-fx-runtime/manifest.json", get(handle_manifest))
         .route("/weather-fx-runtime/report-failure", post(handle_report_failure))
+        .route(
+            "/weather-fx-runtime/holidays/:id/:file",
+            get(handle_holiday_sprite),
+        )
         .route("/weather-fx-runtime/:sha/:file", get(handle_asset))
         .route("/webhooks/weather-fx", post(handle_webhook))
         .route("/healthz", get(|| async { (StatusCode::OK, "ok\n") }));
@@ -99,6 +103,7 @@ async fn handle_manifest(State(state): State<AppState>) -> Response {
     } else {
         (String::new(), String::new())
     };
+    let holidays_ready = state.manager.base_dir().join("holidays").is_dir();
     let mut payload = serde_json::json!({
         "active": !st.active_sha.is_empty(),
         "version": st.active_version,
@@ -118,6 +123,13 @@ async fn handle_manifest(State(state): State<AppState>) -> Response {
     if !st.active_sha.is_empty() {
         payload["jsUrl"] = serde_json::json!(js_url);
         payload["cssUrl"] = serde_json::json!(css_url);
+    }
+    if holidays_ready {
+        payload["assets"]["holidays"] = serde_json::json!("/weather-fx-runtime/holidays");
+        payload["holidaysUrl"] = serde_json::json!("/weather-fx-runtime/holidays");
+    }
+    if !st.active_holidays_sha256.is_empty() {
+        payload["sha256"]["holidays"] = serde_json::json!(st.active_holidays_sha256);
     }
     (
         StatusCode::OK,
@@ -165,6 +177,33 @@ async fn handle_asset(
         [
             (header::CONTENT_TYPE, content_type),
             (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn handle_holiday_sprite(
+    State(state): State<AppState>,
+    AxumPath((id, file)): AxumPath<(String, String)>,
+) -> Response {
+    if !crate::manager::is_valid_holiday_id(&id) || !crate::manager::is_valid_holiday_file(&file) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let disk_path = state
+        .manager
+        .base_dir()
+        .join("holidays")
+        .join(&id)
+        .join(&file);
+    let Ok(bytes) = fs::read(disk_path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/webp"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
         ],
         bytes,
     )

@@ -596,6 +596,46 @@ function ForecastScreen({
             </div>
           </div>
 
+          {atm?.weather?.alerts && atm.weather.alerts.length > 0 && (
+            <div
+              className="wfx-wp-alerts"
+              style={{
+                padding: '7px 12px',
+                borderBottom: `1px solid ${palette.headerBorder}`,
+                background: 'rgba(153, 27, 27, 0.55)',
+                color: '#fef2f2',
+                fontSize: 11.5,
+                fontWeight: 700,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 3,
+              }}
+            >
+              {atm.weather.alerts.slice(0, 2).map((al, idx) => (
+                <div key={`${al.event}-${idx}`} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <span
+                    style={{
+                      fontSize: 9.5,
+                      fontWeight: 900,
+                      textTransform: 'uppercase',
+                      letterSpacing: '0.07em',
+                      padding: '1px 5px',
+                      borderRadius: 3,
+                      background: al.severity === 'Extreme' ? '#ef4444' : '#f59e0b',
+                      color: '#09090b',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {al.severity}
+                  </span>
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {al.event}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
           {showHolidayStrip && atm && (
             <div
               className="wfx-wp-holidays"

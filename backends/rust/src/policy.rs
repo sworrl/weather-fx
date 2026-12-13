@@ -81,6 +81,8 @@ pub struct ManifestAssets {
     pub js: String,
     #[serde(default)]
     pub css: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub holidays: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -90,6 +92,8 @@ pub struct ManifestChecksums {
     pub js: String,
     #[serde(default)]
     pub css: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub holidays: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

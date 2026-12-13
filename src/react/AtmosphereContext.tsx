@@ -1106,18 +1106,30 @@ export function AtmosphereProvider({
   const frost: FrostState = useMemo(() => {
     const baseWind = weather.windMph ?? 6;
     const simWind =
-      condition === 'wind'
-        ? baseWind + power * 11
-        : condition === 'storm' || condition === 'hail'
-          ? Math.max(baseWind, 10 + power * 9)
-          : condition === 'snow' && power >= 3
-            ? Math.max(baseWind, 12 + (power - 2) * 8)
-            : baseWind;
+      condition === 'tornado'
+        ? Math.max(baseWind, 55 + power * 18)
+        : condition === 'hurricane'
+          ? Math.max(baseWind, 68 + power * 19)
+          : condition === 'blizzard'
+            ? Math.max(baseWind, 38 + power * 8)
+            : condition === 'sandstorm'
+              ? Math.max(baseWind, 30 + power * 9)
+              : condition === 'wildfire'
+                ? Math.max(baseWind, 18 + power * 6)
+                : condition === 'volcanic_ash'
+                  ? Math.max(baseWind, 10 + power * 4)
+                  : condition === 'wind'
+                    ? baseWind + power * 11
+                    : condition === 'storm' || condition === 'hail'
+                      ? Math.max(baseWind, 10 + power * 9)
+                      : condition === 'snow' && power >= 3
+                        ? Math.max(baseWind, 12 + (power - 2) * 8)
+                        : baseWind;
     return {
       active: enabled && surface.frostPower > 0,
       level: surface.frostLevel,
       tier: tierLabel,
-      snowing: condition === 'snow' || condition === 'sleet',
+      snowing: condition === 'snow' || condition === 'blizzard' || condition === 'sleet',
       windMph: simWind,
     };
   }, [enabled, surface.frostPower, surface.frostLevel, tierLabel, condition, power, weather.windMph]);
@@ -1126,14 +1138,17 @@ export function AtmosphereProvider({
     if (wxOverride === 'auto' && weather.available && typeof weather.tempF === 'number') {
       return weather.tempF;
     }
-    if (condition === 'snow' || condition === 'freezing_rain' || condition === 'sleet') {
-      return 31 - intensity * 26;
+    if (condition === 'snow' || condition === 'blizzard' || condition === 'freezing_rain' || condition === 'sleet') {
+      return (condition === 'blizzard' ? 22 : 31) - intensity * 26;
     }
     if (condition === 'frost' || condition === 'freezing_fog') {
       return 44 - intensity * 52;
     }
-    if (condition === 'heat') {
-      return 84 + intensity * 22;
+    if (condition === 'heat' || condition === 'wildfire' || condition === 'sandstorm') {
+      return (condition === 'wildfire' ? 88 : 84) + intensity * 22;
+    }
+    if (condition === 'hurricane') {
+      return 79 + intensity * 6;
     }
     return 57;
   }, [wxOverride, weather.available, weather.tempF, condition, intensity]);
@@ -1147,13 +1162,17 @@ export function AtmosphereProvider({
       case 'fog':
         return 95;
       case 'freezing_fog':
+      case 'hurricane':
         return 94;
       case 'freezing_rain':
       case 'rain':
+      case 'tornado':
         return 90;
       case 'storm':
       case 'hail':
         return 89;
+      case 'blizzard':
+        return 86;
       case 'snow':
       case 'sleet':
         return 84;
@@ -1165,6 +1184,12 @@ export function AtmosphereProvider({
         return 74;
       case 'cloudy':
         return 68;
+      case 'volcanic_ash':
+        return 58;
+      case 'wildfire':
+        return 22;
+      case 'sandstorm':
+        return 18;
       default:
         return 52;
     }
@@ -1186,19 +1211,12 @@ export function AtmosphereProvider({
   const aerosolRegime: AerosolRegime = useMemo(() => {
     if (aerosolOverride !== 'auto') return aerosolOverride;
     if (wxOverride === 'auto' && weather.available) return liveDerived.aerosolRegime;
+    if (condition === 'wildfire') return 'wildfire_smoke';
+    if (condition === 'sandstorm') return 'blowing_dust';
+    if (condition === 'volcanic_ash') return 'volcanic_ash';
     if (condition === 'haze') return intensity >= 0.72 ? 'wildfire_smoke' : 'urban_haze';
     return 'none';
   }, [aerosolOverride, wxOverride, weather.available, liveDerived.aerosolRegime, condition, intensity]);
-
-  const secondaryHazards: SecondaryHazard[] = useMemo(() => {
-    const set = new Set<SecondaryHazard>(wxOverride === 'auto' && weather.available ? liveDerived.secondaryHazards : []);
-    if (aerosolRegime === 'wildfire_smoke') set.add('wildfire_smoke');
-    else if (aerosolRegime === 'blowing_dust') set.add('blowing_dust');
-    else if (aerosolRegime === 'pollen') set.add('pollen_drift');
-    if ((condition === 'snow' || condition === 'sleet') && frost.windMph >= 22) set.add('blowing_snow');
-    if (frost.windMph >= 18 && condition !== 'wind') set.add('high_wind');
-    return [...set];
-  }, [wxOverride, weather.available, liveDerived.secondaryHazards, aerosolRegime, condition, frost.windMph]);
 
   const solar: SolarPosition = useMemo(
     () => computeSolarPosition(now, location.lat, location.lon),
@@ -1209,15 +1227,46 @@ export function AtmosphereProvider({
     [now, location.lat, location.lon],
   );
 
+  const pressureHpa =
+    wxOverride === 'auto' && weather.available && typeof weather.surfacePressureHpa === 'number'
+      ? weather.surfacePressureHpa
+      : liveDerived.pressureHpa;
+
+  const tempC = useMemo(() => fahrenheitToCelsius(effectiveTempF), [effectiveTempF]);
+
+  const secondaryHazards: SecondaryHazard[] = useMemo(() => {
+    const set = new Set<SecondaryHazard>(wxOverride === 'auto' && weather.available ? liveDerived.secondaryHazards : []);
+    if (aerosolRegime === 'wildfire_smoke') set.add('wildfire_smoke');
+    else if (aerosolRegime === 'blowing_dust') set.add('blowing_dust');
+    else if (aerosolRegime === 'pollen') set.add('pollen_drift');
+    if ((condition === 'snow' || condition === 'blizzard' || condition === 'sleet') && frost.windMph >= 22) {
+      set.add('blowing_snow');
+    }
+    if (frost.windMph >= 18 && condition !== 'wind' && condition !== 'tornado' && condition !== 'hurricane') {
+      set.add('high_wind');
+    }
+    if (condition === 'wildfire') set.add('ember_fall');
+    if (condition === 'tornado') set.add('tornado_watch');
+    if (condition === 'hurricane') set.add('cyclone_surge');
+    if (tempC <= -8 && !solar.isDay && frost.windMph < 12) set.add('light_pillars');
+    return [...set];
+  }, [wxOverride, weather.available, liveDerived.secondaryHazards, aerosolRegime, condition, frost.windMph, tempC, solar.isDay]);
+
   const cloudCoverPct = useMemo(() => {
     if (wxOverride === 'auto' && weather.available && typeof weather.cloudCover === 'number') {
       return weather.cloudCover;
+    }
+    if (condition === 'blizzard' || condition === 'hurricane' || condition === 'tornado' || condition === 'volcanic_ash') {
+      return 95;
     }
     if (condition === 'cloudy' || condition === 'fog' || condition === 'freezing_fog' || condition === 'storm' || condition === 'snow') {
       return 86;
     }
     if (condition === 'rain' || condition === 'freezing_rain' || condition === 'hail' || condition === 'sleet') {
       return 74;
+    }
+    if (condition === 'wildfire' || condition === 'sandstorm') {
+      return 55;
     }
     return 18;
   }, [wxOverride, weather.available, weather.cloudCover, condition]);
@@ -1229,13 +1278,6 @@ export function AtmosphereProvider({
     if (!solar.isDay) return 0;
     return Math.round(Math.max(0, Math.sin((Math.max(0, solar.elevationDeg) * Math.PI) / 180) * 860 * (1 - (cloudCoverPct / 100) * 0.72)));
   }, [wxOverride, weather.available, weather.shortwaveWm2, solar.isDay, solar.elevationDeg, cloudCoverPct]);
-
-  const pressureHpa =
-    wxOverride === 'auto' && weather.available && typeof weather.surfacePressureHpa === 'number'
-      ? weather.surfacePressureHpa
-      : liveDerived.pressureHpa;
-
-  const tempC = useMemo(() => fahrenheitToCelsius(effectiveTempF), [effectiveTempF]);
   const air: AirProperties = useMemo(
     () => computeAirProperties(tempC, pressureHpa, humidityPct),
     [tempC, pressureHpa, humidityPct],
@@ -1267,6 +1309,12 @@ export function AtmosphereProvider({
   const visibilityKm = useMemo(() => {
     if (wxOverride === 'auto' && weather.available && typeof weather.visibilityM === 'number') {
       return Number(Math.max(0.05, weather.visibilityM / 1000).toFixed(2));
+    }
+    if (condition === 'blizzard') {
+      return Number(Math.max(0.08, 0.9 - intensity * 0.75).toFixed(2));
+    }
+    if (condition === 'sandstorm' || condition === 'volcanic_ash' || condition === 'wildfire') {
+      return Number(Math.max(0.12, 2.4 - intensity * 2.1).toFixed(2));
     }
     if (condition === 'fog' || condition === 'freezing_fog') {
       return Number(Math.max(0.12, 1.4 - intensity * 1.15).toFixed(2));
@@ -1301,13 +1349,14 @@ export function AtmosphereProvider({
       lat: location.lat,
       cloudCoverPct,
       tempC,
-      isRaining: condition === 'rain' || condition === 'storm',
+      isRaining: condition === 'rain' || condition === 'storm' || condition === 'hurricane',
       isFreezingFog: condition === 'freezing_fog',
-      isFrost: condition === 'frost' || condition === 'snow',
+      isFrost: condition === 'frost' || condition === 'snow' || condition === 'blizzard',
+      kpIndex: weather.kpIndex,
       date: now,
     });
     if (opticsOverride === 'none') {
-      return { rainbowStrength: 0, iceHaloStrength: 0, auroraStrength: 0, crepuscularStrength: 0, meteorShower: null };
+      return { rainbowStrength: 0, iceHaloStrength: 0, auroraStrength: 0, crepuscularStrength: 0, lightPillarStrength: 0, meteorShower: null };
     }
     if (opticsOverride === 'rainbow') {
       return { ...base, rainbowStrength: 0.9 };
@@ -1319,7 +1368,7 @@ export function AtmosphereProvider({
       return { ...base, auroraStrength: 0.92 };
     }
     return base;
-  }, [solar.elevationDeg, lunar.elevationDeg, lunar.illumination, location.lat, cloudCoverPct, tempC, condition, now, opticsOverride]);
+  }, [solar.elevationDeg, lunar.elevationDeg, lunar.illumination, location.lat, cloudCoverPct, tempC, condition, weather.kpIndex, now, opticsOverride]);
 
   const wxKind = useMemo(() => conditionToKind(condition), [condition]);
 

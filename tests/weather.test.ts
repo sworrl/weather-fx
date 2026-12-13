@@ -77,6 +77,7 @@ import {
   BASIN_FILL_LEVELS,
   CLEARING_METHODS,
   FooterBasinEngine,
+  mapConditionToBasinMode,
   PERFORMANCE_PROFILES,
   classifyHardwareTier,
   snapDisplayHz,
@@ -131,6 +132,13 @@ import {
   computeTopClearances,
   isElementVisibleAndUnclipped,
   isTransformCollapsedOrClipped,
+  computeRankineVortex,
+  computeBagnoldSaltation,
+  computeHollandCycloneWind,
+  computeTephraFallVelocityMs,
+  computeBlackbodyEmberRgb,
+  computeLightPillarStrength,
+  WeatherAudioEngine,
   type ActiveCollider,
 } from '../dist/core.js';
 import {
@@ -145,8 +153,8 @@ import {
 } from '../dist/updater.js';
 
 describe('weatherCatalog', () => {
-  it('defines all 14 weather conditions and derives live and manual states', () => {
-    assert.equal(WEATHER_CATALOG.length, 14);
+  it('defines all 20 weather conditions and derives live and manual states', () => {
+    assert.equal(WEATHER_CATALOG.length, 20);
     for (const meta of WEATHER_CATALOG) {
       assert.ok(isValidWeatherCondition(meta.id));
     }
@@ -2731,5 +2739,150 @@ describe('v1.13.0 photorealistic holiday sprite pack & local-first streaming', (
 
     setHolidayAssetBaseUrl('');
     assert.equal(getHolidayAssetBaseUrl(), DEFAULT_LOCAL_HOLIDAY_ASSET_BASE_URL);
+  });
+});
+
+describe('v1.15.0 extreme terrestrial weather, optics, WebGPU caps, carving, and audio', () => {
+  it('supports all 6 new extreme conditions with realistic WMO/NWS alert derivation', () => {
+    const newConditions = ['blizzard', 'tornado', 'hurricane', 'sandstorm', 'wildfire', 'volcanic_ash'] as const;
+    for (const cond of newConditions) {
+      assert.equal(isValidWeatherCondition(cond), true);
+      const ov = computeOverrideSurface(cond, 2);
+      assert.ok(typeof ov.frostPower === 'number');
+    }
+
+    const blizzard = deriveLiveWeatherAndPower(
+      { available: true, code: 75, tempF: 12, windMph: 38, windGustsMph: 48, snowfallCm: 3.5 },
+      null,
+    );
+    assert.equal(blizzard.condition, 'blizzard');
+
+    const tornado = deriveLiveWeatherAndPower(
+      {
+        available: true,
+        code: 95,
+        tempF: 78,
+        windMph: 28,
+        alerts: [{ event: 'Tornado Warning', severity: 'Extreme', headline: 'Radar confirmed tornado' }],
+      },
+      null,
+    );
+    assert.equal(tornado.condition, 'tornado');
+
+    const hurricane = deriveLiveWeatherAndPower(
+      {
+        available: true,
+        code: 65,
+        tempF: 80,
+        windMph: 80,
+        windGustsMph: 96,
+        alerts: [{ event: 'Hurricane Warning', severity: 'Extreme', headline: 'Category 2 eyewall' }],
+      },
+      null,
+    );
+    assert.equal(hurricane.condition, 'hurricane');
+
+    const dust = deriveLiveWeatherAndPower(
+      { available: true, code: 3, tempF: 96, windMph: 30, windGustsMph: 42, dustUgM3: 280 },
+      null,
+    );
+    assert.equal(dust.condition, 'sandstorm');
+
+    const fire = deriveLiveWeatherAndPower(
+      {
+        available: true,
+        code: 0,
+        tempF: 94,
+        windMph: 22,
+        pm25UgM3: 95,
+        alerts: [{ event: 'Red Flag Warning', severity: 'Severe', headline: 'Active wildfire smoke' }],
+      },
+      null,
+    );
+    assert.equal(fire.condition, 'wildfire');
+
+    const volcano = deriveLiveWeatherAndPower(
+      {
+        available: true,
+        code: 0,
+        tempF: 68,
+        alerts: [{ event: 'Volcanic Ashfall Advisory', severity: 'Extreme', headline: 'Tephra plume' }],
+      },
+      null,
+    );
+    assert.equal(volcano.condition, 'volcanic_ash');
+  });
+
+  it('computes Rankine vortex, Bagnold saltation, Holland cyclone, Wilson-Huang tephra, Planckian embers, and light pillars', () => {
+    const coreEdge = computeRankineVortex(45, 45, 72);
+    const outer = computeRankineVortex(180, 45, 72);
+    assert.ok(coreEdge.tangentialWindMs > outer.tangentialWindMs);
+    assert.ok(coreEdge.pressureDeficitHpa > outer.pressureDeficitHpa);
+
+    const stillSand = computeBagnoldSaltation(2.0);
+    assert.equal(stillSand.isSaltating, false);
+    assert.equal(stillSand.massFluxKgMS, 0);
+    const galeSand = computeBagnoldSaltation(22.0);
+    assert.equal(galeSand.isSaltating, true);
+    assert.ok(galeSand.massFluxKgMS > 0);
+    assert.ok(galeSand.frictionVelMs > galeSand.thresholdFrictionVelMs);
+
+    const rmwWind = computeHollandCycloneWind(35, 35, 62);
+    const farWind = computeHollandCycloneWind(150, 35, 62);
+    assert.ok(rmwWind > farWind);
+    assert.ok(rmwWind >= 55);
+
+    const coarseAsh = computeTephraFallVelocityMs(2.0);
+    const fineAsh = computeTephraFallVelocityMs(0.15);
+    assert.ok(coarseAsh > fineAsh);
+
+    const hotEmber = computeBlackbodyEmberRgb(2400);
+    const coolingEmber = computeBlackbodyEmberRgb(850);
+    assert.ok(hotEmber[0] >= coolingEmber[0]);
+    assert.ok(hotEmber[1] > coolingEmber[1]);
+
+    assert.equal(computeLightPillarStrength(-18, 4, false) > 0, true);
+    assert.equal(computeLightPillarStrength(5, 4, false), 0);
+
+    const nightGeoStorm = computeOpticalPhenomena({
+      solarElevDeg: -22,
+      lunarElevDeg: 15,
+      lunarIllumination: 0.2,
+      lat: 40.44,
+      tempC: -15,
+      cloudCoverPct: 10,
+      kpIndex: 6.5,
+    });
+    assert.ok(nightGeoStorm.auroraStrength > 0.25);
+    assert.ok(nightGeoStorm.lightPillarStrength > 0);
+  });
+
+  it('configures ultra 4K WebGPU caps while keeping potato WebGPU-free, supports audio default mute and pointer snow carving', () => {
+    assert.equal(PERFORMANCE_PROFILES.ultra.webgpuEnabled, true);
+    assert.equal(PERFORMANCE_PROFILES.ultra.dprCap, 3);
+    assert.equal(PERFORMANCE_PROFILES.ultra.maxParticlesCap, 2800);
+    assert.equal(PERFORMANCE_PROFILES.potato.webgpuEnabled, false);
+    assert.equal(PERFORMANCE_PROFILES.potato.webglEnabled, false);
+
+    const audio = new WeatherAudioEngine();
+    assert.equal(audio.isMuted(), true);
+    audio.update('storm', 1.2, 42);
+    audio.triggerThunder(0.9);
+    audio.destroy();
+
+    const basin = new FooterBasinEngine();
+    assert.equal(mapConditionToBasinMode('blizzard'), 'snow');
+    assert.equal(mapConditionToBasinMode('volcanic_ash'), 'snow');
+    assert.equal(mapConditionToBasinMode('hurricane'), 'water');
+    basin.resize(600, 160);
+    basin.setWeather(true, 'blizzard', 2, 'winter', 15, 18, 80);
+    const profile = basin.getSnowProfile();
+    for (let i = 0; i < profile.length; i++) {
+      profile[i] = 24;
+    }
+    const carved = basin.applyPointerCarve(300, 140, 260, -80);
+    assert.equal(carved, true);
+    const minDepth = Math.min(...profile);
+    assert.ok(minDepth < 24);
   });
 });

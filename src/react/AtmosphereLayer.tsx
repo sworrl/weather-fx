@@ -3,13 +3,17 @@ import { useAtmosphere } from './AtmosphereContext';
 import { useIsDark } from './useIsDark';
 import { WeatherPill, type WeatherPillProps } from './WeatherPill';
 import {
+  computeBagnoldSaltation,
+  computeBlackbodyEmberRgb,
   computeConvectiveLightningRate,
   computeEvaporationRate,
   computeMagnusAcceleration,
   computeParticleRelaxationTimeSec,
   computePsychrometrics,
   computeRaindropAspectRatio,
+  computeRankineVortex,
   computeStrouhalFlutterHz,
+  computeTephraFallVelocityMs,
   fahrenheitToCelsius,
   freshSnowDensityKgM3,
   hailTerminalVelocityMs,
@@ -23,6 +27,7 @@ import {
   selectCrystalHabitWeights,
   shouldPendantDropDetach,
 } from '../core/atmosphericPhysics';
+import { WeatherAudioEngine } from '../core/weatherAudio';
 import { resolveMotionPhysics } from '../core/deviceMotion';
 import { BASIN_FILL_LEVELS } from '../core/footerBasinEngine';
 import { getClearingMethodsForMode, type ClearingMethodId } from '../core/clearingCatalog';
@@ -846,6 +851,9 @@ export function AtmosphereLayer({
     commercialLicenseKey,
   } = useAtmosphere();
 
+  const audioRef = useRef<WeatherAudioEngine | null>(null);
+  const [soundEnabled, setSoundEnabled] = useState(false);
+
   const isDarkTheme = useIsDark();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const surfaceCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -1195,10 +1203,15 @@ export function AtmosphereLayer({
     const habitDiamMm = [3.6, 2.4, 2.1, 2.8, 2.2, 4.4] as const;
 
     let targetFlakes = 0;
-    const isSnowing = condition === 'snow' || condition === 'sleet';
+    const isSnowing = condition === 'snow' || condition === 'blizzard' || condition === 'sleet';
     const isDiamondDust = condition === 'frost' || condition === 'freezing_fog';
-    if (condition === 'snow') {
+    const isAshfall = condition === 'volcanic_ash';
+    if (condition === 'blizzard') {
+      targetFlakes = Math.round((28 + expCurve * 380) * dScale);
+    } else if (condition === 'snow') {
       targetFlakes = Math.round((8 + expCurve * 332) * dScale);
+    } else if (condition === 'volcanic_ash') {
+      targetFlakes = Math.round((16 + expCurve * 195) * dScale);
     } else if (condition === 'sleet') {
       targetFlakes = Math.round((6 + expCurve * 64) * dScale);
     } else if (isDiamondDust) {
@@ -1211,20 +1224,26 @@ export function AtmosphereLayer({
       const ar = habitAreaRatio[variant]!;
       const mMg = habitMassMg[variant]! * (0.65 + depth * 0.75);
       const dMm = habitDiamMm[variant]! * (0.7 + depth * 0.6);
-      const vtMs = heymsfieldWestbrookFallSpeedMs(dMm, ar, mMg, tempC, pressureHpa, liveRh);
-      const fallSpeedPx = isDiamondDust ? 10 + vtMs * 16 * (0.45 + effInt * 0.6) : 14 + vtMs * 34 * (0.55 + effInt * 0.65);
+      const vtMs = isAshfall
+        ? computeTephraFallVelocityMs(0.35 + depth * 0.75, 0.55)
+        : heymsfieldWestbrookFallSpeedMs(dMm, ar, mMg, tempC, pressureHpa, liveRh);
+      const fallSpeedPx = isDiamondDust
+        ? 10 + vtMs * 16 * (0.45 + effInt * 0.6)
+        : isAshfall
+          ? 24 + vtMs * 28 * (0.55 + effInt * 0.65)
+          : 14 + vtMs * 34 * (0.55 + effInt * 0.65);
       return {
         x: Math.random() * W,
         y: Math.random() * H,
         vx: 0,
         vy: fallSpeedPx,
         vtMs: Math.max(0.18, vtMs),
-        r: isDiamondDust ? 0.6 + depth * 1.4 : 0.9 + depth * (1.5 + effInt * 1.1),
+        r: isDiamondDust ? 0.6 + depth * 1.4 : isAshfall ? 1.1 + depth * 1.9 : 0.9 + depth * (1.5 + effInt * 1.1),
         depth,
         fallSpeedPx,
         phase: Math.random() * Math.PI * 2,
         swayFreq: 0.7 + Math.random() * 1.1,
-        swayAmp: (isSnowing ? 9 : 4) + depth * (condition === 'snow' ? 10 + effInt * 22 : 12),
+        swayAmp: (isSnowing ? 9 : 4) + depth * (condition === 'snow' || condition === 'blizzard' ? 10 + effInt * 22 : 12),
         rot: Math.random() * Math.PI * 2,
         rotSpeed: (Math.random() - 0.5) * (variant === 0 ? 1.1 : 1.7),
         variant,
@@ -1233,7 +1252,9 @@ export function AtmosphereLayer({
     });
 
     let targetDrops = 0;
-    if (condition === 'rain' || condition === 'freezing_rain') {
+    if (condition === 'hurricane') {
+      targetDrops = Math.round((34 + expCurve * 410) * dScale);
+    } else if (condition === 'rain' || condition === 'freezing_rain') {
       targetDrops = Math.round((14 + expCurve * 346) * dScale);
     } else if (condition === 'storm') {
       targetDrops = Math.round((24 + expCurve * 356) * dScale);
@@ -1245,7 +1266,12 @@ export function AtmosphereLayer({
 
     const isSolidPellet = condition === 'hail' || condition === 'sleet';
     const windRadScreen = (windAngleDeg * Math.PI) / 180;
-    const rainSkewBase = Math.cos(windRadScreen) * Math.min(0.42, (baseWindMph / 45) * 0.34 + (condition === 'storm' || condition === 'hail' ? 0.08 : 0.03));
+    const rainSkewBase =
+      Math.cos(windRadScreen) *
+      Math.min(
+        0.58,
+        (baseWindMph / 45) * 0.34 + (condition === 'hurricane' ? 0.22 : condition === 'storm' || condition === 'hail' ? 0.08 : 0.03),
+      );
 
     const drops: PrecipDrop[] = Array.from({ length: targetDrops }, () => {
       const depth = 0.32 + Math.random() * 0.68;
@@ -1283,7 +1309,9 @@ export function AtmosphereLayer({
     const splashes: SplashRing[] = [];
 
     const targetRibbons =
-      condition === 'wind' ? Math.round((2 + expCurve * 22) * (isMobile ? 0.7 : 1)) : 0;
+      condition === 'wind' || condition === 'tornado' || condition === 'hurricane' || condition === 'blizzard'
+        ? Math.round((2 + expCurve * 24) * (isMobile ? 0.7 : 1))
+        : 0;
     const ribbons: WindRibbon[] = Array.from({ length: targetRibbons }, () => ({
       x: Math.random() * W,
       y: 40 + Math.random() * (H - 80),
@@ -1306,10 +1334,13 @@ export function AtmosphereLayer({
     const hasBlowingSnow = secondaryHazardsRef.current.includes('blowing_snow');
     let targetMotes = 0;
     if (condition === 'wind') targetMotes = Math.round((5 + expCurve * 58) * dScale);
+    else if (condition === 'tornado') targetMotes = Math.round((28 + expCurve * 78) * dScale);
+    else if (condition === 'sandstorm') targetMotes = Math.round((34 + expCurve * 96) * dScale);
+    else if (condition === 'wildfire') targetMotes = Math.round((22 + expCurve * 84) * dScale);
     else if (condition === 'heat') targetMotes = Math.round((6 + expCurve * 56) * dScale);
     else if (condition === 'haze') targetMotes = Math.round((8 + expCurve * 64) * dScale);
     else if (condition === 'fog') targetMotes = Math.round((6 + expCurve * 48) * dScale);
-    if (aerosolRegime === 'wildfire_smoke' || aerosolRegime === 'blowing_dust' || aerosolRegime === 'pollen') {
+    if (aerosolRegime === 'wildfire_smoke' || aerosolRegime === 'blowing_dust' || aerosolRegime === 'pollen' || aerosolRegime === 'volcanic_ash') {
       targetMotes = Math.max(targetMotes, Math.round((24 + expCurve * 38) * dScale));
     } else if (hasBlowingSnow) {
       targetMotes = Math.max(targetMotes, Math.round(28 * dScale));
@@ -1319,33 +1350,42 @@ export function AtmosphereLayer({
       condition === 'haze' ||
       condition === 'fog' ||
       condition === 'heat' ||
-      aerosolRegime === 'wildfire_smoke' ||
       aerosolRegime === 'urban_haze' ||
-      aerosolRegime === 'pollen';
+      aerosolRegime === 'pollen' ||
+      (aerosolRegime === 'wildfire_smoke' && condition !== 'wildfire');
+
+    const bagnoldRate = condition === 'sandstorm' ? computeBagnoldSaltation(baseWindMph * 0.44704, 0.22) : null;
+    const saltationPush = bagnoldRate && bagnoldRate.isSaltating ? Math.min(260, 120 + bagnoldRate.massFluxKgMS * 480) : 140;
 
     const envMotes: AmbientMote[] = Array.from({ length: targetMotes }, (_, i) => ({
       x: Math.random() * W,
-      y: aerosolRegime === 'blowing_dust' || hasBlowingSnow ? H * (0.55 + Math.random() * 0.43) : Math.random() * H,
+      y: condition === 'sandstorm' || aerosolRegime === 'blowing_dust' || hasBlowingSnow ? H * (0.42 + Math.random() * 0.56) : Math.random() * H,
       vy:
-        condition === 'heat'
-          ? -(6 + Math.random() * 10)
-          : aerosolRegime === 'wildfire_smoke'
-            ? 2 + Math.random() * 6
-            : aerosolRegime === 'pollen'
-              ? (Math.random() - 0.5) * 6
-              : (Math.random() - 0.5) * 8,
+        condition === 'wildfire'
+          ? -(26 + Math.random() * 44)
+          : condition === 'heat'
+            ? -(6 + Math.random() * 10)
+            : aerosolRegime === 'wildfire_smoke'
+              ? -(6 + Math.random() * 14)
+              : aerosolRegime === 'pollen'
+                ? (Math.random() - 0.5) * 6
+                : (Math.random() - 0.5) * 8,
       vx:
-        condition === 'wind' || aerosolRegime === 'blowing_dust' || hasBlowingSnow
-          ? (Math.cos(windRadScreen) || 1) * (150 + power * 65 + Math.random() * 90)
-          : isCalmAerosol
-            ? (Math.cos(windRadScreen) || 1) * (8 + Math.random() * 14)
-            : (Math.random() - 0.5) * 10,
+        condition === 'sandstorm'
+          ? (Math.cos(windRadScreen) || 1) * (saltationPush + power * 75 + Math.random() * 120)
+          : condition === 'wind' || aerosolRegime === 'blowing_dust' || hasBlowingSnow
+            ? (Math.cos(windRadScreen) || 1) * (150 + power * 65 + Math.random() * 90)
+            : isCalmAerosol
+              ? (Math.cos(windRadScreen) || 1) * (8 + Math.random() * 14)
+              : (Math.random() - 0.5) * 14,
       r:
-        condition === 'wind'
-          ? 2.6 + Math.random() * 2.4
-          : aerosolRegime === 'pollen'
-            ? 1.2 + Math.random() * 1.4
-            : 1.0 + Math.random() * 1.6,
+        condition === 'wind' || condition === 'tornado'
+          ? 2.4 + Math.random() * 2.4
+          : condition === 'wildfire'
+            ? 1.2 + Math.random() * 2.1
+            : aerosolRegime === 'pollen'
+              ? 1.2 + Math.random() * 1.4
+              : 1.0 + Math.random() * 1.6,
       phase: Math.random() * Math.PI * 2,
       freq: isCalmAerosol && condition !== 'wind' ? 0.22 + Math.random() * 0.35 : 0.9 + Math.random() * 1.6,
       colorIdx: i % 5,
@@ -1354,7 +1394,7 @@ export function AtmosphereLayer({
       pitch: Math.random() * Math.PI * 2,
       pitchSpeed: (Math.random() - 0.5) * 6.5,
       species: pickLeafSpecies(i, season === 'spring'),
-      leaf: condition === 'wind' && season === 'fall',
+      leaf: (condition === 'wind' && season === 'fall') || (condition === 'tornado' && i % 2 === 0),
       petal: condition === 'wind' && season === 'spring',
     }));
 
@@ -1552,10 +1592,10 @@ export function AtmosphereLayer({
         }
       }
 
-      if (condition === 'snow' && effInt >= 0.78) {
+      if ((condition === 'snow' || condition === 'blizzard') && effInt >= 0.72) {
         // Koschmieder visibility extinction veil on extreme heavy snow / blizzard
-        const visKm = Math.max(0.18, 1.4 - (effInt - 0.78) * 5.2);
-        const whiteoutA = koschmiederOpticalAlpha(visKm, 0.08) * 0.42;
+        const visKm = Math.max(0.14, 1.4 - (effInt - 0.72) * 4.6);
+        const whiteoutA = koschmiederOpticalAlpha(visKm, 0.08) * (condition === 'blizzard' ? 0.55 : 0.42);
         const g = ctx.createLinearGradient(0, 0, 0, H);
         g.addColorStop(0, isDark ? `rgba(203, 213, 225, ${whiteoutA.toFixed(3)})` : `rgba(241, 245, 249, ${(whiteoutA * 1.4).toFixed(3)})`);
         g.addColorStop(1, isDark ? `rgba(148, 163, 184, ${(whiteoutA * 0.4).toFixed(3)})` : `rgba(226, 232, 240, ${(whiteoutA * 0.55).toFixed(3)})`);
@@ -1704,7 +1744,7 @@ export function AtmosphereLayer({
               ctx.lineTo(f.x, f.y + f.r * 2.2);
               ctx.stroke();
             }
-          } else if (f.depth > 0.52 && atlas[f.variant] && perf.tier !== 'potato') {
+          } else if (!isAshfall && f.depth > 0.52 && atlas[f.variant] && perf.tier !== 'potato') {
             const sz = 6 + f.depth * (6.5 + power * 1.4);
             const cos = Math.cos(f.rot);
             const sin = Math.sin(f.rot);
@@ -1718,6 +1758,12 @@ export function AtmosphereLayer({
               currentDpr * f.y,
             );
             ctx.drawImage(atlas[f.variant]!, -sz * 0.5, -sz * 0.5, sz, sz);
+          } else if (isAshfall) {
+            ctx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
+            ctx.fillStyle = f.iceBlue ? `rgba(100,116,139,${(baseA * 0.85).toFixed(3)})` : `rgba(51,65,85,${(baseA * 0.92).toFixed(3)})`;
+            ctx.beginPath();
+            ctx.ellipse(f.x, f.y, f.r * 1.35, f.r * 0.72, f.rot, 0, Math.PI * 2);
+            ctx.fill();
           } else if (f.iceBlue) {
             dotIce.push(f.x, f.y, f.r);
           } else if (baseA > 0.52) {
@@ -1977,11 +2023,12 @@ export function AtmosphereLayer({
         }
       }
 
-      if (condition === 'storm') {
+      if (condition === 'storm' || condition === 'tornado' || (condition === 'volcanic_ash' && power >= 3)) {
         if (now >= nextBoltAt) {
           const bolt = generateLightningBolt(W, H, power, undefined, lightningProfile.icFraction);
           bolts.push(bolt);
           flashAlpha = bolt.flashStrength;
+          audioRef.current?.triggerThunder(bolt.flashStrength);
           nextBoltAt = now + boltIntervalMs * (0.55 + Math.random() * 0.9);
         }
 
@@ -2078,6 +2125,7 @@ export function AtmosphereLayer({
       }
 
       if (envMotes.length > 0) {
+        const funnelCenterX = W * (0.5 + Math.sin(timeSec * 0.22) * 0.16);
         for (let i = 0; i < envMotes.length; i++) {
           const m = envMotes[i]!;
           m.phase += dt * m.freq;
@@ -2095,8 +2143,21 @@ export function AtmosphereLayer({
           const swayAmpY = isBotanical ? 10 : 2.4;
           const effIx = motionActive && Math.abs(motionVec.ix) > 0.08 ? motionVec.ix * (isBotanical ? 220 : 95) : 0;
           const effIy = motionActive && Math.abs(motionVec.iy) > 0.08 ? motionVec.iy * (isBotanical ? 220 : 95) : 0;
-          m.x += (m.vx + curl.vx * curlScaleX + Math.sin(m.phase) * swayAmpX + (motionActive ? gX * moteG : 0) + effIx + mag.ax) * dt + force.dvx * dt * (isBotanical ? 18 : 6);
-          m.y += (m.vy + curl.vy * curlScaleY + Math.cos(m.phase * 0.8) * swayAmpY + (motionActive ? gY * moteG : 0) + effIy + mag.ay) * dt + force.dvy * dt * (isBotanical ? 14 : 5);
+
+          if (condition === 'tornado') {
+            const dx = m.x - funnelCenterX;
+            const rk = computeRankineVortex(Math.abs(dx) * 0.5, 42, 42 + power * 18);
+            const orbitSign = dx >= 0 ? -1 : 1;
+            m.x += (orbitSign * rk.tangentialWindMs * 3.8 + Math.sin(m.phase * 2.4) * rk.radialInflowMs * 4.5) * dt;
+            m.y += (-(18 + rk.tangentialWindMs * 0.65) + Math.cos(m.phase) * 14) * dt;
+            if (m.y < -12) {
+              m.y = H * (0.72 + Math.random() * 0.25);
+              m.x = funnelCenterX + (Math.random() - 0.5) * Math.min(W * 0.45, 320);
+            }
+          } else {
+            m.x += (m.vx + curl.vx * curlScaleX + Math.sin(m.phase) * swayAmpX + (motionActive ? gX * moteG : 0) + effIx + mag.ax) * dt + force.dvx * dt * (isBotanical ? 18 : 6);
+            m.y += (m.vy + curl.vy * curlScaleY + Math.cos(m.phase * 0.8) * swayAmpY + (motionActive ? gY * moteG : 0) + effIy + mag.ay) * dt + force.dvy * dt * (isBotanical ? 14 : 5);
+          }
           if ((m.leaf || m.petal) && gY > 0.15 && physics.trySettleLeaf(m.x, m.y, m.r, m.colorIdx, Boolean(m.petal))) {
             const sp = respawnOnUphillEdge(W, H, m.vx + gX * moteG, m.vy + gY * moteG, 14);
             m.x = sp.x;
@@ -2121,6 +2182,26 @@ export function AtmosphereLayer({
               isDark: isDarkTheme,
               shadow: false,
             });
+          } else if (condition === 'wildfire') {
+            const tempK = 650 + (0.5 + 0.5 * Math.sin(m.phase)) * 520;
+            const [er, eg, eb] = computeBlackbodyEmberRgb(tempK);
+            const ea = (0.45 + 0.5 * (0.5 + 0.5 * Math.sin(m.phase * 1.7))) * (0.6 + power * 0.1);
+            ctx.beginPath();
+            ctx.arc(m.x, m.y, m.r * 1.9, 0, Math.PI * 2);
+            ctx.fillStyle = `rgba(${er},${eg},${eb},${(ea * 0.28).toFixed(3)})`;
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
+            ctx.fillStyle = `rgba(${er},${eg},${eb},${Math.min(0.96, ea).toFixed(3)})`;
+            ctx.fill();
+          } else if (condition === 'sandstorm') {
+            const sa = (0.24 + 0.28 * (0.5 + 0.5 * Math.sin(m.phase))) * (0.6 + power * 0.12);
+            ctx.strokeStyle = `rgba(217,155,72,${sa.toFixed(3)})`;
+            ctx.lineWidth = Math.max(0.8, m.r * 0.72);
+            ctx.beginPath();
+            ctx.moveTo(m.x, m.y);
+            ctx.lineTo(m.x - (10 + power * 5), m.y + 1.5);
+            ctx.stroke();
           } else {
             const col =
               aerosolRegime === 'wildfire_smoke'
@@ -2421,6 +2502,24 @@ export function AtmosphereLayer({
   const displayLocation = locationLabel ?? locationName;
   const auraPrimary = activeEvents[0]?.glow ?? 'rgba(56, 189, 248, 0.25)';
   const auraSecondary = activeEvents[1]?.glow ?? activeEvents[0]?.accentSoft ?? 'rgba(251, 191, 36, 0.2)';
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.update({
+      enabled,
+      condition,
+      intensity,
+      windMph: frost.windMph,
+    });
+  }, [enabled, condition, intensity, frost.windMph, soundEnabled]);
+
+  useEffect(() => {
+    return () => {
+      audioRef.current?.destroy();
+      audioRef.current = null;
+    };
+  }, []);
 
   return (
     <>
@@ -2751,6 +2850,23 @@ export function AtmosphereLayer({
                     {op.label}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  data-wfx-ignore
+                  onClick={() => {
+                    if (!audioRef.current) audioRef.current = new WeatherAudioEngine();
+                    const nextMuted = soundEnabled;
+                    void audioRef.current.setMuted(nextMuted).then((actuallyMuted) => {
+                      setSoundEnabled(!actuallyMuted);
+                      if (!actuallyMuted) {
+                        audioRef.current?.update({ enabled, condition, intensity, windMph: frost.windMph });
+                      }
+                    });
+                  }}
+                  className={`wfx-studio-chip ${soundEnabled ? 'wfx-studio-chip--active' : ''}`}
+                >
+                  {soundEnabled ? 'Audio: On' : 'Audio: Muted'}
+                </button>
               </div>
 
               <p className="wfx-studio-section">

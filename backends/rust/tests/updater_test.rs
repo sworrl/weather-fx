@@ -6,15 +6,18 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{TimeZone, Utc};
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
+use tar::{Builder, Header};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use weather_fx_updater::{
-    build_router, evaluate_decision, is_within_maintenance_window, sha256_hex, MaintenanceWindow,
-    ManagerConfig, Manifest, Policy, WeatherFxManager,
+    build_router, evaluate_decision, extract_holidays_tar_gz, is_within_maintenance_window,
+    sha256_hex, MaintenanceWindow, ManagerConfig, Manifest, Policy, WeatherFxManager,
 };
 
 #[derive(Clone)]
@@ -313,4 +316,87 @@ async fn end_to_end_pull_verify_webhook_rollback_and_http() {
         .unwrap();
     assert_eq!(rb_resp.status(), reqwest::StatusCode::OK);
     assert_eq!(mgr.status().await.active_version, "1.1.0");
+}
+
+#[tokio::test]
+async fn holidays_tar_extracts_valid_sprites_ignores_traversal_and_serves_webp() {
+    let dir = TempDir::new().unwrap();
+    let mgr = Arc::new(
+        WeatherFxManager::new(ManagerConfig {
+            data_dir: dir.path().to_path_buf(),
+            github_api_base: Some("http://127.0.0.1:1".to_string()),
+            ..ManagerConfig::default()
+        })
+        .unwrap(),
+    );
+
+    let fake_webp = b"RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    {
+        let mut tar = Builder::new(&mut gz);
+
+        // Valid sprite entry
+        let mut h1 = Header::new_gnu();
+        h1.set_size(fake_webp.len() as u64);
+        h1.set_mode(0o644);
+        tar.append_data(&mut h1, "holidays/hanukkah/01.webp", fake_webp.as_slice())
+            .unwrap();
+
+        // Entry with parent traversal written directly into ustar name field
+        let mut h_evil = Header::new_gnu();
+        let evil_name = b"../evil/01.webp";
+        let name_slot = &mut h_evil.as_old_mut().name;
+        name_slot[..evil_name.len()].copy_from_slice(evil_name);
+        h_evil.set_size(fake_webp.len() as u64);
+        h_evil.set_mode(0o644);
+        h_evil.set_cksum();
+        tar.append(&h_evil, fake_webp.as_slice()).unwrap();
+
+        tar.finish().unwrap();
+    }
+    let tar_gz_bytes = gz.finish().unwrap();
+
+    let dest_holidays = mgr.base_dir().join("holidays");
+    extract_holidays_tar_gz(&tar_gz_bytes, &dest_holidays).unwrap();
+
+    assert!(dest_holidays.join("hanukkah").join("01.webp").is_file());
+    assert!(!mgr.base_dir().join("evil").exists());
+    assert!(!dest_holidays.join("evil").exists());
+
+    let router = build_router(mgr.clone(), None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let ok_resp = client
+        .get(format!("http://{addr}/weather-fx-runtime/holidays/hanukkah/01.webp"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        ok_resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
+        "image/webp"
+    );
+    assert_eq!(ok_resp.bytes().await.unwrap().as_ref(), fake_webp.as_slice());
+
+    let bad_resp = client
+        .get(format!("http://{addr}/weather-fx-runtime/holidays/hanukkah/bad.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let mf_resp = client
+        .get(format!("http://{addr}/weather-fx-runtime/manifest.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mf_resp.status(), reqwest::StatusCode::OK);
+    let mf_json: serde_json::Value = mf_resp.json().await.unwrap();
+    assert_eq!(mf_json["holidaysUrl"], "/weather-fx-runtime/holidays");
+    assert_eq!(mf_json["assets"]["holidays"], "/weather-fx-runtime/holidays");
 }

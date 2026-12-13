@@ -13,10 +13,22 @@
 
 export type MotionPermissionState = 'granted' | 'prompt' | 'denied' | 'unsupported';
 
+export interface NativeSensorBridgePayload {
+  gx?: number | undefined;
+  gy?: number | undefined;
+  gz?: number | undefined;
+  ix?: number | undefined;
+  iy?: number | undefined;
+  iz?: number | undefined;
+  pressureHpa?: number | undefined;
+  batterySaver?: boolean | undefined;
+}
+
 export type MotionSensorSource =
   | 'generic-sensor'
   | 'devicemotion-fused'
   | 'deviceorientation'
+  | 'native-bridge'
   | 'simulated'
   | 'none';
 
@@ -796,6 +808,41 @@ export class DeviceMotionController {
     if (this.listenersAttached || typeof window === 'undefined') return;
     window.addEventListener('devicemotion', this.onDeviceMotion, { passive: true });
     window.addEventListener('deviceorientation', this.onDeviceOrientation, { passive: true });
+    (window as unknown as {
+      __WFX_NATIVE_SENSORS__?: {
+        push?: (sample: NativeSensorBridgePayload) => void;
+      };
+    }).__WFX_NATIVE_SENSORS__ = {
+      push: (sample: NativeSensorBridgePayload) => {
+        if (this.simulatedTiltDeg !== null) return;
+        const gx = typeof sample.gx === 'number' ? sample.gx : this.state.gravityX ?? 0;
+        const gy = typeof sample.gy === 'number' ? sample.gy : this.state.gravityY ?? 1;
+        const gz = typeof sample.gz === 'number' ? sample.gz : this.state.gravityZ ?? 0;
+        const norm = normalize3(gx, gy, gz);
+        const ix = typeof sample.ix === 'number' ? clamp(sample.ix, -3, 3) : 0;
+        const iy = typeof sample.iy === 'number' ? clamp(sample.iy, -3, 3) : 0;
+        const iz = typeof sample.iz === 'number' ? clamp(sample.iz, -3, 3) : 0;
+        const inPlane = Math.min(1, Math.hypot(norm.x, norm.y));
+        const res: ComputedMotionSample = {
+          tiltX: clamp(norm.x, -1, 1),
+          tiltY: clamp(norm.y, -1, 1),
+          gravityX: norm.x,
+          gravityY: norm.y,
+          gravityZ: norm.z,
+          inPlaneGravityMag: inPlane,
+          gravityAngleRad: Math.atan2(norm.x, norm.y),
+          joltX: ix,
+          joltY: iy,
+          shakeG: Math.hypot(ix, iy, iz),
+          accelX: ix,
+          accelY: iy,
+          accelZ: iz,
+          angularVelZ: 0,
+        };
+        this.lastSampleAt = performance.now();
+        this.applyComputedSample(res, 'native-bridge');
+      },
+    };
     this.attachGenericSensors();
     this.listenersAttached = true;
   }

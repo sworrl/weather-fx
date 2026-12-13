@@ -9,6 +9,7 @@ export interface PerformanceProfile {
   maxParticlesCap: number;
   dprCap: number;
   webglEnabled: boolean;
+  webgpuEnabled: boolean;
   webglScale: number;
   webglQuality: number;
   webglFps: number;
@@ -35,6 +36,7 @@ export const PERFORMANCE_PROFILES: Readonly<Record<PerformanceTier, PerformanceP
     maxParticlesCap: 96,
     dprCap: 1,
     webglEnabled: false,
+    webgpuEnabled: false,
     webglScale: 0,
     webglQuality: 0.25,
     webglFps: 60,
@@ -57,6 +59,7 @@ export const PERFORMANCE_PROFILES: Readonly<Record<PerformanceTier, PerformanceP
     maxParticlesCap: 240,
     dprCap: 1.25,
     webglEnabled: true,
+    webgpuEnabled: false,
     webglScale: 0.42,
     webglQuality: 0.45,
     webglFps: 60,
@@ -79,6 +82,7 @@ export const PERFORMANCE_PROFILES: Readonly<Record<PerformanceTier, PerformanceP
     maxParticlesCap: 540,
     dprCap: 1.5,
     webglEnabled: true,
+    webgpuEnabled: false,
     webglScale: 0.65,
     webglQuality: 0.72,
     webglFps: 120,
@@ -101,6 +105,7 @@ export const PERFORMANCE_PROFILES: Readonly<Record<PerformanceTier, PerformanceP
     maxParticlesCap: 1100,
     dprCap: 2,
     webglEnabled: true,
+    webgpuEnabled: true,
     webglScale: 0.88,
     webglQuality: 0.9,
     webglFps: 240,
@@ -117,12 +122,13 @@ export const PERFORMANCE_PROFILES: Readonly<Record<PerformanceTier, PerformanceP
   },
   ultra: {
     tier: 'ultra',
-    label: 'Flagship Uncapped 240fps+',
-    shortLabel: 'Ultra 240+',
-    particleScale: 1.35,
-    maxParticlesCap: 1600,
-    dprCap: 2.5,
+    label: 'Flagship Uncapped 240fps+ 4K',
+    shortLabel: 'Ultra 4K 240+',
+    particleScale: 1.45,
+    maxParticlesCap: 2800,
+    dprCap: 3,
     webglEnabled: true,
+    webgpuEnabled: true,
     webglScale: 1,
     webglQuality: 1,
     webglFps: 360,
@@ -165,6 +171,7 @@ export interface HardwareCapabilities {
   isLowEndGpu: boolean;
   isDiscreteHighGpu: boolean;
   isFlagshipGpu?: boolean | undefined;
+  hasWebGpu?: boolean | undefined;
   cpuBenchMs: number;
   displayHz: number;
   dpr: number;
@@ -306,6 +313,7 @@ export function probeHardwareCapabilities(): HardwareCapabilities {
     || (!isMobile && cores <= 4 && memoryGb !== null && memoryGb <= 1 && !glProbe.isDiscreteHighGpu);
   const cpuBenchMs = runCpuMicroBench();
 
+  const hasWebGpu = hasNav && typeof (navigator as Navigator & { gpu?: unknown }).gpu === 'object';
   return {
     cores,
     memoryGb,
@@ -317,6 +325,7 @@ export function probeHardwareCapabilities(): HardwareCapabilities {
     isLowEndGpu: glProbe.isLowEndGpu,
     isDiscreteHighGpu: glProbe.isDiscreteHighGpu,
     isFlagshipGpu: glProbe.isFlagshipGpu,
+    hasWebGpu,
     cpuBenchMs,
     displayHz: 60,
     dpr,

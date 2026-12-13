@@ -170,18 +170,24 @@ const DEFAULT_BRAND: Required<Omit<BasinBrandConfig, 'clearButtonLabels'>> = {
 export function mapConditionToBasinMode(condition: WeatherCondition): BasinMode {
   switch (condition) {
     case 'snow':
+    case 'blizzard':
     case 'sleet':
+    case 'volcanic_ash':
       return 'snow';
     case 'rain':
     case 'storm':
+    case 'hurricane':
       return 'water';
     case 'freezing_rain':
     case 'hail':
       return 'ice';
     case 'wind':
+    case 'tornado':
       return 'leaves';
     case 'fog':
     case 'freezing_fog':
+    case 'sandstorm':
+    case 'wildfire':
       return 'mist';
     default:
       return 'dry';
@@ -926,33 +932,22 @@ export class FooterBasinEngine {
     if (mode === 'water' && (this.waterH[bin] ?? 0) > 2 && y >= this.height - (this.waterH[bin] ?? 0) - 28) {
       const imp = Math.max(-180, Math.min(180, this.pointer.vy * 0.14));
       this.waterV[bin] = (this.waterV[bin] ?? 0) + imp;
-    } else if (
-      mode === 'snow' &&
-      this.pointer.speed > 35 &&
-      y >= this.height - Math.max(52, (this.snowBins[bin] ?? 0) + 28)
-    ) {
-      for (let k = Math.max(0, bin - 4); k <= Math.min(this.binsCount - 1, bin + 4); k++) {
-        const cur = this.snowBins[k] ?? 0;
-        if (cur > 0.5) {
-          const factor = 1 - Math.abs(k - bin) / 5;
-          const cut = cur * 0.22 * factor;
-          this.snowBins[k] = Math.max(0, cur - cut);
-          if (Math.random() < 0.35 && this.particles.length < 240) {
-            this.particles.push({
-              x: k * BIN_W,
-              y: this.height - cur,
-              vx: this.pointer.vx * 0.28 + (Math.random() - 0.5) * 80,
-              vy: -55 - Math.random() * 65,
-              r: 1.5 + Math.random() * 1.8,
-              age: 0,
-              maxAge: 0.65,
-              kind: 'snow',
-              rot: 0,
-              rotSpeed: 0,
-              iceBlue: Math.random() > 0.5,
-            });
-          }
-        }
+    } else if (mode === 'snow' && this.pointer.speed > 35) {
+      if (this.applyPointerCarve(x, y, this.pointer.vx, this.pointer.vy) && this.particles.length < 240 && Math.random() < 0.45) {
+        const cur = this.snowBins[bin] ?? 0;
+        this.particles.push({
+          x: bin * BIN_W,
+          y: this.height - cur,
+          vx: this.pointer.vx * 0.28 + (Math.random() - 0.5) * 80,
+          vy: -55 - Math.random() * 65,
+          r: 1.5 + Math.random() * 1.8,
+          age: 0,
+          maxAge: 0.65,
+          kind: 'snow',
+          rot: 0,
+          rotSpeed: 0,
+          iceBlue: Math.random() > 0.5,
+        });
       }
     } else if (mode === 'leaves' && this.pointer.speed > 35) {
       for (let i = 0; i < this.leaves.length; i++) {
@@ -1046,6 +1041,42 @@ export class FooterBasinEngine {
       let sum = 0;
       for (let i = 0; i < this.binsCount; i++) sum += this.mistDensity[i] ?? 0;
       return sum / this.binsCount > 0.08;
+    }
+    return false;
+  }
+
+  /** Direct cursor/touch carving through settled basin snow/ash piles. */
+  public applyPointerCarve(canvasX: number, canvasY: number, vxPxSec: number, vyPxSec: number): boolean {
+    if (this.binsCount < 4) return false;
+    const mode = this.effectiveMode();
+    if (mode !== 'snow') return false;
+    const center = Math.floor(canvasX / BIN_W);
+    if (center < 0 || center >= this.binsCount) return false;
+    const centerDepth = this.snowBins[center] ?? 0;
+    if (centerDepth < 2 || canvasY < this.height - centerDepth - 24) return false;
+
+    const speed = Math.hypot(vxPxSec, vyPxSec);
+    if (speed < 18) return false;
+    const dir = vxPxSec >= 0 ? 1 : -1;
+    let moved = 0;
+    const radiusBins = 3;
+    const maxDepth = this.getTargetDepthPx();
+    for (let k = -radiusBins; k <= radiusBins; k++) {
+      const idx = center + k;
+      if (idx < 0 || idx >= this.binsCount) continue;
+      const cur = this.snowBins[idx] ?? 0;
+      if (cur < 1.5) continue;
+      const falloff = 1 - Math.abs(k) / (radiusBins + 1);
+      const take = Math.min(cur - 0.8, Math.min(5.5, (speed / 280) * 3.2) * falloff);
+      if (take <= 0.15) continue;
+      this.snowBins[idx] = cur - take;
+      const pushIdx = Math.max(0, Math.min(this.binsCount - 1, idx + dir * (radiusBins + 1)));
+      this.snowBins[pushIdx] = Math.min(maxDepth, (this.snowBins[pushIdx] ?? 0) + take * 0.72);
+      this.snowU[pushIdx] = Math.max(-420, Math.min(420, (this.snowU[pushIdx] ?? 0) + dir * 75));
+      moved += take;
+    }
+    if (moved > 0.2) {
+      return true;
     }
     return false;
   }
@@ -2357,9 +2388,15 @@ export class FooterBasinEngine {
     ctx.closePath();
 
     const g = ctx.createLinearGradient(0, H - Math.max(48, maxSnow), 0, H);
-    g.addColorStop(0, '#ffffff');
-    g.addColorStop(0.55, '#e8f3ff');
-    g.addColorStop(1, isDark ? '#b8cee6' : '#cfe2f7');
+    if (this.condition === 'volcanic_ash') {
+      g.addColorStop(0, '#94a3b8');
+      g.addColorStop(0.55, '#475569');
+      g.addColorStop(1, isDark ? '#1e293b' : '#334155');
+    } else {
+      g.addColorStop(0, '#ffffff');
+      g.addColorStop(0.55, '#e8f3ff');
+      g.addColorStop(1, isDark ? '#b8cee6' : '#cfe2f7');
+    }
     ctx.fillStyle = g;
     ctx.fill();
 

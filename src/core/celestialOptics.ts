@@ -83,6 +83,7 @@ export interface OpticalPhenomena {
   iceHaloStrength: number;
   auroraStrength: number;
   crepuscularStrength: number;
+  lightPillarStrength: number;
   meteorShower: MeteorShowerInfo | null;
 }
 
@@ -464,14 +465,21 @@ export function computeOpticalPhenomena(input: OpticalPhenomenaInput): OpticalPh
     iceHaloStrength = clamp(coldBoost * sourceFactor * 0.85, 0, 1);
   }
 
-  // Aurora: astronomical/deep night, clear-to-partly-cloudy, high latitude or elevated Kp
+  // Aurora: astronomical/deep night, clear-to-partly-cloudy, high latitude or NOAA SWPC Kp >= 4.5
   let auroraStrength = 0;
   const kp = input.kpIndex ?? (latAbs >= 60 ? 3.5 : 2.0);
-  if (sunEl < -10 && cloud < 65 && (latAbs >= 52 || kp >= 5)) {
-    const latFactor = clamp((latAbs - 45) / 22, 0.15, 1);
+  if (sunEl < -8 && cloud < 68 && (latAbs >= 52 || kp >= 4.5)) {
+    const latFactor = kp >= 6.5 ? clamp((latAbs - 30) / 22, 0.3, 1) : clamp((latAbs - 42) / 22, 0.2, 1);
     const kpFactor = clamp((kp - 2) / 5, 0.2, 1);
-    const skyClear = clamp((65 - cloud) / 55, 0.2, 1);
+    const skyClear = clamp((68 - cloud) / 55, 0.2, 1);
     auroraStrength = clamp(latFactor * kpFactor * skyClear, 0, 1);
+  }
+
+  // Light pillars: sub-zero calm air with suspended hexagonal plate ice crystals
+  let lightPillarStrength = 0;
+  if (tempC <= -8 && (input.isFreezingFog || input.isFrost || cloud < 55) && sunEl < 6) {
+    const cold = clamp((-8 - tempC) / 18, 0, 1);
+    lightPillarStrength = clamp(cold * (sunEl < -4 ? 1.0 : 0.45), 0, 1);
   }
 
   // Crepuscular sunbeams: low-to-moderate sun + broken cloud deck
@@ -492,6 +500,7 @@ export function computeOpticalPhenomena(input: OpticalPhenomenaInput): OpticalPh
     iceHaloStrength: Number(iceHaloStrength.toFixed(3)),
     auroraStrength: Number(auroraStrength.toFixed(3)),
     crepuscularStrength: Number(crepuscularStrength.toFixed(3)),
+    lightPillarStrength: Number(lightPillarStrength.toFixed(3)),
     meteorShower,
   };
 }

@@ -1457,3 +1457,136 @@ export function computeCoulombSlipAccelMs2(
   const resist = fric.muKinetic * normalG + fric.cohesionAccelMs2 * 0.25;
   return drive - currentVelSign * resist;
 }
+
+export interface RankineVortexResult {
+  tangentialWindMs: number;
+  radialInflowMs: number;
+  pressureDeficitHpa: number;
+}
+
+/**
+ * Rankine (1882) combined vortex velocity & cyclostrophic pressure deficit:
+ * inside core (r <= R): v = Vmax * (r / R); outside core: v = Vmax * (R / r);
+ * core pressure deficit: deltaP = rho * Vmax^2.
+ */
+export function computeRankineVortex(
+  rM: number,
+  coreRadiusM: number,
+  vMaxMs: number,
+  airDensityKgM3 = 1.18,
+): RankineVortexResult {
+  const r = Math.max(0, rM);
+  const rc = Math.max(1, coreRadiusM);
+  const vmax = Math.max(0, vMaxMs);
+  const vTheta = r <= rc ? vmax * (r / rc) : vmax * (rc / r);
+  const vRadial = vTheta * 0.28 * Math.exp(-r / (rc * 3.5));
+  const deltaPa = airDensityKgM3 * vmax * vmax * Math.exp(-0.5 * Math.pow(r / rc, 1.4));
+  return {
+    tangentialWindMs: Number(vTheta.toFixed(2)),
+    radialInflowMs: Number(vRadial.toFixed(2)),
+    pressureDeficitHpa: Number((deltaPa / 100).toFixed(2)),
+  };
+}
+
+export interface BagnoldSaltationResult {
+  thresholdFrictionVelMs: number;
+  frictionVelMs: number;
+  massFluxKgMS: number;
+  isSaltating: boolean;
+}
+
+/**
+ * Bagnold (1941, "The Physics of Blown Sand and Desert Dunes") threshold friction
+ * velocity u_*t = A * sqrt((rho_p - rho_a)/rho_a * g * d) and cubic sand flux
+ * q = C * (rho_a / g) * sqrt(d / D) * u_*^3 above threshold.
+ */
+export function computeBagnoldSaltation(
+  windSpeedMs: number,
+  grainDiameterMm = 0.25,
+  airDensityKgM3 = 1.2,
+): BagnoldSaltationResult {
+  const g = 9.80665;
+  const dM = clamp(grainDiameterMm * 1e-3, 5e-5, 2e-3);
+  const rhoParticle = 2650; // Quartz sand
+  const A = 0.10;
+  const uStarT = A * Math.sqrt(((rhoParticle - airDensityKgM3) / airDensityKgM3) * g * dM);
+  const uStar = Math.max(0, windSpeedMs) * 0.055; // Neutrally stratified log-law u_* / U_10m
+  if (uStar <= uStarT) {
+    return {
+      thresholdFrictionVelMs: Number(uStarT.toFixed(3)),
+      frictionVelMs: Number(uStar.toFixed(3)),
+      massFluxKgMS: 0,
+      isSaltating: false,
+    };
+  }
+  const Dref = 0.00025;
+  const q = 1.8 * (airDensityKgM3 / g) * Math.sqrt(dM / Dref) * Math.pow(uStar - uStarT, 1) * uStar * uStar;
+  return {
+    thresholdFrictionVelMs: Number(uStarT.toFixed(3)),
+    frictionVelMs: Number(uStar.toFixed(3)),
+    massFluxKgMS: Number(Math.max(0, q).toFixed(4)),
+    isSaltating: true,
+  };
+}
+
+/**
+ * Holland (1980, MWR 108:1212) tropical cyclone gradient wind radial profile:
+ * V(r) = Vmax * ((Rmw / r)^B * exp(1 - (Rmw / r)^B))^(1/2).
+ */
+export function computeHollandCycloneWind(
+  rKm: number,
+  rmwKm = 35,
+  vMaxMs = 52,
+  bParam = 1.55,
+): number {
+  const r = Math.max(0.5, rKm);
+  const rmw = Math.max(2, rmwKm);
+  const b = clamp(bParam, 0.9, 2.5);
+  const ratio = Math.pow(rmw / r, b);
+  const vel = Math.max(0, vMaxMs) * Math.sqrt(Math.max(0, ratio * Math.exp(1 - ratio)));
+  return Number(vel.toFixed(2));
+}
+
+/**
+ * Wilson & Huang (1979, EPSL 44:311) non-spherical volcanic tephra terminal
+ * settling speed in air (shape factor F = (b+c)/(2a) ~ 0.55 for jagged ash shards).
+ */
+export function computeTephraFallVelocityMs(
+  diameterMm = 0.6,
+  shapeFactor = 0.55,
+  rhoAshKgM3 = 2200,
+): number {
+  const g = 9.80665;
+  const d = clamp(diameterMm * 1e-3, 2e-5, 8e-3);
+  const F = clamp(shapeFactor, 0.25, 1.0);
+  const rhoAir = 1.2;
+  const muAir = 1.81e-5;
+  // Transition from Stokes + drag coefficient C_d = 24/(Re*F^0.828) + 2*(1-F)
+  const stokes = (rhoAshKgM3 * g * d * d * Math.pow(F, 0.828)) / (18 * muAir);
+  const cdHigh = 2 * (1.2 - F * 0.45);
+  const newtonian = Math.sqrt((4 * rhoAshKgM3 * g * d) / (3 * rhoAir * Math.max(0.35, cdHigh)));
+  return Number(clamp(Math.min(stokes, newtonian * 0.92 + stokes * 0.08), 0.04, 14).toFixed(3));
+}
+
+/**
+ * Simplified Planckian blackbody color approximation for glowing wildfire embers
+ * cooling from white-yellow (1150K) through orange (900K) to deep ember red (650K).
+ */
+export function computeBlackbodyEmberRgb(tempK: number): readonly [number, number, number] {
+  const t = clamp((tempK - 620) / (1250 - 620), 0, 1);
+  const r = Math.round(clamp(165 + t * 90, 0, 255));
+  const g = Math.round(clamp(28 + Math.pow(t, 1.35) * 192, 0, 255));
+  const b = Math.round(clamp(6 + Math.pow(t, 2.6) * 135, 0, 255));
+  return [r, g, b];
+}
+
+/**
+ * Sub-zero hexagonal plate-crystal light pillar optical strength (calm nights/twilight <= -10C).
+ */
+export function computeLightPillarStrength(tempC: number, windMph: number, isDay: boolean): number {
+  if (tempC > -8 || windMph > 14) return 0;
+  const cold = clamp((-8 - tempC) / 18, 0, 1);
+  const calm = clamp(1 - windMph / 14, 0, 1);
+  const skyBoost = isDay ? 0.35 : 1.0;
+  return Number(clamp(cold * calm * skyBoost, 0, 1).toFixed(3));
+}

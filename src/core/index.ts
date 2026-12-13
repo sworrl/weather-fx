@@ -22,3 +22,5 @@ export * from './attributionRegistry';
 export * from './performanceTuner';
 export * from './holidayRenderer';
 export * from './wordartContour';
+export * from './webgpuAtmosphere';
+export * from './weatherAudio';

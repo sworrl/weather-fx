@@ -4,16 +4,19 @@ use crate::policy::{
     evaluate_decision, is_trigger_permitted, normalize_policy, Manifest, Policy,
 };
 use chrono::Utc;
+use flate2::read::GzDecoder;
 use hmac::{Hmac, Mac};
 use reqwest::header::{ACCEPT, AUTHORIZATION, IF_NONE_MATCH, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
+use tar::Archive;
 use tokio::sync::Mutex;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -30,6 +33,8 @@ pub struct State {
     pub active_js_sha256: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub active_css_sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub active_holidays_sha256: String,
     #[serde(default)]
     pub previous_version: String,
     #[serde(default)]
@@ -173,6 +178,110 @@ fn resolve_relative_url(base_file_url: &str, rel: &str) -> String {
         }
     }
     rel.to_string()
+}
+
+pub fn is_valid_holiday_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 40
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+pub fn is_valid_holiday_file(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 7
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && &b[2..] == b".webp"
+}
+
+struct TempDirGuard(Option<PathBuf>);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
+pub fn extract_holidays_tar_gz(bytes: &[u8], dest_holidays_dir: &Path) -> Result<(), String> {
+    const MAX_SPRITE_BYTES: u64 = 2 << 20;
+    const MAX_TOTAL_BYTES: u64 = 80 << 20;
+
+    let parent_dir = dest_holidays_dir
+        .parent()
+        .ok_or_else(|| "invalid destination holidays path".to_string())?;
+    fs::create_dir_all(parent_dir).map_err(|e| e.to_string())?;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stage_dir = parent_dir.join(format!(".staging-holidays-{nanos}"));
+    fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
+    let mut guard = TempDirGuard(Some(stage_dir.clone()));
+
+    let gz = GzDecoder::new(bytes);
+    let mut archive = Archive::new(gz);
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("open holiday tar.gz: {e}"))?;
+
+    let mut total_bytes: u64 = 0;
+    let mut extracted_count: usize = 0;
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| format!("read holiday tar: {e}"))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let raw_path = entry
+            .path()
+            .map_err(|e| format!("read holiday entry path: {e}"))?;
+        let raw_str = raw_path.to_string_lossy().replace('\\', "/");
+        if raw_str.contains("..") {
+            continue;
+        }
+        let clean = raw_str.trim_start_matches("./").trim_start_matches('/');
+        let parts: Vec<&str> = clean.split('/').collect();
+        if parts.len() != 3 || parts[0] != "holidays" {
+            continue;
+        }
+        let (hol_id, file_name) = (parts[1], parts[2]);
+        if !is_valid_holiday_id(hol_id) || !is_valid_holiday_file(file_name) {
+            continue;
+        }
+        let size = entry.header().size().map_err(|e| e.to_string())?;
+        if size == 0 || size > MAX_SPRITE_BYTES {
+            return Err(format!("invalid holiday sprite size for {clean}: {size}"));
+        }
+        total_bytes = total_bytes.saturating_add(size);
+        if total_bytes > MAX_TOTAL_BYTES {
+            return Err("holiday archive exceeds maximum allowed unpacked size".to_string());
+        }
+        let mut buf = Vec::with_capacity(size as usize);
+        entry
+            .by_ref()
+            .take(MAX_SPRITE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("read holiday entry {clean}: {e}"))?;
+        if buf.len() as u64 != size {
+            return Err(format!("truncated holiday entry {clean}"));
+        }
+        let sub_dir = stage_dir.join(hol_id);
+        fs::create_dir_all(&sub_dir).map_err(|e| e.to_string())?;
+        fs::write(sub_dir.join(file_name), buf).map_err(|e| e.to_string())?;
+        extracted_count += 1;
+    }
+
+    if extracted_count == 0 {
+        return Err("holiday archive contained no valid webp sprites".to_string());
+    }
+    if dest_holidays_dir.exists() {
+        fs::remove_dir_all(dest_holidays_dir).map_err(|e| e.to_string())?;
+    }
+    fs::rename(&stage_dir, dest_holidays_dir).map_err(|e| e.to_string())?;
+    guard.0 = None;
+    Ok(())
 }
 
 impl WeatherFxManager {
@@ -456,6 +565,16 @@ impl WeatherFxManager {
                     browser_download_url: String::new(),
                 },
             );
+            if !manifest.assets.holidays.is_empty() {
+                asset_map.insert(
+                    "weather-fx-holidays.tar.gz".to_string(),
+                    GhReleaseAsset {
+                        name: "weather-fx-holidays.tar.gz".to_string(),
+                        url: resolve_relative_url(&policy.manifest_url, &manifest.assets.holidays),
+                        browser_download_url: String::new(),
+                    },
+                );
+            }
             let rel = GhRelease {
                 tag_name: manifest.version.clone(),
                 prerelease: manifest.prerelease,
@@ -658,10 +777,26 @@ impl WeatherFxManager {
             Utc::now(),
         );
         if !force_apply && !decision.should_apply {
+            let mut holidays_synced = false;
+            let mut new_hol_sha = String::new();
+            if policy.enabled && policy.mode != "off" && policy.mode != "notify" {
+                if let Ok((got_sha, synced)) = self
+                    .sync_holidays_if_needed(&manifest, &asset_map, &policy)
+                    .await
+                {
+                    if synced {
+                        holidays_synced = true;
+                        new_hol_sha = got_sha;
+                    }
+                }
+            }
             if let Some(tag) = pending_etag {
                 self.etags.lock().await.insert(etag_url.clone(), tag);
             }
             let mut st = self.state.lock().await;
+            if holidays_synced && !new_hol_sha.is_empty() {
+                st.active_holidays_sha256 = new_hol_sha;
+            }
             st.remote_version = manifest.version.clone();
             st.remote_sha = manifest.commit_sha.clone();
             st.last_check_at = Utc::now().timestamp();
@@ -686,6 +821,7 @@ impl WeatherFxManager {
                 "ok": true,
                 "applied": false,
                 "hasUpdate": decision.has_update,
+                "holidaysSynced": holidays_synced,
                 "version": manifest.version,
                 "commitSha": manifest.commit_sha,
                 "reason": decision.reason,
@@ -765,6 +901,18 @@ impl WeatherFxManager {
             return Err(e.to_string());
         }
 
+        let mut holidays_synced = false;
+        let mut new_hol_sha = String::new();
+        if let Ok((got_sha, synced)) = self
+            .sync_holidays_if_needed(&manifest, &asset_map, &policy)
+            .await
+        {
+            if synced {
+                holidays_synced = true;
+                new_hol_sha = got_sha;
+            }
+        }
+
         let now = Utc::now().timestamp();
         let short = &sha_key[..sha_key.len().min(7)];
         if let Some(tag) = pending_etag {
@@ -782,6 +930,9 @@ impl WeatherFxManager {
             st.active_version = manifest.version.clone();
             st.active_js_sha256 = got_js;
             st.active_css_sha256 = got_css;
+            if holidays_synced && !new_hol_sha.is_empty() {
+                st.active_holidays_sha256 = new_hol_sha;
+            }
             if force_apply {
                 st.quarantined_shas.retain(|s| !s.eq_ignore_ascii_case(&sha_key));
             }
@@ -807,10 +958,60 @@ impl WeatherFxManager {
         Ok(serde_json::json!({
             "ok": true,
             "applied": true,
+            "holidaysSynced": holidays_synced,
             "version": manifest.version,
             "commitSha": sha_key,
             "reason": format!("activated {short}"),
         }))
+    }
+
+    async fn sync_holidays_if_needed(
+        &self,
+        manifest: &Manifest,
+        asset_map: &HashMap<String, GhReleaseAsset>,
+        policy: &Policy,
+    ) -> Result<(String, bool), String> {
+        let Some(hol_asset) = asset_map.get("weather-fx-holidays.tar.gz") else {
+            return Ok((String::new(), false));
+        };
+        if manifest.assets.holidays.is_empty() {
+            return Ok((String::new(), false));
+        }
+        let hol_url = if !hol_asset.url.is_empty() {
+            hol_asset.url.as_str()
+        } else {
+            hol_asset.browser_download_url.as_str()
+        };
+        if hol_url.is_empty() {
+            return Ok((String::new(), false));
+        }
+        let want_sha = manifest.sha256.holidays.trim();
+        let holidays_dir = self.base_dir.join("holidays");
+        let active_hol_sha = {
+            let st = self.state.lock().await;
+            st.active_holidays_sha256.clone()
+        };
+        if !want_sha.is_empty()
+            && want_sha.eq_ignore_ascii_case(&active_hol_sha)
+            && holidays_dir.is_dir()
+        {
+            return Ok((active_hol_sha, false));
+        }
+        let tar_bytes = self.gh_get(hol_url, "application/octet-stream").await?;
+        if tar_bytes.len() < 128 {
+            return Err("downloaded holiday archive failed minimum size check".to_string());
+        }
+        let got_sha = sha256_hex(&tar_bytes);
+        if policy.require_verified_checksum
+            && !want_sha.is_empty()
+            && !got_sha.eq_ignore_ascii_case(want_sha)
+        {
+            return Err(format!(
+                "holiday archive SHA-256 mismatch: got {got_sha} want {want_sha}"
+            ));
+        }
+        extract_holidays_tar_gz(&tar_bytes, &holidays_dir)?;
+        Ok((got_sha, true))
     }
 
     fn rollback_state(&self, st: &mut State) -> Result<serde_json::Value, String> {

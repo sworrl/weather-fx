@@ -1,4 +1,4 @@
-import type { TelemetrySample } from './weatherCatalog';
+import type { TelemetrySample, WeatherAlertSummary } from './weatherCatalog';
 
 export interface WeatherLocationConfig {
   lat: number;
@@ -13,6 +13,10 @@ export interface WeatherFetchOptions extends WeatherLocationConfig {
   timeoutMs?: number | undefined;
   /** Disable fail-soft Air Quality & Pollen lookup. Default: false. */
   disableAirQuality?: boolean | undefined;
+  /** Disable fail-soft NOAA SWPC geomagnetic Kp-index aurora lookup. Default: false. */
+  disableSpaceWeather?: boolean | undefined;
+  /** Disable fail-soft US NWS severe weather alerts lookup. Default: false. */
+  disableAlerts?: boolean | undefined;
 }
 
 type RawWeatherPayload = {
@@ -58,6 +62,88 @@ type RawAirQualityPayload = {
 
 export interface WeatherSample extends TelemetrySample {
   fetchedAt?: number | undefined;
+}
+
+let cachedKpIndex: { value: number; fetchedAt: number } | null = null;
+
+async function fetchNoaaKpIndex(timeoutMs: number): Promise<number | undefined> {
+  const now = Date.now();
+  if (cachedKpIndex && now - cachedKpIndex.fetchedAt < 15 * 60_000) {
+    return cachedKpIndex.value;
+  }
+  try {
+    const ctl = new AbortController();
+    const timer = globalThis.setTimeout(() => ctl.abort(), Math.min(timeoutMs, 3500));
+    const res = await fetch('https://services.swpc.noaa.gov/json/planetary_k_index_1m.json', {
+      signal: ctl.signal,
+    });
+    globalThis.clearTimeout(timer);
+    if (!res.ok) return undefined;
+    const rows = (await res.json()) as { kp_index?: number; estimated_kp?: number }[];
+    if (!Array.isArray(rows) || rows.length === 0) return undefined;
+    const latest = rows[rows.length - 1];
+    const kp = typeof latest?.kp_index === 'number' ? latest.kp_index : latest?.estimated_kp;
+    if (typeof kp === 'number' && Number.isFinite(kp)) {
+      cachedKpIndex = { value: Number(kp.toFixed(2)), fetchedAt: now };
+      return cachedKpIndex.value;
+    }
+  } catch {
+    /* fail-soft: space weather is optional */
+  }
+  return undefined;
+}
+
+type RawNwsAlertsPayload = {
+  features?: {
+    properties?: {
+      event?: string;
+      severity?: string;
+      headline?: string;
+      expires?: string;
+    };
+  }[];
+};
+
+function normalizeAlertSeverity(raw?: string): WeatherAlertSummary['severity'] {
+  if (raw === 'Extreme' || raw === 'Severe' || raw === 'Moderate' || raw === 'Minor') return raw;
+  return 'Unknown';
+}
+
+async function fetchNwsAlerts(lat: number, lon: number, timeoutMs: number): Promise<WeatherAlertSummary[] | undefined> {
+  // NWS /alerts/active covers US states, territories & adjacent waters
+  if (lat < 17 || lat > 72 || lon < -180 || lon > -64) return undefined;
+  try {
+    const ctl = new AbortController();
+    const timer = globalThis.setTimeout(() => ctl.abort(), Math.min(timeoutMs, 3500));
+    const url = `https://api.weather.gov/alerts/active?point=${lat.toFixed(3)},${lon.toFixed(3)}`;
+    const res = await fetch(url, {
+      headers: { Accept: 'application/geo+json' },
+      signal: ctl.signal,
+    });
+    globalThis.clearTimeout(timer);
+    if (!res.ok) return undefined;
+    const j = (await res.json()) as RawNwsAlertsPayload;
+    if (!Array.isArray(j.features) || j.features.length === 0) return undefined;
+    const seen = new Set<string>();
+    const out: WeatherAlertSummary[] = [];
+    for (const f of j.features) {
+      const p = f.properties;
+      if (!p?.event) continue;
+      if (seen.has(p.event)) continue;
+      seen.add(p.event);
+      out.push({
+        event: p.event,
+        severity: normalizeAlertSeverity(p.severity),
+        headline: p.headline,
+        expires: p.expires,
+      });
+      if (out.length >= 4) break;
+    }
+    return out.length > 0 ? out : undefined;
+  } catch {
+    /* fail-soft: alerts are optional */
+  }
+  return undefined;
 }
 
 /**
@@ -109,7 +195,16 @@ export async function fetchLiveWeather(opts: WeatherFetchOptions): Promise<Weath
       })()
     : Promise.resolve(null);
 
+  const kpPromise: Promise<number | undefined> = !opts.disableSpaceWeather
+    ? fetchNoaaKpIndex(timeout)
+    : Promise.resolve(undefined);
+  const alertsPromise: Promise<WeatherAlertSummary[] | undefined> = !opts.disableAlerts
+    ? fetchNwsAlerts(opts.lat, opts.lon, timeout)
+    : Promise.resolve(undefined);
+
   let aqPayload: RawAirQualityPayload | null;
+  let kpIndex: number | undefined;
+  let alerts: WeatherAlertSummary[] | undefined;
   if (!payload) {
     try {
       const ctl = new AbortController();
@@ -119,9 +214,16 @@ export async function fetchLiveWeather(opts: WeatherFetchOptions): Promise<Weath
         `&current=temperature_2m,weather_code,relative_humidity_2m,wind_speed_10m,wind_gusts_10m,wind_direction_10m,surface_pressure,pressure_msl,visibility,shortwave_radiation,uv_index,vapour_pressure_deficit,apparent_temperature,cloud_cover,precipitation,rain,showers,snowfall,is_day` +
         `&hourly=cape,freezing_level_height&forecast_hours=1` +
         `&temperature_unit=fahrenheit&wind_speed_unit=mph`;
-      const [r, aqRes] = await Promise.all([fetch(url, { signal: ctl.signal }), aqPromise]);
+      const [r, aqRes, kpRes, alertRes] = await Promise.all([
+        fetch(url, { signal: ctl.signal }),
+        aqPromise,
+        kpPromise,
+        alertsPromise,
+      ]);
       globalThis.clearTimeout(timer);
       aqPayload = aqRes;
+      kpIndex = kpRes;
+      alerts = alertRes;
       if (r.ok) {
         const j = (await r.json()) as RawWeatherPayload;
         if (j.current) payload = j;
@@ -130,7 +232,7 @@ export async function fetchLiveWeather(opts: WeatherFetchOptions): Promise<Weath
       return null;
     }
   } else {
-    aqPayload = await aqPromise;
+    [aqPayload, kpIndex, alerts] = await Promise.all([aqPromise, kpPromise, alertsPromise]);
   }
 
   if (!payload?.current) return null;
@@ -174,6 +276,8 @@ export async function fetchLiveWeather(opts: WeatherFetchOptions): Promise<Weath
     humidity: typeof c.relative_humidity_2m === 'number' ? Math.round(c.relative_humidity_2m) : undefined,
     code: typeof c.weather_code === 'number' ? c.weather_code : undefined,
     isDay: c.is_day === 1,
+    kpIndex,
+    alerts,
     fetchedAt: Date.now(),
   };
 }
