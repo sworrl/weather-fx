@@ -203,7 +203,7 @@ fn drop_layer(uv: vec2<f32>, scale: f32, speed: f32, t: f32, skew: f32) -> vec3<
   let id = floor(st);
   let gv = fract(st) - 0.5;
   let n = hash22(id);
-  let active = step(n.x, mix(0.28, 0.76, u.power));
+  let drop_active = step(n.x, mix(0.28, 0.76, u.power));
   let raw_phase = fract(t * (0.22 + n.y * 0.42) + n.x * 6.28);
   let stick_slip = smoothstep(0.0, 0.35, raw_phase) * 0.22 + smoothstep(0.35, 1.0, raw_phase) * 0.78;
   let px = (n.x - 0.5) * 0.42 + sin(st.y * 0.45 + n.y * 6.28) * 0.09;
@@ -211,13 +211,13 @@ fn drop_layer(uv: vec2<f32>, scale: f32, speed: f32, t: f32, skew: f32) -> vec3<
   let d = vec2<f32>(gv.x - px, (gv.y - py) * 1.48);
   let rad = mix(0.09, 0.21, n.y);
   let dist = length(d);
-  let mask = smoothstep(rad, rad * 0.32, dist) * active;
+  let mask = smoothstep(rad, rad * 0.32, dist) * drop_active;
   let trail_y = smoothstep(0.36, -0.02, gv.y - py) * smoothstep(-0.08, 0.04, gv.y - py);
   let trail_x = smoothstep(rad * 0.65, rad * 0.14, abs(gv.x - px));
-  let trail = trail_y * trail_x * 0.48 * active;
+  let trail = trail_y * trail_x * 0.48 * drop_active;
   var norm = vec2<f32>(0.0, 0.0);
   if (dist < rad) {
-    norm = (d / max(0.001, rad)) * active;
+    norm = (d / max(0.001, rad)) * drop_active;
   }
   return vec3<f32>(norm, clamp(mask + trail, 0.0, 1.0));
 }
@@ -520,7 +520,7 @@ export async function createWebGpuAtmosphereRenderer(
   if (!gpu || typeof gpu.requestAdapter !== 'function') return null;
 
   try {
-    const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
+    const adapter = await gpu.requestAdapter();
     if (!adapter) return null;
     const device = await adapter.requestDevice();
     const ctx = canvas.getContext('webgpu') as unknown as GpuLikeContext | null;
@@ -529,7 +529,16 @@ export async function createWebGpuAtmosphereRenderer(
     const format = typeof gpu.getPreferredCanvasFormat === 'function' ? gpu.getPreferredCanvasFormat() : 'bgra8unorm';
     ctx.configure({ device, format, alphaMode: 'premultiplied' });
 
-    const module = device.createShaderModule({ code: `${WGSL_SHARED}\n${fragmentForKind(kind)}` });
+    const module = device.createShaderModule({ code: `${WGSL_SHARED}\n${fragmentForKind(kind)}` }) as {
+      getCompilationInfo?: () => Promise<{ messages: Array<{ type: string }> }>;
+    };
+    if (typeof module.getCompilationInfo === 'function') {
+      const info = await module.getCompilationInfo();
+      if (info.messages.some((m) => m.type === 'error')) {
+        device.destroy?.();
+        return null;
+      }
+    }
     const bindLayout = device.createBindGroupLayout({
       entries: [
         {
