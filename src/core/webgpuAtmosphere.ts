@@ -330,14 +330,14 @@ fn cell_beads(uv_asp: vec2<f32>, scale: f32, thresh: f32) -> vec3<f32> {
   let id = floor(st);
   let gv = fract(st) - 0.5;
   let rn = hash22(id);
-  let active = step(rn.x, thresh);
+  let bead_active = step(rn.x, thresh);
   let d = gv - (rn - 0.5) * 0.48;
   let r = mix(0.08, 0.24, rn.y);
   let dist = length(d);
-  let mask = smoothstep(r, r * 0.34, dist) * active;
+  let mask = smoothstep(r, r * 0.34, dist) * bead_active;
   var norm = vec2<f32>(0.0, 0.0);
   if (dist < r) {
-    norm = (d / max(0.001, r)) * active;
+    norm = (d / max(0.001, r)) * bead_active;
   }
   return vec3<f32>(norm * mask, mask);
 }
