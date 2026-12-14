@@ -939,13 +939,13 @@ export function AtmosphereLayer({
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
-    let rafId = 0;
+    let syncTimer = 0;
     const scheduleSync = () => {
-      if (rafId) return;
-      rafId = requestAnimationFrame(() => {
-        rafId = 0;
+      if (syncTimer) return;
+      syncTimer = window.setTimeout(() => {
+        syncTimer = 0;
         syncSensorFrostElements(isDarkTheme, spectralSeed);
-      });
+      }, 400);
     };
 
     syncSensorFrostElements(isDarkTheme, spectralSeed);
@@ -963,7 +963,7 @@ export function AtmosphereLayer({
     }
     window.addEventListener('resize', scheduleSync, { passive: true });
     return () => {
-      if (rafId) cancelAnimationFrame(rafId);
+      if (syncTimer) window.clearTimeout(syncTimer);
       obs?.disconnect();
       window.removeEventListener('resize', scheduleSync);
     };
@@ -1014,9 +1014,11 @@ export function AtmosphereLayer({
     let aTop = 0;
     let currentDpr = 1;
     let lastScrollY = window.scrollY;
+    let scrollDirty = false;
+    let surfaceRedrawAccumMs = 999;
 
     const syncAirSize = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, perfProfileRef.current.dprCap);
+      const dpr = Math.min(window.devicePixelRatio || 1, perfProfileRef.current.dprCap, 1.75);
       currentDpr = dpr;
       const cw = canvas.clientWidth || document.documentElement.clientWidth || window.innerWidth || 1280;
       const ch = canvas.clientHeight || document.documentElement.clientHeight || window.innerHeight || 720;
@@ -1035,11 +1037,11 @@ export function AtmosphereLayer({
     };
 
     const syncSurfaceBand = (forceResize = false) => {
-      const dpr = Math.min(window.devicePixelRatio || 1, perfProfileRef.current.dprCap);
-      const sw = surfaceCanvas.clientWidth || document.documentElement.clientWidth || W || 1280;
+      // Cap document-band 2D surface canvas DPR at 1.25 to cut GPU memory & fillrate 2.5x-5.7x
+      const dpr = Math.min(window.devicePixelRatio || 1, perfProfileRef.current.dprCap, 1.25);
+      const sw = W || document.documentElement.clientWidth || 1280;
       const vh = H || window.innerHeight || 720;
-      const scrollY = window.scrollY;
-      lastScrollY = scrollY;
+      const scrollY = lastScrollY;
       const pad = 240;
 
       const outOfBand =
@@ -1069,9 +1071,9 @@ export function AtmosphereLayer({
       sCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
       if (bandUpdated) {
-        const sr = surfaceCanvas.getBoundingClientRect();
-        sDocLeft = sr.left + window.scrollX;
-        sDocTop = sr.top + scrollY;
+        // Avoid forced synchronous getBoundingClientRect() reflow right after style.top/height writes
+        sDocLeft = 0;
+        sDocTop = bandTop;
       }
     };
 
@@ -1100,8 +1102,23 @@ export function AtmosphereLayer({
     window.addEventListener('resize', resize);
 
     let ro: ResizeObserver | null = null;
+    let roTimer = 0;
+    let lastObsW = window.innerWidth;
+    let lastObsDocH = document.documentElement.scrollHeight;
     if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(() => resize());
+      ro = new ResizeObserver(() => {
+        if (roTimer) return;
+        roTimer = window.setTimeout(() => {
+          roTimer = 0;
+          const nw = window.innerWidth;
+          const ndh = document.documentElement.scrollHeight;
+          if (nw !== lastObsW || Math.abs(ndh - lastObsDocH) >= 48) {
+            lastObsW = nw;
+            lastObsDocH = ndh;
+            resize();
+          }
+        }, 180);
+      });
       ro.observe(document.documentElement);
     }
 
@@ -1137,16 +1154,9 @@ export function AtmosphereLayer({
         physics.onElementInteraction(e.target, 'transition');
       }
     };
+    // Zero-reflow passive scroll handler: defer work to the next rAF frame
     const onScroll = () => {
-      const nextY = window.scrollY;
-      const dy = nextY - lastScrollY;
-      lastScrollY = nextY;
-      if (dy !== 0) {
-        physics.shiftBoundsByScroll(dy);
-      }
-      syncSurfaceBand(false);
-      physics.refreshColliders(W, H, false);
-      drawSurfaceFrame();
+      scrollDirty = true;
     };
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerleave', onPointerLeave, { passive: true });
@@ -2390,11 +2400,27 @@ export function AtmosphereLayer({
         }
       }
 
-      syncSurfaceBand(false);
-      const sLeft = sDocLeft - window.scrollX;
-      const sTop = sDocTop - lastScrollY;
-      sCtx.clearRect(0, 0, SW || W, bandHeight);
-      physics.render(sCtx, isDark, sLeft, sTop, 'document');
+      let didScroll = false;
+      if (scrollDirty) {
+        scrollDirty = false;
+        const nextY = window.scrollY;
+        const dy = nextY - lastScrollY;
+        lastScrollY = nextY;
+        if (dy !== 0) {
+          physics.shiftBoundsByScroll(dy);
+          didScroll = true;
+        }
+        syncSurfaceBand(false);
+      }
+
+      surfaceRedrawAccumMs += rawDeltaMs;
+      if (didScroll || surfaceRedrawAccumMs >= 33) {
+        surfaceRedrawAccumMs = 0;
+        const sLeft = sDocLeft - window.scrollX;
+        const sTop = sDocTop - lastScrollY;
+        sCtx.clearRect(0, 0, SW || W, bandHeight);
+        physics.render(sCtx, isDark, sLeft, sTop, 'document');
+      }
       physics.render(ctx, isDark, aLeft, aTop, 'fixed');
 
       const workMs = performance.now() - workStart;
