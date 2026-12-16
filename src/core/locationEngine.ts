@@ -398,7 +398,7 @@ async function fetchJsonWithTimeout<T>(
   }
 }
 
-export async function detectHostLan(proxyUrl?: string, timeoutMs = 4000): Promise<boolean> {
+export async function detectHostLan(proxyUrl?: string, timeoutMs = 1200): Promise<boolean> {
   if (!proxyUrl) return false;
   const j = await fetchJsonWithTimeout<{ onLan?: boolean }>(
     proxyUrl,
@@ -415,7 +415,7 @@ export async function detectHostLan(proxyUrl?: string, timeoutMs = 4000): Promis
 export async function detectViewerIpLocation(
   opts: { proxyUrl?: string | undefined; timeoutMs?: number | undefined } = {},
 ): Promise<ResolvedLocation | null> {
-  const timeoutMs = opts.timeoutMs ?? 6000;
+  const timeoutMs = opts.timeoutMs ?? 2200;
 
   if (opts.proxyUrl) {
     const j = await fetchJsonWithTimeout<{
