@@ -72,7 +72,7 @@ For sites emitting a strict `Content-Security-Policy` header:
 | `connect-src` | `https://ipwho.is https://ipinfo.io https://api.bigdatacloud.net https://api.zippopotam.us` | Client-side viewer GeoIP consensus & ZIP/reverse geocode (if `enableViewerLocation` is true and no `proxyUrl` is set) |
 | `connect-src` | `https://raw.githubusercontent.com` | Shared footer attribution pill (`Weather-FX` / `FalconReach`) live update check (`package.json`); fails soft if omitted |
 | `frame-src` | `https://embed.windy.com` | `<WeatherPill showRadar />` interactive Windy radar tab |
-| `img-src` / `style-src` | `'self' data:` | Procedural FFT frost textures and icicle masks via `--wfx-frost-*` / `--wfx-icicle-url` |
+| `img-src` / `style-src` | `'self' data: blob:` | Procedural FFT frost textures and icicle masks via `--wfx-frost-*` / `--wfx-icicle-url` (defaults to `blob:` object URLs and falls back to `data:` on CSP violation) |
 
 ### Mobile IMU Sensor Header Compatibility
 - If a host emits a strict `Permissions-Policy` header, include `accelerometer=(self), gyroscope=(self)` (do not send `accelerometer=(), gyroscope=()`) so mobile browsers can deliver `DeviceMotionEvent` / `GravitySensor` tilt readings cleanly.
@@ -111,3 +111,4 @@ Run through this checklist before signing off on any host site change or `weathe
 - `weatherFetcher` caches last-known payloads in `localStorage` (3-hour default TTL) under `wfx-cache:fc:<lat>,<lon>` (7-day forecast bundle) and `wfx-cache:lw:<lat>,<lon>` (live telemetry sample), and dedupes in-flight `POST action=weather` proxy calls with a 60s in-memory memo.
 - `LocationProvider` caches last IP-detected viewer location (`${storagePrefix}-viewer-last`, 24h TTL, skipping `gps`/`manual` overrides) and LAN detection state (`${storagePrefix}-onlan-last`, 24h TTL) in `localStorage` so returning visitors render without waiting on `action=ipinfo` or `network_status`.
 - `WeatherPill` hydrates immediately from `readCachedForecast` and sets `data-wfx-ready="true"` on `.wfx-wp-wrap` once visible host/viewer data has settled (or failed offline) and `loadingViewer` is `false`. Host boot curtains or skeleton loaders can observe `[data-wfx-ready="true"]` directly.
+- (`v1.17.1+`) Procedural frost textures build off the critical path in idle slices (`requestIdleCallback` / `setTimeout`) and encode as `blob:` object URLs with automatic `data:` fallback on `securitypolicyviolation`. Subscribe to texture completion with `subscribeFrostAssets` / `getFrostAssetsVersion` (or switch modes via `setFrostTextureUrlMode`).

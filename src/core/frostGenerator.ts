@@ -16,6 +16,10 @@ export type SurfaceMode = 'none' | 'frost' | 'glaze';
 export type PowerLevel = 1 | 2 | 3 | 4;
 
 const VARIANT_COUNT = 6;
+const CAP_HEIGHTS: Record<PowerLevel, number> = { 1: 3, 2: 7, 3: 12, 4: 18 };
+const ICICLE_HEIGHTS = [5, 8, 12, 17] as const;
+
+type FrostUrlMode = 'blob' | 'data';
 
 interface FrostVariantTextures {
   frostTopUrl: string;
@@ -32,9 +36,188 @@ interface SurfaceCacheEntry {
   capHeightPx: number;
   icicleHeightPx: number;
   variants: FrostVariantTextures[];
+  targetVariants: number;
+  blobUrls: string[];
+  baseDone: { cap: boolean; tile: boolean; icicle: boolean };
+  pendingVariants: Map<number, Partial<FrostVariantTextures>>;
+  enqueuedVariants: Set<number>;
+  notifiedBaseV0: boolean;
+  baseEnqueued: boolean;
 }
 
 const CACHE = new Map<string, SurfaceCacheEntry>();
+const listeners = new Set<() => void>();
+const jobQueue: Array<() => void> = [];
+
+function detectDefaultUrlMode(): FrostUrlMode {
+  if (
+    typeof URL !== 'undefined' &&
+    typeof URL.createObjectURL === 'function' &&
+    typeof HTMLCanvasElement !== 'undefined' &&
+    typeof HTMLCanvasElement.prototype.toBlob === 'function'
+  ) {
+    return 'blob';
+  }
+  return 'data';
+}
+
+let urlMode: FrostUrlMode = detectDefaultUrlMode();
+let cspListenerAttached = false;
+let assetsVersion = 0;
+let notifyTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+let pumpScheduled = false;
+
+function revokeEntryBlobs(entry: SurfaceCacheEntry): void {
+  if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') {
+    entry.blobUrls.length = 0;
+    return;
+  }
+  for (let i = 0; i < entry.blobUrls.length; i++) {
+    try {
+      URL.revokeObjectURL(entry.blobUrls[i]!);
+    } catch {
+      /* ignore */
+    }
+  }
+  entry.blobUrls.length = 0;
+}
+
+function queueNotify(): void {
+  if (notifyTimer !== null) return;
+  notifyTimer = globalThis.setTimeout(() => {
+    notifyTimer = null;
+    assetsVersion++;
+    listeners.forEach((cb) => {
+      try {
+        cb();
+      } catch {
+        /* ignore subscriber errors */
+      }
+    });
+  }, 50);
+}
+
+/**
+ * Switch how frost textures are exposed to CSS (`blob:` object URLs or `data:` URLs).
+ * Revokes existing blob URLs, clears cached entries, and notifies subscribers.
+ */
+export function setFrostTextureUrlMode(mode: 'auto' | 'blob' | 'data'): void {
+  urlMode = mode === 'auto' ? detectDefaultUrlMode() : mode;
+  for (const entry of CACHE.values()) {
+    revokeEntryBlobs(entry);
+  }
+  CACHE.clear();
+  jobQueue.length = 0;
+  queueNotify();
+}
+
+export function getFrostAssetsVersion(): number {
+  return assetsVersion;
+}
+
+export function subscribeFrostAssets(cb: () => void): () => void {
+  listeners.add(cb);
+  return () => {
+    listeners.delete(cb);
+  };
+}
+
+function ensureCspListener(): void {
+  if (cspListenerAttached || typeof document === 'undefined') return;
+  cspListenerAttached = true;
+  document.addEventListener('securitypolicyviolation', (e) => {
+    if (urlMode === 'blob' && typeof e.blockedURI === 'string' && e.blockedURI.startsWith('blob')) {
+      setFrostTextureUrlMode('data');
+    }
+  });
+}
+
+function encodeCanvas(canvas: HTMLCanvasElement): Promise<string> {
+  if (urlMode === 'blob') {
+    return new Promise<string>((resolve) => {
+      try {
+        canvas.toBlob((blob) => {
+          if (blob) {
+            resolve(URL.createObjectURL(blob));
+          } else {
+            resolve(canvas.toDataURL('image/png'));
+          }
+        }, 'image/png');
+      } catch {
+        resolve(canvas.toDataURL('image/png'));
+      }
+    });
+  }
+  return Promise.resolve(canvas.toDataURL('image/png'));
+}
+
+function pumpJobs(deadline?: IdleDeadline): void {
+  pumpScheduled = false;
+  const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  let ran = 0;
+  while (jobQueue.length > 0) {
+    if (ran > 0) {
+      if (deadline) {
+        if (deadline.timeRemaining() <= 6) break;
+      } else {
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (now - start >= 12) break;
+      }
+    }
+    const job = jobQueue.shift()!;
+    ran++;
+    try {
+      job();
+    } catch {
+      /* ignore individual texture job error */
+    }
+  }
+  if (jobQueue.length > 0) {
+    schedulePump();
+  }
+}
+
+function schedulePump(): void {
+  if (pumpScheduled || jobQueue.length === 0 || typeof window === 'undefined') return;
+  pumpScheduled = true;
+  if (typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback((deadline) => pumpJobs(deadline), { timeout: 800 });
+  } else {
+    globalThis.setTimeout(() => pumpJobs(), 32);
+  }
+}
+
+function trackBlobUrl(key: string, entry: SurfaceCacheEntry, url: string): boolean {
+  if (CACHE.get(key) !== entry) {
+    if (url.startsWith('blob:') && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        /* ignore */
+      }
+    }
+    return false;
+  }
+  if (url.startsWith('blob:')) {
+    entry.blobUrls.push(url);
+  }
+  return true;
+}
+
+function checkEntryMilestone(key: string, entry: SurfaceCacheEntry, extraVariantCompleted: boolean): void {
+  if (CACHE.get(key) !== entry) return;
+  const baseReady = entry.baseDone.cap && entry.baseDone.tile && entry.baseDone.icicle;
+  if (!entry.notifiedBaseV0) {
+    if (baseReady && entry.variants.length >= 1) {
+      entry.notifiedBaseV0 = true;
+      queueNotify();
+    }
+    return;
+  }
+  if (extraVariantCompleted) {
+    queueNotify();
+  }
+}
 
 function createCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] | null {
   if (typeof document === 'undefined') return null;
@@ -83,14 +266,13 @@ function renderSnowStrip(
   dark: boolean,
   periodic: boolean,
   globalSeed: number,
-): { url: string; displayH: number } {
+): { canvas: HTMLCanvasElement | null; displayH: number } {
   const W = 512;
   const H = 36;
   const pair = createCanvas(W, H);
-  if (!pair) return { url: '', displayH: 8 };
+  if (!pair) return { canvas: null, displayH: 8 };
   const [canvas, ctx] = pair;
 
-  const capHeights: Record<PowerLevel, number> = { 1: 3, 2: 7, 3: 12, 4: 18 };
   const maxDriftPx = ([3.2, 8.5, 16, 26] as const)[power - 1] ?? 8.5;
   const seed = hashSeed(`${globalSeed}:${periodic ? 'tile' : 'cap'}:${power}`);
   const rng = createSeededRng(seed + 13);
@@ -155,7 +337,7 @@ function renderSnowStrip(
     ctx.fillRect(x, y, sz, sz);
   }
 
-  return { url: canvas.toDataURL('image/png'), displayH: capHeights[power] };
+  return { canvas, displayH: CAP_HEIGHTS[power] };
 }
 
 function drawDendrite(
@@ -280,11 +462,11 @@ function renderCornerFrost(
   dark: boolean,
   variantIdx: number,
   globalSeed: number,
-): string {
+): HTMLCanvasElement | null {
   const W = 280;
   const H = 190;
   const pair = createCanvas(W, H);
-  if (!pair) return '';
+  if (!pair) return null;
   const [canvas, ctx] = pair;
 
   const seed = hashSeed(`${globalSeed}:${corner}:v${variantIdx}:p${power}`);
@@ -484,7 +666,7 @@ function renderCornerFrost(
 
   ctx.restore();
 
-  return canvas.toDataURL('image/png');
+  return canvas;
 }
 
 function renderTopEdgeFrost(
@@ -492,11 +674,11 @@ function renderTopEdgeFrost(
   dark: boolean,
   variantIdx: number,
   globalSeed: number,
-): string {
+): HTMLCanvasElement | null {
   const W = 512;
   const H = 64;
   const pair = createCanvas(W, H);
-  if (!pair) return '';
+  if (!pair) return null;
   const [canvas, ctx] = pair;
   const seed = hashSeed(`${globalSeed}:top:v${variantIdx}:p${power}`);
   const rng = createSeededRng(seed);
@@ -594,14 +776,14 @@ function renderTopEdgeFrost(
   ctx.fillRect(0, 0, W, H);
   ctx.restore();
 
-  return canvas.toDataURL('image/png');
+  return canvas;
 }
 
-function renderIcicles(power: PowerLevel, dark: boolean, globalSeed: number): { url: string; displayH: number } {
+function renderIcicles(power: PowerLevel, dark: boolean, globalSeed: number): { canvas: HTMLCanvasElement | null; displayH: number } {
   const W = 512;
   const H = 32;
   const pair = createCanvas(W, H);
-  if (!pair) return { url: '', displayH: 10 };
+  if (!pair) return { canvas: null, displayH: 10 };
   const [canvas, ctx] = pair;
   const rng = createSeededRng(hashSeed(`${globalSeed}:icicles:${power}`));
 
@@ -645,7 +827,7 @@ function renderIcicles(power: PowerLevel, dark: boolean, globalSeed: number): { 
     ctx.stroke();
   }
 
-  return { url: canvas.toDataURL('image/png'), displayH: ([5, 8, 12, 17] as const)[power - 1] ?? 8 };
+  return { canvas, displayH: ICICLE_HEIGHTS[power - 1] ?? 8 };
 }
 
 let frostVariantCap = 6;
@@ -654,42 +836,197 @@ export function setFrostVariantCap(cap: number): void {
   frostVariantCap = Math.max(1, Math.min(VARIANT_COUNT, Math.round(cap)));
 }
 
+function enqueueBaseJobs(key: string, entry: SurfaceCacheEntry, power: PowerLevel, dark: boolean, globalSeed: number): void {
+  if (entry.baseEnqueued) return;
+  entry.baseEnqueued = true;
+
+  jobQueue.push(() => {
+    if (CACHE.get(key) !== entry) return;
+    const res = renderSnowStrip(power, dark, false, globalSeed);
+    entry.capHeightPx = res.displayH;
+    if (!res.canvas) {
+      entry.baseDone.cap = true;
+      checkEntryMilestone(key, entry, false);
+      return;
+    }
+    void encodeCanvas(res.canvas).then((url) => {
+      if (!trackBlobUrl(key, entry, url)) return;
+      entry.snowCapUrl = url ? `url("${url}")` : 'none';
+      entry.baseDone.cap = true;
+      checkEntryMilestone(key, entry, false);
+    });
+  });
+
+  jobQueue.push(() => {
+    if (CACHE.get(key) !== entry) return;
+    const res = renderSnowStrip(power, dark, true, globalSeed);
+    if (!res.canvas) {
+      entry.baseDone.tile = true;
+      checkEntryMilestone(key, entry, false);
+      return;
+    }
+    void encodeCanvas(res.canvas).then((url) => {
+      if (!trackBlobUrl(key, entry, url)) return;
+      entry.snowTileUrl = url ? `url("${url}")` : 'none';
+      entry.baseDone.tile = true;
+      checkEntryMilestone(key, entry, false);
+    });
+  });
+
+  jobQueue.push(() => {
+    if (CACHE.get(key) !== entry) return;
+    const res = renderIcicles(power, dark, globalSeed);
+    entry.icicleHeightPx = res.displayH;
+    if (!res.canvas) {
+      entry.baseDone.icicle = true;
+      checkEntryMilestone(key, entry, false);
+      return;
+    }
+    void encodeCanvas(res.canvas).then((url) => {
+      if (!trackBlobUrl(key, entry, url)) return;
+      entry.icicleUrl = url ? `url("${url}")` : 'none';
+      entry.baseDone.icicle = true;
+      checkEntryMilestone(key, entry, false);
+    });
+  });
+}
+
+function enqueueVariantJobs(key: string, entry: SurfaceCacheEntry, power: PowerLevel, dark: boolean, globalSeed: number): void {
+  const pushPart = (v: number, field: keyof FrostVariantTextures, url: string) => {
+    if (!trackBlobUrl(key, entry, url)) return;
+    let partial = entry.pendingVariants.get(v);
+    if (!partial) {
+      partial = {};
+      entry.pendingVariants.set(v, partial);
+    }
+    partial[field] = url ? `url("${url}")` : 'none';
+    if (
+      partial.frostTopUrl !== undefined &&
+      partial.frostTlUrl !== undefined &&
+      partial.frostTrUrl !== undefined &&
+      partial.frostBlUrl !== undefined &&
+      partial.frostBrUrl !== undefined
+    ) {
+      entry.pendingVariants.delete(v);
+      entry.variants.push({
+        frostTopUrl: partial.frostTopUrl,
+        frostTlUrl: partial.frostTlUrl,
+        frostTrUrl: partial.frostTrUrl,
+        frostBlUrl: partial.frostBlUrl,
+        frostBrUrl: partial.frostBrUrl,
+      });
+      checkEntryMilestone(key, entry, true);
+    }
+  };
+
+  for (let v = 0; v < entry.targetVariants; v++) {
+    if (entry.enqueuedVariants.has(v)) continue;
+    entry.enqueuedVariants.add(v);
+
+    jobQueue.push(() => {
+      if (CACHE.get(key) !== entry) return;
+      const c = renderTopEdgeFrost(power, dark, v, globalSeed);
+      if (!c) {
+        pushPart(v, 'frostTopUrl', '');
+        return;
+      }
+      void encodeCanvas(c).then((url) => pushPart(v, 'frostTopUrl', url));
+    });
+
+    for (const [corner, field] of [
+      ['tl', 'frostTlUrl'],
+      ['tr', 'frostTrUrl'],
+      ['bl', 'frostBlUrl'],
+      ['br', 'frostBrUrl'],
+    ] as const) {
+      jobQueue.push(() => {
+        if (CACHE.get(key) !== entry) return;
+        const c = renderCornerFrost(corner, power, dark, v, globalSeed);
+        if (!c) {
+          pushPart(v, field, '');
+          return;
+        }
+        void encodeCanvas(c).then((url) => pushPart(v, field, url));
+      });
+    }
+  }
+}
+
 function getOrBuildAssets(power: PowerLevel, dark: boolean, globalSeed = 1): SurfaceCacheEntry {
   const variantCount = Math.max(1, Math.min(VARIANT_COUNT, frostVariantCap));
-  const key = `${globalSeed}:${power}:${dark ? 'd' : 'l'}:v${variantCount}`;
+  const key = `${globalSeed}:${power}:${dark ? 'd' : 'l'}`;
+
+  // SSR / Node fallback: return synchronous placeholder entry with no scheduling
+  if (typeof document === 'undefined') {
+    const existing = CACHE.get(key);
+    if (existing) return existing;
+    const emptyVariant: FrostVariantTextures = {
+      frostTopUrl: 'url("")',
+      frostTrUrl: 'url("")',
+      frostTlUrl: 'url("")',
+      frostBlUrl: 'url("")',
+      frostBrUrl: 'url("")',
+    };
+    const entry: SurfaceCacheEntry = {
+      snowCapUrl: 'none',
+      snowTileUrl: 'none',
+      icicleUrl: 'none',
+      capHeightPx: CAP_HEIGHTS[power],
+      icicleHeightPx: ICICLE_HEIGHTS[power - 1] ?? 8,
+      variants: Array.from({ length: variantCount }, () => emptyVariant),
+      targetVariants: variantCount,
+      blobUrls: [],
+      baseDone: { cap: true, tile: true, icicle: true },
+      pendingVariants: new Map(),
+      enqueuedVariants: new Set(),
+      notifiedBaseV0: true,
+      baseEnqueued: true,
+    };
+    CACHE.set(key, entry);
+    return entry;
+  }
+
+  ensureCspListener();
+
   const cached = CACHE.get(key);
-  if (cached) return cached;
+  if (cached) {
+    if (variantCount > cached.targetVariants) {
+      cached.targetVariants = variantCount;
+      enqueueVariantJobs(key, cached, power, dark, globalSeed);
+      schedulePump();
+    }
+    return cached;
+  }
 
   // Keep memory cache bounded across repeated seed toggles
   if (CACHE.size > 24) {
     const oldest = CACHE.keys().next().value;
-    if (oldest) CACHE.delete(oldest);
-  }
-
-  const cap = renderSnowStrip(power, dark, false, globalSeed);
-  const tile = renderSnowStrip(power, dark, true, globalSeed);
-  const icicle = renderIcicles(power, dark, globalSeed);
-
-  const variants: FrostVariantTextures[] = [];
-  for (let v = 0; v < variantCount; v++) {
-    variants.push({
-      frostTopUrl: `url("${renderTopEdgeFrost(power, dark, v, globalSeed)}")`,
-      frostTrUrl: `url("${renderCornerFrost('tr', power, dark, v, globalSeed)}")`,
-      frostTlUrl: `url("${renderCornerFrost('tl', power, dark, v, globalSeed)}")`,
-      frostBlUrl: `url("${renderCornerFrost('bl', power, dark, v, globalSeed)}")`,
-      frostBrUrl: `url("${renderCornerFrost('br', power, dark, v, globalSeed)}")`,
-    });
+    if (oldest) {
+      const evicted = CACHE.get(oldest);
+      if (evicted) revokeEntryBlobs(evicted);
+      CACHE.delete(oldest);
+    }
   }
 
   const entry: SurfaceCacheEntry = {
-    snowCapUrl: cap.url ? `url("${cap.url}")` : 'none',
-    snowTileUrl: tile.url ? `url("${tile.url}")` : 'none',
-    icicleUrl: icicle.url ? `url("${icicle.url}")` : 'none',
-    capHeightPx: cap.displayH,
-    icicleHeightPx: icicle.displayH,
-    variants,
+    snowCapUrl: 'none',
+    snowTileUrl: 'none',
+    icicleUrl: 'none',
+    capHeightPx: CAP_HEIGHTS[power],
+    icicleHeightPx: ICICLE_HEIGHTS[power - 1] ?? 8,
+    variants: [],
+    targetVariants: variantCount,
+    blobUrls: [],
+    baseDone: { cap: false, tile: false, icicle: false },
+    pendingVariants: new Map(),
+    enqueuedVariants: new Set(),
+    notifiedBaseV0: false,
+    baseEnqueued: false,
   };
   CACHE.set(key, entry);
+  enqueueBaseJobs(key, entry, power, dark, globalSeed);
+  enqueueVariantJobs(key, entry, power, dark, globalSeed);
+  schedulePump();
   return entry;
 }
 
@@ -740,12 +1077,12 @@ export function applyProceduralSurfaceAssets(
   }
 
   const assets = getOrBuildAssets(power, dark, globalSeed);
-  const v0 = assets.variants[0]!;
-  root.style.setProperty('--wfx-frost-tr-url', v0.frostTrUrl);
-  root.style.setProperty('--wfx-frost-tl-url', v0.frostTlUrl);
-  root.style.setProperty('--wfx-frost-bl-url', v0.frostBlUrl);
-  root.style.setProperty('--wfx-frost-br-url', v0.frostBrUrl);
-  root.style.setProperty('--wfx-frost-top-url', v0.frostTopUrl);
+  const v0 = assets.variants[0];
+  root.style.setProperty('--wfx-frost-tr-url', v0 ? v0.frostTrUrl : 'none');
+  root.style.setProperty('--wfx-frost-tl-url', v0 ? v0.frostTlUrl : 'none');
+  root.style.setProperty('--wfx-frost-bl-url', v0 ? v0.frostBlUrl : 'none');
+  root.style.setProperty('--wfx-frost-br-url', v0 ? v0.frostBrUrl : 'none');
+  root.style.setProperty('--wfx-frost-top-url', v0 ? v0.frostTopUrl : 'none');
 
   if (mode === 'frost') {
     root.style.setProperty('--wfx-snow-cap-url', assets.snowCapUrl);
@@ -787,12 +1124,12 @@ export function applyElementFrostVariation(
   const h = hashSeed(`${globalSeed}:${elKey}`);
   const rng = createSeededRng(h);
 
-  const vc = Math.max(1, assets.variants.length);
-  const vTop = assets.variants[Math.floor(rng() * vc)]!;
-  const vTl = assets.variants[Math.floor(rng() * vc)]!;
-  const vTr = assets.variants[Math.floor(rng() * vc)]!;
-  const vBl = assets.variants[Math.floor(rng() * vc)]!;
-  const vBr = assets.variants[Math.floor(rng() * vc)]!;
+  const vc = assets.variants.length;
+  const vTop = vc > 0 ? assets.variants[Math.floor(rng() * vc)]! : null;
+  const vTl = vc > 0 ? assets.variants[Math.floor(rng() * vc)]! : null;
+  const vTr = vc > 0 ? assets.variants[Math.floor(rng() * vc)]! : null;
+  const vBl = vc > 0 ? assets.variants[Math.floor(rng() * vc)]! : null;
+  const vBr = vc > 0 ? assets.variants[Math.floor(rng() * vc)]! : null;
 
   // Windward vector: wind coming from windDeg emphasizes exposed corners over leeward corners
   const rad = (windDeg * Math.PI) / 180;
@@ -819,11 +1156,11 @@ export function applyElementFrostVariation(
   const snowShift = Math.round(rng() * 256);
   const elOpacity = (0.62 + rng() * 0.36).toFixed(3);
 
-  el.style.setProperty('--wfx-el-frost-top', vTop.frostTopUrl);
-  el.style.setProperty('--wfx-el-frost-tl', tlW > 0 ? vTl.frostTlUrl : 'none');
-  el.style.setProperty('--wfx-el-frost-tr', trW > 0 ? vTr.frostTrUrl : 'none');
-  el.style.setProperty('--wfx-el-frost-bl', blW > 0 ? vBl.frostBlUrl : 'none');
-  el.style.setProperty('--wfx-el-frost-br', brW > 0 ? vBr.frostBrUrl : 'none');
+  el.style.setProperty('--wfx-el-frost-top', vTop ? vTop.frostTopUrl : 'none');
+  el.style.setProperty('--wfx-el-frost-tl', tlW > 0 && vTl ? vTl.frostTlUrl : 'none');
+  el.style.setProperty('--wfx-el-frost-tr', trW > 0 && vTr ? vTr.frostTrUrl : 'none');
+  el.style.setProperty('--wfx-el-frost-bl', blW > 0 && vBl ? vBl.frostBlUrl : 'none');
+  el.style.setProperty('--wfx-el-frost-br', brW > 0 && vBr ? vBr.frostBrUrl : 'none');
   el.style.setProperty('--wfx-el-tl-w', `${tlW}px`);
   el.style.setProperty('--wfx-el-tl-h', `${tlH}px`);
   el.style.setProperty('--wfx-el-tr-w', `${trW}px`);
@@ -872,12 +1209,12 @@ export function getSensorFrostStyleForPower(
   const assets = getOrBuildAssets(fp, dark, globalSeed);
   const rng = createSeededRng(hashSeed(`${globalSeed}:sensor:${seed ?? 'el'}:${fp}`));
 
-  const vc = Math.max(1, assets.variants.length);
-  const vTop = assets.variants[Math.floor(rng() * vc)]!;
-  const vTl = assets.variants[Math.floor(rng() * vc)]!;
-  const vTr = assets.variants[Math.floor(rng() * vc)]!;
-  const vBl = assets.variants[Math.floor(rng() * vc)]!;
-  const vBr = assets.variants[Math.floor(rng() * vc)]!;
+  const vc = assets.variants.length;
+  const vTop = vc > 0 ? assets.variants[Math.floor(rng() * vc)]! : null;
+  const vTl = vc > 0 ? assets.variants[Math.floor(rng() * vc)]! : null;
+  const vTr = vc > 0 ? assets.variants[Math.floor(rng() * vc)]! : null;
+  const vBl = vc > 0 ? assets.variants[Math.floor(rng() * vc)]! : null;
+  const vBr = vc > 0 ? assets.variants[Math.floor(rng() * vc)]! : null;
 
   const sizeScale = 0.72 + fp * 0.11;
   const clampW = typeof elWidth === 'number' && elWidth > 0 ? Math.max(24, Math.round(elWidth * 0.48)) : Infinity;
@@ -902,11 +1239,11 @@ export function getSensorFrostStyleForPower(
   const baseOp = sensorOps[fp - 1] ?? 0.44;
 
   return {
-    '--wfx-s-frost-top': vTop.frostTopUrl,
-    '--wfx-s-frost-tl': showTl ? vTl.frostTlUrl : 'none',
-    '--wfx-s-frost-tr': showTr ? vTr.frostTrUrl : 'none',
-    '--wfx-s-frost-bl': showBl ? vBl.frostBlUrl : 'none',
-    '--wfx-s-frost-br': showBr ? vBr.frostBrUrl : 'none',
+    '--wfx-s-frost-top': vTop ? vTop.frostTopUrl : 'none',
+    '--wfx-s-frost-tl': showTl && vTl ? vTl.frostTlUrl : 'none',
+    '--wfx-s-frost-tr': showTr && vTr ? vTr.frostTrUrl : 'none',
+    '--wfx-s-frost-bl': showBl && vBl ? vBl.frostBlUrl : 'none',
+    '--wfx-s-frost-br': showBr && vBr ? vBr.frostBrUrl : 'none',
     '--wfx-s-snow-tile': assets.snowTileUrl,
     '--wfx-s-tl-w': `${tlW}px`,
     '--wfx-s-tl-h': `${tlH}px`,
@@ -992,7 +1329,7 @@ export function syncSensorFrostElements(dark: boolean, globalSeed = 1): void {
     const rect = el.getBoundingClientRect();
     const wBucket = Math.round(rect.width / 24);
     const hBucket = Math.round(rect.height / 24);
-    const key = `${fp}:${dark ? 'd' : 'l'}:${globalSeed}:${wBucket}x${hBucket}`;
+    const key = `${fp}:${dark ? 'd' : 'l'}:${globalSeed}:${wBucket}x${hBucket}:av${getFrostAssetsVersion()}`;
 
     if (rec.key !== key) {
       rec.key = key;

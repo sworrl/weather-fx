@@ -17,6 +17,7 @@ import { drawBotanicalLeaf, pickLeafSpecies, type LeafSpecies } from './leafRend
 import {
   applyElementFrostVariation,
   clearElementFrostVariation,
+  getFrostAssetsVersion,
   type PowerLevel,
 } from './frostGenerator';
 import type { Season } from './seasonalTheme';
@@ -1825,7 +1826,10 @@ export class SurfacePhysicsEngine {
     globalSeed: number,
   ): void {
     const activeSet = new Set<HTMLElement>();
-    const baseKey = frostPower === 0 ? 'off' : `${frostPower}:${dark ? 'd' : 'l'}:${Math.round(windDeg)}:${globalSeed}`;
+    const baseKey =
+      frostPower === 0
+        ? 'off'
+        : `${frostPower}:${dark ? 'd' : 'l'}:${Math.round(windDeg)}:${globalSeed}:av${getFrostAssetsVersion()}`;
     for (let i = 0; i < this.colliders.length; i++) {
       const col = this.colliders[i]!;
       if (!(col.el instanceof HTMLElement)) continue;

@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
 import {
@@ -32,7 +33,9 @@ import {
 } from '../core/celestialOptics';
 import {
   applyProceduralSurfaceAssets,
+  getFrostAssetsVersion,
   setFrostVariantCap,
+  subscribeFrostAssets,
   type PowerLevel,
   type SurfaceMode,
 } from '../core/frostGenerator';
@@ -764,6 +767,11 @@ export function AtmosphereProvider({
   }, []);
 
   const isDark = useIsDark();
+  const frostAssetsVersion = useSyncExternalStore(
+    subscribeFrostAssets,
+    getFrostAssetsVersion,
+    () => 0,
+  );
 
   useEffect(() => {
     const id = window.setInterval(() => setNow(new Date()), 5 * 60 * 1000);
@@ -1473,7 +1481,7 @@ export function AtmosphereProvider({
       root.style.removeProperty('--wfx-event-glow');
       root.style.removeProperty('--wfx-event-gradient');
     }
-  }, [enabled, condition, power, intensity, rarity, surface.frostPower, surface.glazePower, surface.frostLevel, humidity.regime, humidity.condensationIndex, activeEvents, isDark, spectralSeed, holidayDisplay]);
+  }, [enabled, condition, power, intensity, rarity, surface.frostPower, surface.glazePower, surface.frostLevel, humidity.regime, humidity.condensationIndex, activeEvents, isDark, spectralSeed, holidayDisplay, frostAssetsVersion]);
 
   const locationName = location.name ?? 'Local Weather';
 

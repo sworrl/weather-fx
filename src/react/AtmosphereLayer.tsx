@@ -31,7 +31,7 @@ import { WeatherAudioEngine } from '../core/weatherAudio';
 import { resolveMotionPhysics } from '../core/deviceMotion';
 import { BASIN_FILL_LEVELS } from '../core/footerBasinEngine';
 import { getClearingMethodsForMode, type ClearingMethodId } from '../core/clearingCatalog';
-import { syncSensorFrostElements, type PowerLevel } from '../core/frostGenerator';
+import { subscribeFrostAssets, syncSensorFrostElements, type PowerLevel } from '../core/frostGenerator';
 import { drawBotanicalLeaf, pickLeafSpecies, type LeafSpecies } from '../core/leafRenderer';
 import { CurlWindField } from '../core/spectralNoise';
 import {
@@ -961,9 +961,11 @@ export function AtmosphereLayer({
         attributeFilter: ['data-wfx-temp-frost', 'data-sensor-frost'],
       });
     }
+    const unsubFrost = subscribeFrostAssets(scheduleSync);
     window.addEventListener('resize', scheduleSync, { passive: true });
     return () => {
       if (syncTimer) window.clearTimeout(syncTimer);
+      unsubFrost();
       obs?.disconnect();
       window.removeEventListener('resize', scheduleSync);
     };
@@ -1099,6 +1101,9 @@ export function AtmosphereLayer({
     };
     resizeFnRef.current = resize;
     resize();
+    const unsubFrostAssets = subscribeFrostAssets(() => {
+      drawSurfaceFrame();
+    });
     window.addEventListener('resize', resize);
 
     let ro: ResizeObserver | null = null;
@@ -2503,6 +2508,7 @@ export function AtmosphereLayer({
       fontCancelled = true;
       if (rafId) cancelAnimationFrame(rafId);
       resizeFnRef.current = null;
+      unsubFrostAssets();
       if (ro) ro.disconnect();
       window.removeEventListener('resize', resize);
       window.removeEventListener('pointermove', onPointerMove);
