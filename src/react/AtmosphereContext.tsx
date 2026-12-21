@@ -101,6 +101,7 @@ import {
 import type { HostLocationConfig } from '../core/locationEngine';
 import {
   fetchLiveWeather,
+  readCachedLiveWeather,
   type WeatherLocationConfig,
   type WeatherSample,
 } from '../core/weatherFetcher';
@@ -486,7 +487,9 @@ export function AtmosphereProvider({
   );
 
   const [now, setNow] = useState(() => new Date());
-  const [weather, setWeather] = useState<WeatherSample>({ available: false });
+  const [weather, setWeather] = useState<WeatherSample>(
+    () => readCachedLiveWeather(location.lat, location.lon) ?? { available: false },
+  );
   const [mode, setModeState] = useState<'auto' | 'off'>(() => {
     const q = readQueryParams();
     if (q.wx === 'off') return 'off';

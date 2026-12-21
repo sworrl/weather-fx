@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   resolveHostLocation,
   type HostLocationConfig,
@@ -9,6 +9,7 @@ import {
 import {
   describeWmoCode,
   fetchForecastWeather,
+  readCachedForecast,
   type ForecastBundle,
   type WmoIconKind,
 } from '../core/weatherFetcher';
@@ -841,16 +842,31 @@ export function WeatherPill({
     showHost && showViewer && autoMerge && locCtx?.isNearHost,
   );
 
-  const [hostWx, setHostWx] = useState<ForecastBundle | null>(null);
-  const [viewerWx, setViewerWx] = useState<ForecastBundle | null>(null);
+  const hostLat = effectiveHost?.lat;
+  const hostLon = effectiveHost?.lon;
+  const hostKey = hostLat != null && hostLon != null ? `${hostLat.toFixed(3)},${hostLon.toFixed(3)}` : '';
+  const viewerLat = effectiveViewer?.lat;
+  const viewerLon = effectiveViewer?.lon;
+  const viewerKey = viewerLat != null && viewerLon != null ? `${viewerLat.toFixed(3)},${viewerLon.toFixed(3)}` : '';
+
+  const cachedHostWx = useMemo(
+    () => (hostLat != null && hostLon != null ? readCachedForecast(hostLat, hostLon) : null),
+    [hostLat, hostLon],
+  );
+  const cachedViewerWx = useMemo(
+    () => (viewerLat != null && viewerLon != null ? readCachedForecast(viewerLat, viewerLon) : null),
+    [viewerLat, viewerLon],
+  );
+  const [hostWxEntry, setHostWxEntry] = useState<{ key: string; data: ForecastBundle } | null>(null);
+  const [viewerWxEntry, setViewerWxEntry] = useState<{ key: string; data: ForecastBundle } | null>(null);
+  const hostWx = hostWxEntry?.key === hostKey ? hostWxEntry.data : cachedHostWx;
+  const viewerWx = viewerWxEntry?.key === viewerKey ? viewerWxEntry.data : cachedViewerWx;
   const [hostOffline, setHostOffline] = useState(false);
   const [hostRefreshing, setHostRefreshing] = useState(false);
   const [viewerRefreshing, setViewerRefreshing] = useState(false);
   const [openFor, setOpenFor] = useState<'host' | 'viewer' | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
 
-  const hostLat = effectiveHost?.lat;
-  const hostLon = effectiveHost?.lon;
   useEffect(() => {
     if (!showHost || hostLat == null || hostLon == null) return;
     let mounted = true;
@@ -858,7 +874,7 @@ export function WeatherPill({
       const next = await fetchForecastWeather({ lat: hostLat, lon: hostLon, proxyUrl });
       if (!mounted) return;
       if (next) {
-        setHostWx(next);
+        setHostWxEntry({ key: hostKey, data: next });
         setHostOffline(false);
       } else {
         setHostOffline(true);
@@ -870,16 +886,14 @@ export function WeatherPill({
       mounted = false;
       window.clearInterval(id);
     };
-  }, [showHost, hostLat, hostLon, proxyUrl]);
+  }, [showHost, hostLat, hostLon, hostKey, proxyUrl]);
 
-  const viewerLat = effectiveViewer?.lat;
-  const viewerLon = effectiveViewer?.lon;
   useEffect(() => {
     if (!showViewer || merged || viewerLat == null || viewerLon == null) return;
     let mounted = true;
     const tick = async () => {
       const next = await fetchForecastWeather({ lat: viewerLat, lon: viewerLon, proxyUrl });
-      if (mounted && next) setViewerWx(next);
+      if (mounted && next) setViewerWxEntry({ key: viewerKey, data: next });
     };
     void tick();
     const id = window.setInterval(() => void tick(), 5 * 60 * 1000);
@@ -887,7 +901,7 @@ export function WeatherPill({
       mounted = false;
       window.clearInterval(id);
     };
-  }, [showViewer, merged, viewerLat, viewerLon, proxyUrl]);
+  }, [showViewer, merged, viewerLat, viewerLon, viewerKey, proxyUrl]);
 
   useEffect(() => {
     if (!openFor) return;
@@ -903,24 +917,28 @@ export function WeatherPill({
     setHostRefreshing(true);
     const next = await fetchForecastWeather({ lat: hostLat, lon: hostLon, proxyUrl });
     if (next) {
-      setHostWx(next);
+      setHostWxEntry({ key: hostKey, data: next });
       setHostOffline(false);
     }
     setHostRefreshing(false);
-  }, [hostLat, hostLon, proxyUrl]);
+  }, [hostLat, hostLon, hostKey, proxyUrl]);
 
   const refreshViewer = useCallback(async () => {
     if (viewerLat == null || viewerLon == null) return;
     setViewerRefreshing(true);
     const next = await fetchForecastWeather({ lat: viewerLat, lon: viewerLon, proxyUrl });
-    if (next) setViewerWx(next);
+    if (next) setViewerWxEntry({ key: viewerKey, data: next });
     setViewerRefreshing(false);
-  }, [viewerLat, viewerLon, proxyUrl]);
+  }, [viewerLat, viewerLon, viewerKey, proxyUrl]);
 
   if (!enabled) return null;
+  const ready =
+    (!showHost || Boolean(hostWx) || hostOffline) &&
+    !locCtx?.loadingViewer &&
+    (!showViewer || merged || Boolean(viewerWx));
   if (!showHost && !showViewer) {
     return (
-      <div className={`wfx-wp-wrap ${className}`.trim()}>
+      <div className={`wfx-wp-wrap ${className}`.trim()} data-wfx-ready={ready ? 'true' : 'false'}>
         <span className="wfx-wp-status">Locating weather...</span>
       </div>
     );
@@ -935,7 +953,7 @@ export function WeatherPill({
 
   if (!hostWx && !viewerWx) {
     return (
-      <div className={`wfx-wp-wrap ${className}`.trim()}>
+      <div className={`wfx-wp-wrap ${className}`.trim()} data-wfx-ready={ready ? 'true' : 'false'}>
         <button
           type="button"
           data-wfx-ignore
@@ -956,7 +974,7 @@ export function WeatherPill({
     const pillClass = pillStyle === 'glass' ? 'wfx-wp-conjoined wfx-wp-conjoined--glass' : 'wfx-wp-conjoined';
 
     return (
-      <div ref={wrapRef} className={`wfx-wp-wrap ${className}`.trim()}>
+      <div ref={wrapRef} className={`wfx-wp-wrap ${className}`.trim()} data-wfx-ready={ready ? 'true' : 'false'}>
         <div className={pillClass} aria-label={`Weather: ${hostDisplay} and ${viewerDisplay}`}>
           <button
             type="button"
@@ -1052,7 +1070,7 @@ export function WeatherPill({
         : 'wfx-wp-single wfx-wp-single--embossed';
 
   return (
-    <div ref={wrapRef} className={`wfx-wp-wrap ${className}`.trim()}>
+    <div ref={wrapRef} className={`wfx-wp-wrap ${className}`.trim()} data-wfx-ready={ready ? 'true' : 'false'}>
       <button
         type="button"
         data-wfx-ignore

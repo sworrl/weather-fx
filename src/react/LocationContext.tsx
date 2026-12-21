@@ -26,6 +26,8 @@ import {
 } from '../core/locationEngine';
 
 const OVERRIDE_TTL_MS = 6 * 3600 * 1000;
+const LAST_VIEWER_TTL_MS = 24 * 3600 * 1000;
+const LAST_LAN_TTL_MS = 24 * 3600 * 1000;
 
 export interface LocationContextValue {
   host: ResolvedLocation | null;
@@ -97,6 +99,61 @@ function clearSavedOverride(key: string): void {
   }
 }
 
+function loadLastViewer(key: string): ResolvedLocation | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { savedAt?: number; location?: ResolvedLocation };
+    if (!parsed.savedAt || !parsed.location) return null;
+    if (Date.now() - parsed.savedAt > LAST_VIEWER_TTL_MS) {
+      localStorage.removeItem(key);
+      return null;
+    }
+    if (parsed.location.source === 'gps' || parsed.location.source === 'manual') return null;
+    if (!validCoords(parsed.location.lat, parsed.location.lon)) return null;
+    return parsed.location;
+  } catch {
+    return null;
+  }
+}
+
+function saveLastViewer(key: string, loc: ResolvedLocation): void {
+  if (loc.source === 'gps' || loc.source === 'manual') return;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(key, JSON.stringify({ savedAt: Date.now(), location: loc }));
+  } catch {
+    /* ignore */
+  }
+}
+
+function loadLastLan(key: string): boolean | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { savedAt?: number; onLan?: boolean };
+    if (!parsed.savedAt || typeof parsed.onLan !== 'boolean') return null;
+    if (Date.now() - parsed.savedAt > LAST_LAN_TTL_MS) {
+      localStorage.removeItem(key);
+      return null;
+    }
+    return parsed.onLan;
+  } catch {
+    return null;
+  }
+}
+
+function saveLastLan(key: string, onLan: boolean): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(key, JSON.stringify({ savedAt: Date.now(), onLan }));
+  } catch {
+    /* ignore */
+  }
+}
+
 function getCurrentPositionOnce(opts: PositionOptions): Promise<GeolocationPosition> {
   return new Promise((resolve, reject) => {
     navigator.geolocation.getCurrentPosition(resolve, reject, opts);
@@ -113,6 +170,8 @@ function InnerLocationProvider({
   disableRemoteLookup = false,
 }: LocationProviderProps) {
   const overrideKey = `${storagePrefix}-loc-override`;
+  const lastViewerKey = `${storagePrefix}-viewer-last`;
+  const lanKey = `${storagePrefix}-onlan-last`;
   const [host, setHost] = useState<ResolvedLocation | null>(() => {
     if (hostLocation && hostLocation.lat != null && hostLocation.lon != null && validCoords(hostLocation.lat, hostLocation.lon)) {
       const city = hostLocation.city || (hostLocation.name ? hostLocation.name.split(',')[0]!.trim() : '');
@@ -141,17 +200,17 @@ function InnerLocationProvider({
     return null;
   });
   const [viewer, setViewer] = useState<ResolvedLocation | null>(() =>
-    enableViewerLocation ? loadSavedOverride(overrideKey) : null,
+    enableViewerLocation ? (loadSavedOverride(overrideKey) ?? loadLastViewer(lastViewerKey)) : null,
   );
   const [loadingHostState, setLoadingHost] = useState<boolean>(
     () => Boolean(hostLocation?.query || hostLocation?.autoDetect),
   );
   const [loadingViewerState, setLoadingViewer] = useState<boolean>(
-    () => !loadSavedOverride(overrideKey),
+    () => !(loadSavedOverride(overrideKey) || loadLastViewer(lastViewerKey)),
   );
   const loadingHost = !disableRemoteLookup && loadingHostState;
   const loadingViewer = !disableRemoteLookup && enableViewerLocation && loadingViewerState;
-  const [onHostLan, setOnHostLan] = useState(false);
+  const [onHostLan, setOnHostLan] = useState<boolean>(() => loadLastLan(lanKey) ?? false);
   const [preciseDenied, setPreciseDenied] = useState(false);
   const [locatingPrecise, setLocatingPrecise] = useState(false);
   const [preciseError, setPreciseError] = useState<string | null>(null);
@@ -272,18 +331,21 @@ function InnerLocationProvider({
     }
     if (enableViewerLocation) {
       if (proxyUrl) {
-        void detectHostLan(proxyUrl).then((onLan) => setOnHostLan(onLan));
+        void detectHostLan(proxyUrl).then((onLan) => {
+          saveLastLan(lanKey, onLan);
+          setOnHostLan(onLan);
+        });
       }
       const saved = loadSavedOverride(overrideKey);
       if (!saved) {
-        setLoadingViewer(true);
         void detectViewerIpLocation({ proxyUrl }).then((v) => {
-          setViewer((cur) => (cur && (cur.source === 'gps' || cur.source === 'manual') ? cur : v));
+          if (v) saveLastViewer(lastViewerKey, v);
+          setViewer((cur) => (cur && (cur.source === 'gps' || cur.source === 'manual') ? cur : (v ?? cur)));
           setLoadingViewer(false);
         });
       }
     }
-  }, [disableRemoteLookup, enableViewerLocation, hostLocation, overrideKey, proxyUrl]);
+  }, [disableRemoteLookup, enableViewerLocation, hostLocation, lanKey, lastViewerKey, overrideKey, proxyUrl]);
 
   useEffect(() => {
     let mounted = true;
@@ -304,14 +366,16 @@ function InnerLocationProvider({
     if (enableViewerLocation) {
       if (proxyUrl) {
         void detectHostLan(proxyUrl).then((onLan) => {
+          saveLastLan(lanKey, onLan);
           if (mounted) setOnHostLan(onLan);
         });
       }
       const saved = loadSavedOverride(overrideKey);
       if (!saved) {
         void detectViewerIpLocation({ proxyUrl }).then((v) => {
+          if (v) saveLastViewer(lastViewerKey, v);
           if (!mounted) return;
-          setViewer((cur) => (cur && (cur.source === 'gps' || cur.source === 'manual') ? cur : v));
+          setViewer((cur) => (cur && (cur.source === 'gps' || cur.source === 'manual') ? cur : (v ?? cur)));
           setLoadingViewer(false);
         });
       }
@@ -350,7 +414,7 @@ function InnerLocationProvider({
       mounted = false;
       window.removeEventListener('pageshow', onPageShow);
     };
-  }, [disableRemoteLookup, enableViewerLocation, hostLocation, overrideKey, proxyUrl, refreshLocations, runGpsFlow]);
+  }, [disableRemoteLookup, enableViewerLocation, hostLocation, lanKey, lastViewerKey, overrideKey, proxyUrl, refreshLocations, runGpsFlow]);
 
   const requestPrecise = useCallback(() => {
     void runGpsFlow(true);
@@ -383,10 +447,11 @@ function InnerLocationProvider({
     }
     setLoadingViewer(true);
     void detectViewerIpLocation({ proxyUrl }).then((v) => {
+      if (v) saveLastViewer(lastViewerKey, v);
       setViewer(v);
       setLoadingViewer(false);
     });
-  }, [disableRemoteLookup, enableViewerLocation, overrideKey, proxyUrl]);
+  }, [disableRemoteLookup, enableViewerLocation, lastViewerKey, overrideKey, proxyUrl]);
 
   const distanceMiles = useMemo(() => {
     if (!host || !viewer) return null;

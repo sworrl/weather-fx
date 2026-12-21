@@ -66,6 +66,136 @@ export interface WeatherSample extends TelemetrySample {
 
 let cachedKpIndex: { value: number; fetchedAt: number } | null = null;
 
+const WEATHER_CACHE_DEFAULT_MAX_AGE_MS = 3 * 3600_000;
+const PROXY_MEMO_TTL_MS = 60_000;
+
+interface CachedEntry<T> {
+  savedAt: number;
+  value: T;
+}
+
+const proxyInFlight = new Map<string, Promise<(RawWeatherPayload & RawForecastPayload) | null>>();
+const proxyMemo = new Map<string, { savedAt: number; value: RawWeatherPayload & RawForecastPayload }>();
+
+function cacheKey(kind: 'fc' | 'lw', lat: number, lon: number): string {
+  return `wfx-cache:${kind}:${lat.toFixed(3)},${lon.toFixed(3)}`;
+}
+
+function readCache<T>(kind: 'fc' | 'lw', lat: number, lon: number, maxAgeMs: number): T | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(cacheKey(kind, lat, lon));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedEntry<T>;
+    if (!parsed || typeof parsed.savedAt !== 'number' || parsed.value == null) return null;
+    if (Date.now() - parsed.savedAt > maxAgeMs) return null;
+    return parsed.value;
+  } catch {
+    return null;
+  }
+}
+
+function writeCache<T>(kind: 'fc' | 'lw', lat: number, lon: number, value: T): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const entry: CachedEntry<T> = { savedAt: Date.now(), value };
+    localStorage.setItem(cacheKey(kind, lat, lon), JSON.stringify(entry));
+  } catch {
+    /* ignore storage quota/access errors */
+  }
+}
+
+export function readCachedLiveWeather(
+  lat: number,
+  lon: number,
+  maxAgeMs = WEATHER_CACHE_DEFAULT_MAX_AGE_MS,
+): WeatherSample | null {
+  const v = readCache<WeatherSample>('lw', lat, lon, maxAgeMs);
+  return v && typeof v === 'object' && 'available' in v ? v : null;
+}
+
+export function readCachedForecast(
+  lat: number,
+  lon: number,
+  maxAgeMs = WEATHER_CACHE_DEFAULT_MAX_AGE_MS,
+): ForecastBundle | null {
+  const v = readCache<ForecastBundle>('fc', lat, lon, maxAgeMs);
+  return v && v.current && Array.isArray(v.daily) ? v : null;
+}
+
+function withGrace<T>(promise: Promise<T>, graceMs: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer = globalThis.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback);
+      }
+    }, graceMs);
+    promise.then(
+      (val) => {
+        if (!settled) {
+          settled = true;
+          globalThis.clearTimeout(timer);
+          resolve(val);
+        }
+      },
+      () => {
+        if (!settled) {
+          settled = true;
+          globalThis.clearTimeout(timer);
+          resolve(fallback);
+        }
+      },
+    );
+  });
+}
+
+async function fetchProxyWeatherRaw(
+  proxyUrl: string,
+  lat: number,
+  lon: number,
+  timeoutMs: number,
+): Promise<(RawWeatherPayload & RawForecastPayload) | null> {
+  const key = `${proxyUrl}|${lat.toFixed(3)},${lon.toFixed(3)}`;
+  const now = Date.now();
+  const memo = proxyMemo.get(key);
+  if (memo && now - memo.savedAt < PROXY_MEMO_TTL_MS) {
+    return memo.value;
+  }
+  const existing = proxyInFlight.get(key);
+  if (existing) return existing;
+
+  const flight = (async () => {
+    try {
+      const ctl = new AbortController();
+      const timer = globalThis.setTimeout(() => ctl.abort(), timeoutMs);
+      const r = await fetch(proxyUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'weather', lat, lon }),
+        signal: ctl.signal,
+      });
+      globalThis.clearTimeout(timer);
+      if (r.ok && (r.headers.get('Content-Type') || '').includes('application/json')) {
+        const j = (await r.json()) as RawWeatherPayload & RawForecastPayload;
+        if (j?.current) {
+          proxyMemo.set(key, { savedAt: Date.now(), value: j });
+          return j;
+        }
+      }
+    } catch {
+      /* fall through to Open-Meteo */
+    } finally {
+      proxyInFlight.delete(key);
+    }
+    return null;
+  })();
+
+  proxyInFlight.set(key, flight);
+  return flight;
+}
+
 async function fetchNoaaKpIndex(timeoutMs: number): Promise<number | undefined> {
   const now = Date.now();
   if (cachedKpIndex && now - cachedKpIndex.fetchedAt < 15 * 60_000) {
@@ -154,26 +284,6 @@ export async function fetchLiveWeather(opts: WeatherFetchOptions): Promise<Weath
   const timeout = opts.timeoutMs ?? 8000;
   let payload: RawWeatherPayload | null = null;
 
-  if (opts.proxyUrl) {
-    try {
-      const ctl = new AbortController();
-      const timer = globalThis.setTimeout(() => ctl.abort(), timeout);
-      const r = await fetch(opts.proxyUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'weather', lat: opts.lat, lon: opts.lon }),
-        signal: ctl.signal,
-      });
-      globalThis.clearTimeout(timer);
-      if (r.ok && (r.headers.get('Content-Type') || '').includes('application/json')) {
-        const j = (await r.json()) as RawWeatherPayload;
-        if (j.current) payload = j;
-      }
-    } catch {
-      /* fall through to Open-Meteo */
-    }
-  }
-
   const aqPromise: Promise<RawAirQualityPayload | null> = !opts.disableAirQuality
     ? (async () => {
         try {
@@ -202,9 +312,11 @@ export async function fetchLiveWeather(opts: WeatherFetchOptions): Promise<Weath
     ? fetchNwsAlerts(opts.lat, opts.lon, timeout)
     : Promise.resolve(undefined);
 
-  let aqPayload: RawAirQualityPayload | null;
-  let kpIndex: number | undefined;
-  let alerts: WeatherAlertSummary[] | undefined;
+  if (opts.proxyUrl) {
+    const j = await fetchProxyWeatherRaw(opts.proxyUrl, opts.lat, opts.lon, timeout);
+    if (j?.current) payload = j;
+  }
+
   if (!payload) {
     try {
       const ctl = new AbortController();
@@ -214,16 +326,8 @@ export async function fetchLiveWeather(opts: WeatherFetchOptions): Promise<Weath
         `&current=temperature_2m,weather_code,relative_humidity_2m,wind_speed_10m,wind_gusts_10m,wind_direction_10m,surface_pressure,pressure_msl,visibility,shortwave_radiation,uv_index,vapour_pressure_deficit,apparent_temperature,cloud_cover,precipitation,rain,showers,snowfall,is_day` +
         `&hourly=cape,freezing_level_height&forecast_hours=1` +
         `&temperature_unit=fahrenheit&wind_speed_unit=mph`;
-      const [r, aqRes, kpRes, alertRes] = await Promise.all([
-        fetch(url, { signal: ctl.signal }),
-        aqPromise,
-        kpPromise,
-        alertsPromise,
-      ]);
+      const r = await fetch(url, { signal: ctl.signal });
       globalThis.clearTimeout(timer);
-      aqPayload = aqRes;
-      kpIndex = kpRes;
-      alerts = alertRes;
       if (r.ok) {
         const j = (await r.json()) as RawWeatherPayload;
         if (j.current) payload = j;
@@ -231,11 +335,14 @@ export async function fetchLiveWeather(opts: WeatherFetchOptions): Promise<Weath
     } catch {
       return null;
     }
-  } else {
-    [aqPayload, kpIndex, alerts] = await Promise.all([aqPromise, kpPromise, alertsPromise]);
   }
 
   if (!payload?.current) return null;
+  const [aqPayload, kpIndex, alerts] = await Promise.all([
+    withGrace(aqPromise, 700, null),
+    withGrace(kpPromise, 700, undefined),
+    withGrace(alertsPromise, 700, undefined),
+  ]);
   const c = payload.current;
   const h = payload.hourly;
   const aq = aqPayload?.current;
@@ -248,7 +355,7 @@ export async function fetchLiveWeather(opts: WeatherFetchOptions): Promise<Weath
     (typeof aq?.grass_pollen === 'number' ? aq.grass_pollen : 0) +
     (typeof aq?.ragweed_pollen === 'number' ? aq.ragweed_pollen : 0);
 
-  return {
+  const sample: WeatherSample = {
     available: typeof c.temperature_2m === 'number',
     tempF: typeof c.temperature_2m === 'number' ? Math.round(c.temperature_2m) : undefined,
     feelsF: typeof c.apparent_temperature === 'number' ? Math.round(c.apparent_temperature) : undefined,
@@ -280,6 +387,8 @@ export async function fetchLiveWeather(opts: WeatherFetchOptions): Promise<Weath
     alerts,
     fetchedAt: Date.now(),
   };
+  writeCache('lw', opts.lat, opts.lon, sample);
+  return sample;
 }
 
 export type WmoIconKind =
@@ -402,23 +511,8 @@ export async function fetchForecastWeather(opts: {
   let j: RawForecastPayload | null = null;
 
   if (opts.proxyUrl) {
-    try {
-      const ctl = new AbortController();
-      const timer = globalThis.setTimeout(() => ctl.abort(), timeout);
-      const r = await fetch(opts.proxyUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'weather', lat: opts.lat, lon: opts.lon }),
-        signal: ctl.signal,
-      });
-      globalThis.clearTimeout(timer);
-      if (r.ok && (r.headers.get('Content-Type') || '').includes('application/json')) {
-        const d = (await r.json()) as RawForecastPayload;
-        if (d.current && d.daily) j = d;
-      }
-    } catch {
-      /* fall through to Open-Meteo */
-    }
+    const d = await fetchProxyWeatherRaw(opts.proxyUrl, opts.lat, opts.lon, timeout);
+    if (d?.current && d.daily) j = d;
   }
 
   if (!j) {
@@ -451,7 +545,7 @@ export async function fetchForecastWeather(opts: {
     code = 63;
   }
 
-  return {
+  const bundle: ForecastBundle = {
     current: {
       tempF: Math.round(j.current.temperature_2m ?? 60),
       code,
@@ -478,4 +572,6 @@ export async function fetchForecastWeather(opts: {
     })),
     fetchedAt: Date.now(),
   };
+  writeCache('fc', opts.lat, opts.lon, bundle);
+  return bundle;
 }

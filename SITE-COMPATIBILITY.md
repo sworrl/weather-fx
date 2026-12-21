@@ -105,3 +105,9 @@ Run through this checklist before signing off on any host site change or `weathe
 3. **Demo & Pill Audit**:
    - Confirm `?wx=` works in QA, then verify default load (no query string) shows real weather, `demo` is `false` on production hosts, `WeatherPill` `displayMode` matches site spec, and `<AttributionFooter />` + `FalconReach` merge cleanly.
 4. **Zero Console Errors**: confirm `0` uncaught exceptions or CSP violations in DevTools console across desktop and mobile viewports.
+
+## 9. Stale-While-Revalidate Caches & Readiness Hook (`v1.17.0+`)
+
+- `weatherFetcher` caches last-known payloads in `localStorage` (3-hour default TTL) under `wfx-cache:fc:<lat>,<lon>` (7-day forecast bundle) and `wfx-cache:lw:<lat>,<lon>` (live telemetry sample), and dedupes in-flight `POST action=weather` proxy calls with a 60s in-memory memo.
+- `LocationProvider` caches last IP-detected viewer location (`${storagePrefix}-viewer-last`, 24h TTL, skipping `gps`/`manual` overrides) and LAN detection state (`${storagePrefix}-onlan-last`, 24h TTL) in `localStorage` so returning visitors render without waiting on `action=ipinfo` or `network_status`.
+- `WeatherPill` hydrates immediately from `readCachedForecast` and sets `data-wfx-ready="true"` on `.wfx-wp-wrap` once visible host/viewer data has settled (or failed offline) and `loadingViewer` is `false`. Host boot curtains or skeleton loaders can observe `[data-wfx-ready="true"]` directly.
