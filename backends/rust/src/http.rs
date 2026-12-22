@@ -133,7 +133,12 @@ async fn handle_manifest(State(state): State<AppState>) -> Response {
     }
     (
         StatusCode::OK,
-        [(header::CACHE_CONTROL, "no-store")],
+        [
+            (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate, max-age=0"),
+            (header::PRAGMA, "no-cache"),
+            (header::HeaderName::from_static("cdn-cache-control"), "no-store"),
+            (header::HeaderName::from_static("surrogate-control"), "no-store"),
+        ],
         Json(payload),
     )
         .into_response()

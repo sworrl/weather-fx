@@ -4,7 +4,7 @@ import { detectAttributionDarkMode, registerFtAttribution } from './attributionR
 import { DEFAULT_FLEET_PULSE_URL } from './fleetPulse';
 
 export const WFX_BRAND_NAME = 'Weather-FX';
-export const WFX_VERSION = '1.17.2';
+export const WFX_VERSION = '1.17.3';
 export const WFX_BRAND_ADDENDUM = 'by Falcon Technix';
 export const WFX_BRAND_FULL = 'Weather-FX by Falcon Technix';
 export const WFX_BRAND_URL = 'https://falcontechnix.com/#weather-fx';

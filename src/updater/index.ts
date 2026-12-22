@@ -56,7 +56,9 @@ export function normalizeRuntimeManifest(raw: unknown): RuntimeManifest | null {
 
 export async function fetchRuntimeManifest(manifestUrl: string): Promise<RuntimeManifest | null> {
   try {
-    const res = await fetch(manifestUrl, {
+    const sep = manifestUrl.includes('?') ? '&' : '?';
+    const bustedUrl = `${manifestUrl}${sep}_=${Date.now()}`;
+    const res = await fetch(bustedUrl, {
       cache: 'no-store',
       headers: { Accept: 'application/json' },
     });

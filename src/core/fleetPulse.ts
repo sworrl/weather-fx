@@ -15,12 +15,23 @@ export interface FleetPulseVersionRow {
   upToDate: boolean;
 }
 
+export interface FleetPulseHistoryPoint {
+  ts: number;
+  sitesTotal: number;
+  sitesUpToDate: number;
+  sitesOutOfDate: number;
+  sessionsTotal: number;
+  sessionsUpToDate: number;
+  sessionsOutOfDate: number;
+}
+
 export interface FleetPulseStats {
   latestVersion: string;
   updatedAt: number;
   sites: FleetPulseCounts;
   sessions: FleetPulseCounts;
   versions?: FleetPulseVersionRow[] | undefined;
+  history?: FleetPulseHistoryPoint[] | undefined;
 }
 
 export interface FleetCheckinOptions {
@@ -69,6 +80,69 @@ export function formatFleetSummary(stats: FleetPulseStats | null | undefined): s
   return base;
 }
 
+function normalizePulseStatsPayload(data: Partial<FleetPulseStats> | null): FleetPulseStats | null {
+  if (!data || !data.sites || !data.sessions || typeof data.latestVersion !== 'string') {
+    return null;
+  }
+  const history = Array.isArray(data.history)
+    ? data.history.map((h) => ({
+        ts: Number(h.ts) || 0,
+        sitesTotal: Number(h.sitesTotal) || 0,
+        sitesUpToDate: Number(h.sitesUpToDate) || 0,
+        sitesOutOfDate: Number(h.sitesOutOfDate) || 0,
+        sessionsTotal: Number(h.sessionsTotal) || 0,
+        sessionsUpToDate: Number(h.sessionsUpToDate) || 0,
+        sessionsOutOfDate: Number(h.sessionsOutOfDate) || 0,
+      }))
+    : undefined;
+  return {
+    latestVersion: data.latestVersion,
+    updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : Math.floor(Date.now() / 1000),
+    sites: {
+      total: Number(data.sites.total) || 0,
+      upToDate: Number(data.sites.upToDate) || 0,
+      outOfDate: Number(data.sites.outOfDate) || 0,
+    },
+    sessions: {
+      total: Number(data.sessions.total) || 0,
+      upToDate: Number(data.sessions.upToDate) || 0,
+      outOfDate: Number(data.sessions.outOfDate) || 0,
+    },
+    versions: Array.isArray(data.versions) ? data.versions : undefined,
+    history,
+  };
+}
+
+export async function fetchFleetStats(
+  pulseUrl?: string | undefined,
+  hours: 24 | 168 = 24,
+): Promise<FleetPulseStats | null> {
+  if (typeof fetch !== 'function') return null;
+  const base = normalizePulseBaseUrl(pulseUrl);
+  if (!base) return null;
+  try {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer =
+      controller && typeof setTimeout === 'function'
+        ? setTimeout(() => controller.abort(), 5000)
+        : null;
+    try {
+      const res = await fetch(`${base}/api/stats?hours=${hours}`, {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as Partial<FleetPulseStats> | null;
+      return normalizePulseStatsPayload(data);
+    } finally {
+      if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
 export async function sendFleetCheckin(opts: FleetCheckinOptions): Promise<FleetPulseStats | null> {
   if (typeof fetch !== 'function') return null;
   const base = normalizePulseBaseUrl(opts.pulseUrl);
@@ -103,24 +177,7 @@ export async function sendFleetCheckin(opts: FleetCheckinOptions): Promise<Fleet
       });
       if (!res.ok) return null;
       const data = (await res.json()) as Partial<FleetPulseStats> | null;
-      if (!data || !data.sites || !data.sessions || typeof data.latestVersion !== 'string') {
-        return null;
-      }
-      return {
-        latestVersion: data.latestVersion,
-        updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : Math.floor(Date.now() / 1000),
-        sites: {
-          total: Number(data.sites.total) || 0,
-          upToDate: Number(data.sites.upToDate) || 0,
-          outOfDate: Number(data.sites.outOfDate) || 0,
-        },
-        sessions: {
-          total: Number(data.sessions.total) || 0,
-          upToDate: Number(data.sessions.upToDate) || 0,
-          outOfDate: Number(data.sessions.outOfDate) || 0,
-        },
-        versions: Array.isArray(data.versions) ? data.versions : undefined,
-      };
+      return normalizePulseStatsPayload(data);
     } finally {
       if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
     }

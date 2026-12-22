@@ -3071,7 +3071,10 @@ describe('v1.16.0 granular leaf/snow stability and fleet pulse tracker', () => {
     assert.ok(modalDark.includes('data-ft-fleet-close="button"'));
     assert.ok(modalDark.includes('data-ft-fleet-hours="24"'));
     assert.ok(modalDark.includes('data-ft-fleet-hours="168"'));
-    assert.ok(modalDark.includes('/graph.svg?theme=dark&amp;hours=24&amp;t=12345'));
+    assert.ok(modalDark.includes('<svg xmlns="http://www.w3.org/2000/svg"'));
+    assert.ok(modalDark.includes('aria-label="Live fleet tracker chart (24h)"'));
+    assert.equal(modalDark.includes('<img class="chart"'), false);
+    assert.ok(modalDark.includes('/graph.svg?theme=dark&amp;hours=24'));
     assert.ok(modalDark.includes('2 up to date &middot; 1 outdated'));
     assert.ok(modalDark.includes('9 up to date &middot; 3 outdated'));
     assert.ok(modalDark.includes('v1.16.0 &middot; 2 sites &middot; 9 live'));
@@ -3082,6 +3085,7 @@ describe('v1.16.0 granular leaf/snow stability and fleet pulse tracker', () => {
       isDark: false,
       hours: 168,
     });
+    assert.ok(modalLight.includes('aria-label="Live fleet tracker chart (168h)"'));
     assert.ok(modalLight.includes('/graph.svg?theme=light&amp;hours=168'));
 
     const modalOffline = buildFleetModalMarkup(
@@ -3090,6 +3094,7 @@ describe('v1.16.0 granular leaf/snow stability and fleet pulse tracker', () => {
       { isDark: true, hours: 24 },
     );
     assert.equal(modalOffline.includes('<img class="chart"'), false);
+    assert.equal(modalOffline.includes('class="chart-wrap"'), false);
     assert.ok(modalOffline.includes('https://github.com/sworrl/weather-fx'));
 
     const badgeSvg = renderFleetBadgeSvg(sampleStats);

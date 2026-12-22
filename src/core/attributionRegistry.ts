@@ -2,7 +2,9 @@
 
 import {
   DEFAULT_FLEET_PULSE_URL,
+  type FleetPulseHistoryPoint,
   type FleetPulseStats,
+  fetchFleetStats,
   formatFleetSummary,
   normalizePulseBaseUrl,
   sendFleetCheckin,
@@ -532,6 +534,8 @@ function pulseStatsSignature(stats: FleetPulseStats | null | undefined): string 
   const versions = (stats.versions ?? [])
     .map((v) => `${v.version}:${v.sites}:${v.sessions}:${v.upToDate ? 1 : 0}`)
     .join(',');
+  const histLen = stats.history?.length ?? 0;
+  const lastHistTs = histLen > 0 ? stats.history![histLen - 1]!.ts : 0;
   return [
     stats.latestVersion,
     stats.sites.total,
@@ -540,8 +544,99 @@ function pulseStatsSignature(stats: FleetPulseStats | null | undefined): string 
     stats.sessions.total,
     stats.sessions.upToDate,
     stats.sessions.outOfDate,
+    histLen,
+    lastHistTs,
     versions,
   ].join('|');
+}
+
+export function renderInlineFleetChartSvg(
+  stats: FleetPulseStats,
+  options: { readonly isDark: boolean; readonly hours: 24 | 168 },
+): string {
+  const isLight = !options.isDark;
+  const hours = options.hours === 168 ? 168 : 24;
+  const W = 720;
+  const H = 170;
+
+  const cardBg = isLight ? '#ffffff' : '#0b1324';
+  const border = isLight ? '#cbd5e1' : '#1e293b';
+  const muted = isLight ? '#475569' : '#94a3b8';
+  const grid = isLight ? '#e2e8f0' : '#1e293b';
+  const okColor = isLight ? '#059669' : '#10b981';
+  const warnColor = isLight ? '#d97706' : '#f59e0b';
+  const accent = isLight ? '#0284c7' : '#38bdf8';
+
+  const points: FleetPulseHistoryPoint[] =
+    stats.history && stats.history.length >= 2
+      ? stats.history
+      : [
+          {
+            ts: stats.updatedAt - 900,
+            sitesTotal: stats.sites.total,
+            sitesUpToDate: stats.sites.upToDate,
+            sitesOutOfDate: stats.sites.outOfDate,
+            sessionsTotal: stats.sessions.total,
+            sessionsUpToDate: stats.sessions.upToDate,
+            sessionsOutOfDate: stats.sessions.outOfDate,
+          },
+          {
+            ts: stats.updatedAt,
+            sitesTotal: stats.sites.total,
+            sitesUpToDate: stats.sites.upToDate,
+            sitesOutOfDate: stats.sites.outOfDate,
+            sessionsTotal: stats.sessions.total,
+            sessionsUpToDate: stats.sessions.upToDate,
+            sessionsOutOfDate: stats.sessions.outOfDate,
+          },
+        ];
+
+  const plotX = 40;
+  const plotY = 14;
+  const plotW = 664;
+  const plotH = 122;
+
+  let maxVal = 4;
+  for (const p of points) {
+    maxVal = Math.max(maxVal, p.sitesTotal, p.sessionsTotal, p.sitesUpToDate + p.sitesOutOfDate);
+  }
+  const yCeiling = Math.ceil(maxVal * 1.18);
+
+  const mapX = (idx: number): number => {
+    if (points.length <= 1) return plotX + plotW;
+    return plotX + (idx / (points.length - 1)) * plotW;
+  };
+  const mapY = (val: number): number =>
+    plotY + plotH - (Math.max(0, val) / Math.max(1, yCeiling)) * plotH;
+
+  const upCoords = points.map((p, i) => `${mapX(i).toFixed(1)},${mapY(p.sitesUpToDate).toFixed(1)}`);
+  const outCoords = points.map((p, i) => `${mapX(i).toFixed(1)},${mapY(p.sitesOutOfDate).toFixed(1)}`);
+  const sessCoords = points.map((p, i) => `${mapX(i).toFixed(1)},${mapY(p.sessionsTotal).toFixed(1)}`);
+  const upArea = `M ${plotX.toFixed(1)},${(plotY + plotH).toFixed(1)} L ${upCoords.join(' L ')} L ${(plotX + plotW).toFixed(1)},${(plotY + plotH).toFixed(1)} Z`;
+
+  const gridLines = [0, 0.5, 1]
+    .map((frac) => {
+      const y = (plotY + plotH * (1 - frac)).toFixed(1);
+      const tick = Math.round(yCeiling * frac);
+      return `<line x1="${plotX}" y1="${y}" x2="${plotX + plotW}" y2="${y}" stroke="${grid}" stroke-dasharray="3 3" stroke-width="1"/>` +
+        `<text x="${plotX - 7}" y="${Number(y) + 3}" text-anchor="end" fill="${muted}" font-size="9.5">${tick}</text>`;
+    })
+    .join('');
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="100%" class="chart" role="img" aria-label="Live fleet tracker chart (${hours}h)">` +
+    `<rect x="${plotX}" y="${plotY}" width="${plotW}" height="${plotH}" rx="6" fill="${cardBg}" stroke="${border}" stroke-width="1"/>` +
+    gridLines +
+    `<path d="${upArea}" fill="${okColor}" fill-opacity="0.16"/>` +
+    `<polyline fill="none" stroke="${okColor}" stroke-width="2" stroke-linejoin="round" points="${upCoords.join(' ')}"/>` +
+    `<polyline fill="none" stroke="${warnColor}" stroke-width="2" stroke-linejoin="round" points="${outCoords.join(' ')}"/>` +
+    `<polyline fill="none" stroke="${accent}" stroke-width="1.6" stroke-dasharray="4 3" stroke-linejoin="round" points="${sessCoords.join(' ')}"/>` +
+    `<g transform="translate(${plotX},${plotY + plotH + 22})" font-size="10.5" fill="${muted}" font-family="ui-sans-serif,system-ui,-apple-system,sans-serif">` +
+      `<rect width="12" height="3" y="-4" rx="1.5" fill="${okColor}"/><text x="17" y="0">Sites Up to Date</text>` +
+      `<rect x="130" width="12" height="3" y="-4" rx="1.5" fill="${warnColor}"/><text x="147" y="0">Sites Out of Date</text>` +
+      `<line x1="262" y1="-2.5" x2="276" y2="-2.5" stroke="${accent}" stroke-width="2" stroke-dasharray="4 3"/><text x="282" y="0">Concurrent Sessions</text>` +
+      `<text x="${plotW}" y="0" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="9.5">${hours}h window</text>` +
+    `</g>` +
+  `</svg>`;
 }
 
 export function buildFleetModalMarkup(
@@ -556,9 +651,6 @@ export function buildFleetModalMarkup(
   const directGraphUrl = pulseBase
     ? `${pulseBase}/graph.svg?theme=${theme}&hours=${hours}`
     : `${entry.repoUrl}#live-fleet-tracker`;
-  const chartSrc = pulseBase
-    ? `${directGraphUrl}${options.cacheBust !== undefined ? `&t=${encodeURIComponent(String(options.cacheBust))}` : ''}`
-    : '';
   const curVer = entry.currentVersion ? entry.currentVersion.trim().replace(/^v/i, '') : '';
   const latestVer = stats.latestVersion.trim().replace(/^v/i, '');
   const hasOutdated = stats.sites.outOfDate > 0 || stats.sessions.outOfDate > 0;
@@ -588,10 +680,7 @@ export function buildFleetModalMarkup(
     : '';
 
   const chartHtml = pulseBase
-    ? `<div class="chart-wrap">` +
-      `<img class="chart" src="${escHtml(chartSrc)}" alt="${escHtml(entry.name)} live fleet tracker graph (${hours}h)" loading="eager" decoding="async" />` +
-      `<div class="chart-fallback" hidden>Live SVG chart could not be loaded on this page. Use the direct chart link below.</div>` +
-      `</div>`
+    ? `<div class="chart-wrap">${renderInlineFleetChartSvg(stats, { isDark, hours })}</div>`
     : '';
 
   const versionsHtml =
@@ -1031,6 +1120,7 @@ function getOrCreateRegistry(): FtAttributionRegistry {
           if (reg.modalHours !== nextHours) {
             reg.modalHours = nextHours;
             renderModal(false, true);
+            refreshModalStats(rec, nextHours);
           }
         }
       });
@@ -1052,14 +1142,6 @@ function getOrCreateRegistry(): FtAttributionRegistry {
         hours: reg.modalHours,
         cacheBust: modalCacheBust,
       });
-      const chartImg = reg.modalShadow.querySelector('img.chart');
-      const fallback = reg.modalShadow.querySelector('.chart-fallback');
-      if (chartImg && fallback) {
-        chartImg.addEventListener('error', () => {
-          chartImg.setAttribute('hidden', '');
-          fallback.removeAttribute('hidden');
-        });
-      }
     }
 
     if (focusClose) {
@@ -1074,6 +1156,22 @@ function getOrCreateRegistry(): FtAttributionRegistry {
     }
   };
 
+  const refreshModalStats = (rec: RegistryRecord, hours: 24 | 168) => {
+    const pulseBase = normalizePulseBaseUrl(rec.entry.pulseUrl ?? DEFAULT_FLEET_PULSE_URL);
+    if (!pulseBase || rec.entry.disablePulse) return;
+    void fetchFleetStats(pulseBase, hours)
+      .then((stats) => {
+        if (!stats || !entries.has(rec.entry.id)) return;
+        rec.pulseStats = stats;
+        if (reg.openModalEntryId === rec.entry.id && reg.modalHours === hours) {
+          renderModal(false, false);
+        }
+      })
+      .catch(() => {
+        /* keep current snapshot */
+      });
+  };
+
   const openFleetModal = (entryId: string) => {
     if (typeof document === 'undefined' || typeof window === 'undefined') return;
     const rec = entries.get(entryId);
@@ -1085,6 +1183,7 @@ function getOrCreateRegistry(): FtAttributionRegistry {
     window.removeEventListener('keydown', onModalKeyDown, true);
     window.addEventListener('keydown', onModalKeyDown, true);
     renderModal(true, true);
+    refreshModalStats(rec, reg.modalHours);
     checkEntryPulse(rec, PULSE_MODAL_REFRESH_MS);
   };
 

@@ -622,6 +622,57 @@ function EventEmblemSvg({ event }: { event: SpecialEventInfo }) {
   );
 }
 
+function addRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  const rad = Math.max(0, Math.min(r, w * 0.5, h * 0.5));
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(x, y, w, h, rad);
+    return;
+  }
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+}
+
+interface UiExclusionRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  radius: number;
+}
+
+const UI_EXCLUSION_SELECTOR = [
+  '[role="dialog"]',
+  'dialog[open]',
+  '.glass-panel',
+  '.card-raised',
+  '.jb-frosted-ui',
+  '[data-wfx-exclude]',
+  '[data-wfx-surface]',
+  '[data-wfx-pill]',
+  '[data-wfx-temp-frost]',
+  'button',
+  'a[role="button"]',
+  'article',
+  '[class*="card"]',
+  '[class*="modal"]',
+  '[class*="panel"]',
+].join(',');
+
 function buildEphemeralMotif(
   ev: SpecialEventInfo,
   W: number,
@@ -634,7 +685,7 @@ function buildEphemeralMotif(
   const zone = zones[zoneIdx % zones.length]!;
   let x: number;
   let y: number;
-  let vx = (Math.random() - 0.5) * 8;
+  let vx = (Math.random() - 0.5) * 4;
   const vy = -4 - Math.random() * 6;
 
   if (zone === 'top-left') {
@@ -644,13 +695,13 @@ function buildEphemeralMotif(
     x = W - 34 - Math.random() * Math.min(160, W * 0.16);
     y = 74 + Math.random() * Math.min(120, H * 0.16);
   } else if (zone === 'left-gutter') {
-    x = 24 + Math.random() * Math.min(90, W * 0.08);
+    x = 16 + Math.random() * Math.min(68, W * 0.065);
     y = H * (0.28 + Math.random() * 0.52);
-    vx = 4 + Math.random() * 5;
+    vx = (Math.random() - 0.5) * 1.8;
   } else if (zone === 'right-gutter') {
-    x = W - 24 - Math.random() * Math.min(90, W * 0.08);
+    x = W - 16 - Math.random() * Math.min(68, W * 0.065);
     y = H * (0.28 + Math.random() * 0.52);
-    vx = -(4 + Math.random() * 5);
+    vx = (Math.random() - 0.5) * 1.8;
   } else {
     x = W * (0.22 + Math.random() * 0.56);
     y = 72 + Math.random() * Math.min(80, H * 0.11);
@@ -1516,6 +1567,83 @@ export function AtmosphereLayer({
     let fpsEma = Math.max(60, perfGovernorRef.current.getDisplayHz());
     let workMsEma = 1;
     let lastTelemetryAt = 0;
+    let lastExclusionSyncAt = -1;
+    let uiExclusionRects: UiExclusionRect[] = [];
+
+    const collectUiExclusionRects = () => {
+      const next: UiExclusionRect[] = [];
+      for (let i = 0; i < physics.colliders.length; i++) {
+        const col = physics.colliders[i]!;
+        if (col.width < 24 || col.height < 18) continue;
+        if (col.right < 0 || col.left > W || col.bottom < 0 || col.top > H) continue;
+        if (col.width > W * 0.94 && col.height > H * 0.85) continue;
+        next.push({
+          left: col.left,
+          top: col.top,
+          width: col.width,
+          height: col.height,
+          radius: col.kind === 'circle' ? Math.min(col.width, col.height) * 0.5 : col.borderRadius,
+        });
+      }
+      if (typeof document !== 'undefined') {
+        const nodes = document.querySelectorAll(UI_EXCLUSION_SELECTOR);
+        for (let i = 0; i < nodes.length && next.length < 96; i++) {
+          const el = nodes[i]!;
+          if (el.hasAttribute('data-wfx-ignore') || el.closest('.wfx-basin-bar, [data-wfx-ignore]')) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width < 28 || r.height < 20) continue;
+          if (r.right < 0 || r.left > W || r.bottom < 0 || r.top > H) continue;
+          if (r.width > W * 0.94 && r.height > H * 0.85) continue;
+          let dup = false;
+          for (let j = 0; j < next.length; j++) {
+            const ex = next[j]!;
+            if (
+              Math.abs(ex.left - r.left) < 2 &&
+              Math.abs(ex.top - r.top) < 2 &&
+              Math.abs(ex.width - r.width) < 2 &&
+              Math.abs(ex.height - r.height) < 2
+            ) {
+              dup = true;
+              break;
+            }
+          }
+          if (dup) continue;
+          const cs = window.getComputedStyle(el);
+          if (cs.visibility === 'hidden' || cs.display === 'none' || Number(cs.opacity) <= 0.05) continue;
+          const rawRad = parseFloat(cs.borderTopLeftRadius) || 0;
+          const radius = cs.borderTopLeftRadius.includes('%')
+            ? (rawRad / 100) * Math.min(r.width, r.height)
+            : rawRad;
+          next.push({
+            left: r.left,
+            top: r.top,
+            width: r.width,
+            height: r.height,
+            radius: Math.min(radius, r.width * 0.5, r.height * 0.5),
+          });
+        }
+      }
+      uiExclusionRects = next;
+    };
+
+    const markExclusionsDirty = () => {
+      lastExclusionSyncAt = -1;
+    };
+    window.addEventListener('scroll', markExclusionsDirty, { passive: true });
+    window.addEventListener('resize', markExclusionsDirty, { passive: true });
+
+    const applyUiExclusionClip = () => {
+      if (uiExclusionRects.length === 0) return false;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, W, H);
+      for (let idx = 0; idx < uiExclusionRects.length; idx++) {
+        const r = uiExclusionRects[idx]!;
+        addRoundedRectPath(ctx, r.left, r.top, r.width, r.height, r.radius);
+      }
+      ctx.clip('evenodd');
+      return true;
+    };
 
     // Reusable zero-allocation batch buffers for 240fps hot paths
     const dotWhiteDim: number[] = [];
@@ -1557,6 +1685,10 @@ export function AtmosphereLayer({
       physics.refreshColliders(W, H, false);
       physics.syncElementFrost(frostPower, isDark, windAngleDeg, spectralSeed);
       physics.syncBounds(false, perf.boundsSyncMs);
+      if (lastExclusionSyncAt < 0 || now - lastExclusionSyncAt >= perf.boundsSyncMs) {
+        collectUiExclusionRects();
+        lastExclusionSyncAt = now;
+      }
 
       const centerWind = windField.sample(W * 0.5, H * 0.5, timeSec, baseWindMph, power);
       const motion = getMotionRef.current();
@@ -2246,6 +2378,7 @@ export function AtmosphereLayer({
       }
 
       if (vaporWisps.length > 0) {
+        const clippedWisps = applyUiExclusionClip();
         for (let i = 0; i < vaporWisps.length; i++) {
           const vw = vaporWisps[i]!;
           vw.phase += dt * 0.75;
@@ -2266,6 +2399,7 @@ export function AtmosphereLayer({
           ctx.ellipse(vw.x, vw.y, vw.rx, vw.ry, 0, 0, Math.PI * 2);
           ctx.fill();
         }
+        if (clippedWisps) ctx.restore();
       }
 
       if (edgeDewBeads.length > 0 && physics.colliders.length > 0) {
@@ -2317,6 +2451,10 @@ export function AtmosphereLayer({
           ctx.fill();
         }
       }
+
+      const drawAmbientEvents =
+        ephemeralMotifs.length > 0 || (activeEventPalette.length > 0 && eventMotes.length > 0);
+      const clippedEvents = drawAmbientEvents ? applyUiExclusionClip() : false;
 
       if (ephemeralMotifs.length > 0) {
         for (let i = 0; i < ephemeralMotifs.length; i++) {
@@ -2404,6 +2542,7 @@ export function AtmosphereLayer({
           }
         }
       }
+      if (clippedEvents) ctx.restore();
 
       let didScroll = false;
       if (scrollDirty) {
@@ -2518,6 +2657,8 @@ export function AtmosphereLayer({
       window.removeEventListener('transitionstart', onTransitionStart);
       window.removeEventListener('scroll', onScroll);
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('scroll', markExclusionsDirty);
+      window.removeEventListener('resize', markExclusionsDirty);
     };
   }, [enabled, condition, power, intensity, rarity, frostPower, spectralSeed, isDay, season, frost.windMph, windDirectionDeg, aerosolRegime, humidityPct, humidity.condensationIndex, humidity.vaporDensity, humidity.dewPointF, humidity.dewDepressionF, humidity.kohlerGrowthFactor, humidity.regimeLabel, humidity.rhPct, wxOverride, weather.available, weather.tempF, weather.humidity, weather.windMph, weather.cloudCover, weather.shortwaveWm2, weather.capeJKg, activeEvents, holidayDisplay, isDarkTheme, colliderOptions, performanceSetting]);
 

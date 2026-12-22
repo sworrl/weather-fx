@@ -1621,7 +1621,10 @@ func (m *Manager) HandleRuntime(w http.ResponseWriter, r *http.Request) {
 			resp["holidaysUrl"] = "/weather-fx-runtime/holidays"
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+		w.Header().Set("Pragma", "no-cache")
+		w.Header().Set("CDN-Cache-Control", "no-store")
+		w.Header().Set("Surrogate-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(resp)
 		return
 	}
