@@ -19,7 +19,7 @@ import {
 } from '../dist/updater.js';
 
 function parseArgs(argv) {
-  const args = { check: false, apply: false, json: false, rollback: false, ssh: false };
+  const args = { check: false, apply: false, json: false, rollback: false, ssh: false, noPulse: false };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     if (k === '--check') args.check = true;
@@ -27,13 +27,53 @@ function parseArgs(argv) {
     else if (k === '--json') args.json = true;
     else if (k === '--rollback') args.rollback = true;
     else if (k === '--ssh') args.ssh = true;
+    else if (k === '--no-pulse') args.noPulse = true;
     else if (k === '--policy' && argv[i + 1]) args.policyPath = argv[++i];
     else if (k === '--manifest-url' && argv[i + 1]) args.manifestUrl = argv[++i];
     else if (k === '--repo' && argv[i + 1]) args.repo = argv[++i];
     else if (k === '--out' && argv[i + 1]) args.outDir = argv[++i];
     else if (k === '--api-base' && argv[i + 1]) args.apiBase = argv[++i];
+    else if (k === '--download-base' && argv[i + 1]) args.downloadBase = argv[++i];
+    else if (k === '--base-path' && argv[i + 1]) args.basePath = argv[++i];
+    else if (k === '--pulse-url' && argv[i + 1]) args.pulseUrl = argv[++i];
+    else if (k === '--site-host' && argv[i + 1]) args.siteHost = argv[++i];
   }
   return args;
+}
+
+function normalizeBasePath(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || trimmed === '/') return '/weather-fx-runtime';
+  const withLead = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  return withLead.replace(/\/+$/, '') || '/weather-fx-runtime';
+}
+
+async function sendCliPulseCheckin({ pulseUrl, siteHost, version, commitSha }) {
+  if (!pulseUrl || !siteHost || !version) return;
+  try {
+    const endpoint = pulseUrl.replace(/\/+$/, '').endsWith('/api/checkin')
+      ? pulseUrl.replace(/\/+$/, '')
+      : `${pulseUrl.replace(/\/+$/, '')}/api/checkin`;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 4000) : null;
+    try {
+      await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          site: siteHost,
+          version,
+          commitSha: commitSha || '',
+          source: 'cli',
+        }),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  } catch {
+    /* best-effort checkin */
+  }
 }
 
 function sha256Hex(buf) {
@@ -50,8 +90,9 @@ function writeAtomic(filePath, content) {
   renameSync(tmp, filePath);
 }
 
-function writeServedManifest(outDir, st, policy) {
+function writeServedManifest(outDir, st, policy, basePath = '/weather-fx-runtime') {
   const sha = st.activeSha;
+  const bp = normalizeBasePath(basePath);
   const holidaysReady = existsSync(join(outDir, 'holidays'));
   const manifest = {
     active: Boolean(sha),
@@ -61,9 +102,9 @@ function writeServedManifest(outDir, st, policy) {
     holidayDisplay: policy.holidayDisplay,
     updatedAt: st.lastUpdateAt || Math.floor(Date.now() / 1000),
     assets: {
-      js: sha ? `/weather-fx-runtime/${sha}/weather-fx-runtime.js` : '',
-      css: sha ? `/weather-fx-runtime/${sha}/weather-fx-runtime.css` : '',
-      ...(holidaysReady ? { holidays: '/weather-fx-runtime/holidays' } : {}),
+      js: sha ? `${bp}/${sha}/weather-fx-runtime.js` : '',
+      css: sha ? `${bp}/${sha}/weather-fx-runtime.css` : '',
+      ...(holidaysReady ? { holidays: `${bp}/holidays` } : {}),
     },
     sha256: {
       js: st.activeJsSha256 || '',
@@ -72,11 +113,11 @@ function writeServedManifest(outDir, st, policy) {
     },
     ...(sha
       ? {
-          jsUrl: `/weather-fx-runtime/${sha}/weather-fx-runtime.js`,
-          cssUrl: `/weather-fx-runtime/${sha}/weather-fx-runtime.css`,
+          jsUrl: `${bp}/${sha}/weather-fx-runtime.js`,
+          cssUrl: `${bp}/${sha}/weather-fx-runtime.css`,
         }
       : {}),
-    ...(holidaysReady ? { holidaysUrl: '/weather-fx-runtime/holidays' } : {}),
+    ...(holidaysReady ? { holidaysUrl: `${bp}/holidays` } : {}),
   };
   writeAtomic(join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
 }
@@ -150,6 +191,17 @@ const apiBase = (
   process.env.WEATHER_FX_GITHUB_API_URL ||
   'https://api.github.com'
 ).replace(/\/+$/, '');
+const downloadBase = (
+  args.downloadBase ||
+  process.env.WEATHER_FX_GITHUB_DOWNLOAD_URL ||
+  'https://github.com'
+).replace(/\/+$/, '');
+const basePath = normalizeBasePath(args.basePath || process.env.WEATHER_FX_BASE_PATH || '/weather-fx-runtime');
+const rawPulse = args.noPulse
+  ? ''
+  : (args.pulseUrl || process.env.WEATHER_FX_PULSE_URL || 'https://weather-fx-pulse.falcontechnix.com').trim();
+const pulseUrl = rawPulse === 'off' || rawPulse === 'none' ? '' : rawPulse;
+const siteHost = (args.siteHost || process.env.WEATHER_FX_SITE_HOST || '').trim();
 const token = process.env.WEATHER_FX_GITHUB_TOKEN || process.env.GITHUB_TOKEN || '';
 const baseHeaders = {
   Accept: 'application/vnd.github+json',
@@ -195,7 +247,7 @@ if (args.outDir) {
       previousCssSha256: state.activeCssSha256 || '',
       lastUpdateAt: Math.floor(Date.now() / 1000),
     };
-    writeServedManifest(outDir, next, policy);
+    writeServedManifest(outDir, next, policy, basePath);
     writeAtomic(statePath, JSON.stringify(next, null, 2) + '\n');
     const out = { ok: true, rolledBack: true, activeSha: next.activeSha, activeVersion: next.activeVersion };
     if (args.json) writeFileSync(process.stdout.fd, JSON.stringify(out, null, 2) + '\n');
@@ -256,25 +308,66 @@ if (args.outDir) {
     }
 
     const relHeaders = { ...baseHeaders, ...(state.etag ? { 'If-None-Match': state.etag } : {}) };
-    const relRes = await fetch(`${apiBase}/repos/${owner}/${repoName}/releases/tags/${encodeURIComponent(tag)}`, {
-      headers: relHeaders,
-    });
-    if (relRes.status === 304) {
-      notModified = true;
-    } else if (relRes.ok) {
-      nextEtag = relRes.headers.get('etag') || nextEtag;
-      const rel = await relRes.json();
-      assetMap = Object.fromEntries((rel.assets || []).map((a) => [a.name, a]));
-      const mAsset = assetMap['manifest.json'];
-      if (mAsset) {
-        const mUrl = mAsset.browser_download_url || mAsset.url;
-        const mRes = await fetch(mUrl, { headers: { ...baseHeaders, Accept: 'application/octet-stream' } });
-        if (mRes.ok) manifest = await mRes.json();
+    try {
+      const relRes = await fetch(`${apiBase}/repos/${owner}/${repoName}/releases/tags/${encodeURIComponent(tag)}`, {
+        headers: relHeaders,
+      });
+      if (relRes.status === 304) {
+        notModified = true;
+      } else if (relRes.ok) {
+        nextEtag = relRes.headers.get('etag') || nextEtag;
+        const rel = await relRes.json();
+        assetMap = Object.fromEntries((rel.assets || []).map((a) => [a.name, a]));
+        const mAsset = assetMap['manifest.json'];
+        if (mAsset) {
+          const mUrl = mAsset.browser_download_url || mAsset.url;
+          const mRes = await fetch(mUrl, { headers: { ...baseHeaders, Accept: 'application/octet-stream' } });
+          if (mRes.ok) manifest = await mRes.json();
+        }
+      }
+    } catch {
+      /* fall through to quota-free direct CDN fallback */
+    }
+
+    if (!notModified && !manifest && downloadBase) {
+      const cdnManifestUrl = `${downloadBase}/${owner}/${repoName}/releases/download/${encodeURIComponent(tag)}/manifest.json`;
+      try {
+        const cdnHeaders = {
+          Accept: 'application/octet-stream',
+          'User-Agent': 'weather-fx-updater',
+          ...(state.etag ? { 'If-None-Match': state.etag } : {}),
+        };
+        const cdnRes = await fetch(cdnManifestUrl, { headers: cdnHeaders });
+        if (cdnRes.status === 304) {
+          notModified = true;
+        } else if (cdnRes.ok) {
+          nextEtag = cdnRes.headers.get('etag') || nextEtag;
+          manifest = await cdnRes.json();
+          const jsUrl = new URL('weather-fx-runtime.js', cdnManifestUrl).toString();
+          const cssUrl = new URL('weather-fx-runtime.css', cdnManifestUrl).toString();
+          assetMap = {
+            'weather-fx-runtime.js': { url: jsUrl, browser_download_url: jsUrl },
+            'weather-fx-runtime.css': { url: cssUrl, browser_download_url: cssUrl },
+            ...(manifest.assets?.holidays
+              ? {
+                  'weather-fx-holidays.tar.gz': {
+                    url: new URL('weather-fx-holidays.tar.gz', cdnManifestUrl).toString(),
+                    browser_download_url: new URL('weather-fx-holidays.tar.gz', cdnManifestUrl).toString(),
+                  },
+                }
+              : {}),
+          };
+        }
+      } catch {
+        /* report failure below */
       }
     }
   }
 
   if (notModified) {
+    if (siteHost && state.activeVersion) {
+      await sendCliPulseCheckin({ pulseUrl, siteHost, version: state.activeVersion, commitSha: state.activeSha });
+    }
     const out = { ok: true, hasUpdate: false, applied: false, reason: 'not modified (ETag 304)' };
     if (args.json) writeFileSync(process.stdout.fd, JSON.stringify(out, null, 2) + '\n');
     else console.log('hasUpdate=false shouldApply=false reason="not modified (ETag 304)"');
@@ -366,11 +459,14 @@ if (args.outDir) {
       etag: nextEtag,
       lastUpdateAt: Math.floor(Date.now() / 1000),
     };
-    writeServedManifest(outDir, next, policy);
+    writeServedManifest(outDir, next, policy, basePath);
     writeAtomic(statePath, JSON.stringify(next, null, 2) + '\n');
     pruneStaticReleases(outDir, next.activeSha, next.previousSha, 5);
     out.applied = true;
     out.holidaysSynced = holSync.synced;
+    if (siteHost) {
+      await sendCliPulseCheckin({ pulseUrl, siteHost, version: next.activeVersion, commitSha: next.activeSha });
+    }
   } else if (args.apply && holidayOutOfDate) {
     const holSync = await syncHolidayAssets(outDir, manifest, assetMap, dlHeaders, policy, state.activeHolidaysSha256);
     if (holSync.synced) {
@@ -380,7 +476,7 @@ if (args.outDir) {
         etag: nextEtag || state.etag,
         lastUpdateAt: Math.floor(Date.now() / 1000),
       };
-      writeServedManifest(outDir, next, policy);
+      writeServedManifest(outDir, next, policy, basePath);
       writeAtomic(statePath, JSON.stringify(next, null, 2) + '\n');
       out.holidaysSynced = true;
     } else if (nextEtag && nextEtag !== state.etag) {
@@ -430,30 +526,52 @@ if (args.manifestUrl || policy.manifestUrl) {
   }
 } else {
   const [owner, repoName] = policy.repo.split('/');
-  const relRes = await fetch(`${apiBase}/repos/${owner}/${repoName}/releases/tags/latest-runtime`, {
-    headers: baseHeaders,
-  });
-  if (relRes.ok) {
-    const rel = await relRes.json();
-    const manifestAsset = rel.assets?.find((a) => a.name === 'manifest.json');
-    if (manifestAsset) {
-      const mRes = await fetch(manifestAsset.browser_download_url || manifestAsset.url, {
-        headers: { ...baseHeaders, Accept: 'application/octet-stream' },
-      });
-      if (mRes.ok) {
-        const m = await mRes.json();
+  try {
+    const relRes = await fetch(`${apiBase}/repos/${owner}/${repoName}/releases/tags/latest-runtime`, {
+      headers: baseHeaders,
+    });
+    if (relRes.ok) {
+      const rel = await relRes.json();
+      const manifestAsset = rel.assets?.find((a) => a.name === 'manifest.json');
+      if (manifestAsset) {
+        const mRes = await fetch(manifestAsset.browser_download_url || manifestAsset.url, {
+          headers: { ...baseHeaders, Accept: 'application/octet-stream' },
+        });
+        if (mRes.ok) {
+          const m = await mRes.json();
+          remote = { version: m.version, commitSha: m.commitSha, branch: m.branch, prerelease: m.prerelease };
+        }
+      }
+    }
+  } catch {
+    /* fall through to CDN fallback */
+  }
+  if (!remote && downloadBase) {
+    try {
+      const cdnRes = await fetch(
+        `${downloadBase}/${owner}/${repoName}/releases/download/latest-runtime/manifest.json`,
+        { headers: { Accept: 'application/octet-stream', 'User-Agent': 'weather-fx-updater' } },
+      );
+      if (cdnRes.ok) {
+        const m = await cdnRes.json();
         remote = { version: m.version, commitSha: m.commitSha, branch: m.branch, prerelease: m.prerelease };
       }
+    } catch {
+      /* fall through to commit lookup */
     }
   }
   if (!remote) {
-    const branchRes = await fetch(
-      `${apiBase}/repos/${owner}/${repoName}/commits/${encodeURIComponent(policy.branch)}`,
-      { headers: baseHeaders },
-    );
-    if (branchRes.ok) {
-      const commit = await branchRes.json();
-      remote = { version: installed.version || '1.0.0', commitSha: commit.sha, branch: policy.branch };
+    try {
+      const branchRes = await fetch(
+        `${apiBase}/repos/${owner}/${repoName}/commits/${encodeURIComponent(policy.branch)}`,
+        { headers: baseHeaders },
+      );
+      if (branchRes.ok) {
+        const commit = await branchRes.json();
+        remote = { version: installed.version || '1.0.0', commitSha: commit.sha, branch: policy.branch };
+      }
+    } catch {
+      /* handled below */
     }
   }
 }

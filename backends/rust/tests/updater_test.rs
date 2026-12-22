@@ -400,3 +400,105 @@ async fn holidays_tar_extracts_valid_sprites_ignores_traversal_and_serves_webp()
     assert_eq!(mf_json["holidaysUrl"], "/weather-fx-runtime/holidays");
     assert_eq!(mf_json["assets"]["holidays"], "/weather-fx-runtime/holidays");
 }
+
+#[tokio::test]
+async fn direct_cdn_fallback_and_custom_base_path() {
+    use axum::{http::StatusCode, routing::get, Router};
+    use std::net::SocketAddr;
+
+    let js_body = format!(
+        "export const AtmosphereProvider=()=>{{}};export const AtmosphereLayer=()=>{{}};{}",
+        " ".repeat(128)
+    );
+    let css_body = format!(".wfx-layer{{pointer-events:none;}}{}", " ".repeat(32));
+    let js_hash = sha256_hex(js_body.as_bytes());
+    let css_hash = sha256_hex(css_body.as_bytes());
+    let sha = "abcdef1234567890abcdef1234567890abcdef12";
+    let manifest_json = format!(
+        r#"{{"version":"1.18.0","commitSha":"{sha}","shortSha":"abcdef12","branch":"main","assets":{{"js":"weather-fx-runtime.js","css":"weather-fx-runtime.css"}},"sha256":{{"js":"{js_hash}","css":"{css_hash}"}}}}"#
+    );
+
+    let api_app = Router::new().route(
+        "/repos/sworrl/weather-fx/releases/tags/latest-runtime",
+        get(|| async { (StatusCode::FORBIDDEN, "rate limited") }),
+    );
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr: SocketAddr = api_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(api_listener, api_app).await;
+    });
+
+    let mf_clone = manifest_json.clone();
+    let js_clone = js_body.clone();
+    let css_clone = css_body.clone();
+    let cdn_app = Router::new()
+        .route(
+            "/sworrl/weather-fx/releases/download/latest-runtime/manifest.json",
+            get(move || {
+                let b = mf_clone.clone();
+                async move { b }
+            }),
+        )
+        .route(
+            "/sworrl/weather-fx/releases/download/latest-runtime/weather-fx-runtime.js",
+            get(move || {
+                let b = js_clone.clone();
+                async move { b }
+            }),
+        )
+        .route(
+            "/sworrl/weather-fx/releases/download/latest-runtime/weather-fx-runtime.css",
+            get(move || {
+                let b = css_clone.clone();
+                async move { b }
+            }),
+        );
+    let cdn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdn_addr: SocketAddr = cdn_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(cdn_listener, cdn_app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let manager = Arc::new(
+        WeatherFxManager::new(ManagerConfig {
+            data_dir: tmp.path().to_path_buf(),
+            github_api_base: Some(format!("http://{api_addr}")),
+            github_download_base: Some(format!("http://{cdn_addr}")),
+            base_path: Some("/sub/weather-fx-runtime/".to_string()),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+
+    let res = manager.check_or_apply("poll", false, "").await.unwrap();
+    assert_eq!(res["applied"], true);
+
+    let router = build_router(manager, None);
+    let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr: SocketAddr = app_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(app_listener, router).await;
+    });
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{app_addr}/sub/weather-fx-runtime/manifest.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(resp.headers().get("access-control-allow-origin").unwrap(), "*");
+    assert_eq!(
+        resp.headers().get("cross-origin-resource-policy").unwrap(),
+        "cross-origin"
+    );
+    assert_eq!(
+        resp.headers().get("cloudflare-cdn-cache-control").unwrap(),
+        "no-store"
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["jsUrl"],
+        format!("/sub/weather-fx-runtime/{sha}/weather-fx-runtime.js")
+    );
+}

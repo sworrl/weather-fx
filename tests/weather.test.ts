@@ -147,11 +147,15 @@ import {
   computeBlackbodyEmberRgb,
   computeLightPillarStrength,
   WeatherAudioEngine,
+  filterUiExclusionRects,
+  clipOutsideUiRects,
+  pickSafeMotifSpawn,
   type ActiveCollider,
 } from '../dist/core.js';
 import {
   DEFAULT_UPDATE_POLICY,
   classifySemverBump,
+  deriveReportFailureUrl,
   evaluateUpdateDecision,
   isTriggerPermitted,
   isWithinMaintenanceWindow,
@@ -3107,5 +3111,74 @@ describe('v1.16.0 granular leaf/snow stability and fleet pulse tracker', () => {
     assert.ok(graphSvg.includes('Sites Up to Date'));
     assert.ok(graphSvg.includes('Sites Out of Date'));
     assert.ok(graphSvg.includes('v1.16.0: 2 sites / 9 live (current)'));
+  });
+
+  it('prunes nested UI exclusion rects and uses iterative evenodd union clipping', () => {
+    const raw = [
+      { left: 40, top: 80, width: 420, height: 260, radius: 12 }, // outer card
+      { left: 60, top: 240, width: 320, height: 44, radius: 22 }, // button nested inside card
+      { left: 0, top: 0, width: 1270, height: 700, radius: 0 }, // full-viewport wrapper
+      { left: 8, top: 8, width: 10, height: 8, radius: 2 }, // tiny degenerate box
+      { left: 500, top: 100, width: 180, height: 120, radius: 10 }, // sibling card
+    ];
+    const filtered = filterUiExclusionRects(raw, 1280, 720, 48);
+    assert.equal(filtered.length, 2);
+    assert.equal(filtered[0]!.width, 420);
+    assert.equal(filtered[1]!.width, 180);
+
+    let saves = 0;
+    let clips = 0;
+    let rectCalls = 0;
+    const mockCtx = {
+      save: () => { saves += 1; },
+      beginPath: () => {},
+      rect: () => { rectCalls += 1; },
+      roundRect: () => {},
+      clip: (rule?: string) => {
+        assert.equal(rule, 'evenodd');
+        clips += 1;
+      },
+    } as unknown as CanvasRenderingContext2D;
+
+    const clipped = clipOutsideUiRects(mockCtx, 1280, 720, filtered);
+    assert.equal(clipped, true);
+    assert.equal(saves, 1);
+    assert.equal(clips, 2);
+    assert.equal(rectCalls, 2);
+
+    const spawn = pickSafeMotifSpawn('left-gutter', 1280, 720, 28, [
+      { left: 0, top: 0, width: 120, height: 720, radius: 0 },
+    ]);
+    assert.equal(spawn.clear, true);
+    assert.notEqual(spawn.zone, 'left-gutter');
+    assert.ok(spawn.x > 120);
+  });
+
+  it('preserves holiday asset URLs in normalized manifests and derives subpath report-failure URLs', () => {
+    const manifest = normalizeRuntimeManifest({
+      active: true,
+      version: '1.18.0',
+      commitSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      assets: {
+        js: '/sub/weather-fx-runtime/abcdef12/weather-fx-runtime.js',
+        css: '/sub/weather-fx-runtime/abcdef12/weather-fx-runtime.css',
+        holidays: '/sub/weather-fx-runtime/holidays',
+      },
+      sha256: { js: 'aa', css: 'bb', holidays: 'cc' },
+      holidaysUrl: '/sub/weather-fx-runtime/holidays',
+    });
+    assert.ok(manifest);
+    assert.equal(manifest.assets.holidays, '/sub/weather-fx-runtime/holidays');
+    assert.equal(manifest.sha256.holidays, 'cc');
+    assert.equal(manifest.holidaysUrl, '/sub/weather-fx-runtime/holidays');
+
+    assert.equal(
+      deriveReportFailureUrl('https://example.com/sub/weather-fx-runtime/manifest.json'),
+      'https://example.com/sub/weather-fx-runtime/report-failure',
+    );
+    assert.equal(
+      deriveReportFailureUrl('/app/weather-fx-runtime/manifest.json', 'https://example.com'),
+      'https://example.com/app/weather-fx-runtime/report-failure',
+    );
   });
 });

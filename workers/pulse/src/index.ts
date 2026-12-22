@@ -59,7 +59,7 @@ const SESSION_ACTIVE_SEC = 180;
 const SESSION_PRUNE_SEC = 600;
 const BUCKET_SEC = 900;
 const LATEST_CACHE_TTL_SEC = 300;
-const FALLBACK_VERSION = '1.17.3';
+const FALLBACK_VERSION = '1.18.0';
 const PKG_VERSION_URL = 'https://raw.githubusercontent.com/sworrl/weather-fx/main/package.json';
 const RELEASE_MANIFEST_URL = 'https://github.com/sworrl/weather-fx/releases/download/latest-runtime/manifest.json';
 

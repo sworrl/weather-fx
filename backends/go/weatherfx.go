@@ -111,18 +111,20 @@ type Decision struct {
 }
 
 type Config struct {
-	DataDir          string
-	Repo             string
-	GitHubAPIBase    string
-	GitHubToken      string
-	WebhookSecret    string
-	NotifyWebhookURL string
-	PulseURL         string
-	SiteHost         string
-	PolicyFilePath   string
-	FailureThreshold int
-	HTTPClient       *http.Client
-	DefaultPolicy    *Policy
+	DataDir            string
+	Repo               string
+	GitHubAPIBase      string
+	GitHubDownloadBase string
+	BasePath           string
+	GitHubToken        string
+	WebhookSecret      string
+	NotifyWebhookURL   string
+	PulseURL           string
+	SiteHost           string
+	PolicyFilePath     string
+	FailureThreshold   int
+	HTTPClient         *http.Client
+	DefaultPolicy      *Policy
 }
 
 type clientFailureHit struct {
@@ -133,10 +135,12 @@ type clientFailureHit struct {
 type Manager struct {
 	mu               sync.Mutex
 	applyMu          sync.Mutex
-	baseDir          string
-	httpClient       *http.Client
-	githubAPIBase    string
-	githubToken      string
+	baseDir            string
+	httpClient         *http.Client
+	githubAPIBase      string
+	githubDownloadBase string
+	basePath           string
+	githubToken        string
 	webhookSecret    string
 	notifyWebhookURL string
 	pulseURL         string
@@ -247,6 +251,14 @@ func NewManager(cfg Config) (*Manager, error) {
 	if apiBase == "" {
 		apiBase = envOr("WEATHER_FX_GITHUB_API_URL", "https://api.github.com")
 	}
+	dlBase := strings.TrimSpace(cfg.GitHubDownloadBase)
+	if dlBase == "" {
+		dlBase = envOr("WEATHER_FX_GITHUB_DOWNLOAD_URL", "https://github.com")
+	}
+	basePath := normalizeBasePath(cfg.BasePath)
+	if strings.TrimSpace(cfg.BasePath) == "" {
+		basePath = normalizeBasePath(os.Getenv("WEATHER_FX_BASE_PATH"))
+	}
 	token := strings.TrimSpace(cfg.GitHubToken)
 	if token == "" {
 		token = strings.TrimSpace(os.Getenv("WEATHER_FX_GITHUB_TOKEN"))
@@ -302,10 +314,12 @@ func NewManager(cfg Config) (*Manager, error) {
 	}
 
 	m := &Manager{
-		baseDir:          baseDir,
-		httpClient:       client,
-		githubAPIBase:    strings.TrimRight(apiBase, "/"),
-		githubToken:      token,
+		baseDir:            baseDir,
+		httpClient:         client,
+		githubAPIBase:      strings.TrimRight(apiBase, "/"),
+		githubDownloadBase: strings.TrimRight(dlBase, "/"),
+		basePath:           basePath,
+		githubToken:        token,
 		webhookSecret:    secret,
 		notifyWebhookURL: notifyURL,
 		pulseURL:         pulseURL,
@@ -357,6 +371,46 @@ func envOr(k, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func normalizeBasePath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "/" {
+		return "/weather-fx-runtime"
+	}
+	if !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	s = strings.TrimRight(s, "/")
+	if s == "" {
+		return "/weather-fx-runtime"
+	}
+	return s
+}
+
+func extractClientIP(r *http.Request) string {
+	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+		return cf
+	}
+	if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
+		return realIP
+	}
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		if idx := strings.IndexByte(xff, ','); idx >= 0 {
+			xff = xff[:idx]
+		}
+		if first := strings.TrimSpace(xff); first != "" {
+			return first
+		}
+	}
+	return r.RemoteAddr
+}
+
+func setRuntimeCORSHeaders(w http.ResponseWriter) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
 }
 
 func (m *Manager) statePath() string {
@@ -661,6 +715,33 @@ func resolveAssetRelativeURL(baseFileURL, rel string) string {
 	return u.ResolveReference(ref).String()
 }
 
+func (m *Manager) fetchReleaseDirectCDN(ctx context.Context, owner, repo, tag string, useETag bool) (ghRelease, Manifest, map[string]ghReleaseAsset, string, string, error) {
+	manifestURL := fmt.Sprintf("%s/%s/%s/releases/download/%s/manifest.json", m.githubDownloadBase, owner, repo, url.PathEscape(tag))
+	mb, etag, err := m.ghGetConditional(ctx, manifestURL, "application/octet-stream", useETag)
+	if err != nil {
+		return ghRelease{}, Manifest{}, nil, "", "", err
+	}
+	var manifest Manifest
+	if err := json.Unmarshal(mb, &manifest); err != nil {
+		return ghRelease{}, Manifest{}, nil, "", "", fmt.Errorf("invalid manifest.json from CDN: %w", err)
+	}
+	jsURL := resolveAssetRelativeURL(manifestURL, "weather-fx-runtime.js")
+	cssURL := resolveAssetRelativeURL(manifestURL, "weather-fx-runtime.css")
+	assetMap := map[string]ghReleaseAsset{
+		"weather-fx-runtime.js":  {Name: "weather-fx-runtime.js", URL: jsURL, BrowserDownloadURL: jsURL},
+		"weather-fx-runtime.css": {Name: "weather-fx-runtime.css", URL: cssURL, BrowserDownloadURL: cssURL},
+	}
+	if manifest.Assets.Holidays != "" {
+		holURL := resolveAssetRelativeURL(manifestURL, "weather-fx-holidays.tar.gz")
+		assetMap["weather-fx-holidays.tar.gz"] = ghReleaseAsset{
+			Name:               "weather-fx-holidays.tar.gz",
+			URL:                holURL,
+			BrowserDownloadURL: holURL,
+		}
+	}
+	return ghRelease{TagName: tag, Prerelease: manifest.Prerelease}, manifest, assetMap, manifestURL, etag, nil
+}
+
 func (m *Manager) fetchReleaseCandidate(ctx context.Context, policy Policy, explicitRef string, useETag bool) (ghRelease, Manifest, map[string]ghReleaseAsset, string, string, error) {
 	if policy.ManifestURL != "" && explicitRef == "" {
 		mb, etag, err := m.ghGetConditional(ctx, policy.ManifestURL, "application/json", useETag)
@@ -704,27 +785,47 @@ func (m *Manager) fetchReleaseCandidate(ctx context.Context, policy Policy, expl
 	} else if policy.Mode == "pinned" && policy.PinnedRef != "" && !hexSHARe.MatchString(strings.ToLower(policy.PinnedRef)) {
 		tag = policy.PinnedRef
 	} else if policy.Channel == "stable" || policy.Mode == "auto-patch" || policy.Mode == "auto-minor" || policy.Mode == "auto-major" {
-		listURL := fmt.Sprintf("%s/repos/%s/%s/releases?per_page=15", m.githubAPIBase, owner, repo)
-		if b, err := m.ghGet(ctx, listURL, "application/vnd.github+json"); err == nil {
-			var rels []ghRelease
-			if json.Unmarshal(b, &rels) == nil {
-				for _, r := range rels {
-					if r.Draft || r.TagName == "latest-runtime" {
-						continue
+		m.mu.Lock()
+		rateLimited := m.githubToken == "" && m.state.RateLimitResetAt > time.Now().Unix()
+		m.mu.Unlock()
+		if !rateLimited {
+			listURL := fmt.Sprintf("%s/repos/%s/%s/releases?per_page=15", m.githubAPIBase, owner, repo)
+			if b, err := m.ghGet(ctx, listURL, "application/vnd.github+json"); err == nil {
+				var rels []ghRelease
+				if json.Unmarshal(b, &rels) == nil {
+					for _, r := range rels {
+						if r.Draft || r.TagName == "latest-runtime" {
+							continue
+						}
+						if r.Prerelease && !policy.AllowPrerelease && policy.Channel != "beta" {
+							continue
+						}
+						tag = r.TagName
+						break
 					}
-					if r.Prerelease && !policy.AllowPrerelease && policy.Channel != "beta" {
-						continue
-					}
-					tag = r.TagName
-					break
 				}
 			}
 		}
 	}
 
+	m.mu.Lock()
+	rateLimitedNow := m.githubToken == "" && m.state.RateLimitResetAt > time.Now().Unix()
+	m.mu.Unlock()
+	if rateLimitedNow && m.githubDownloadBase != "" {
+		return m.fetchReleaseDirectCDN(ctx, owner, repo, tag, useETag)
+	}
+
 	relURL := fmt.Sprintf("%s/repos/%s/%s/releases/tags/%s", m.githubAPIBase, owner, repo, url.PathEscape(tag))
 	b, etag, err := m.ghGetConditional(ctx, relURL, "application/vnd.github+json", useETag)
 	if err != nil {
+		if errors.Is(err, errNotModified) {
+			return ghRelease{}, Manifest{}, nil, "", "", err
+		}
+		if m.githubDownloadBase != "" {
+			if cRel, cManifest, cAssets, cURL, cETag, cErr := m.fetchReleaseDirectCDN(ctx, owner, repo, tag, useETag); cErr == nil || errors.Is(cErr, errNotModified) {
+				return cRel, cManifest, cAssets, cURL, cETag, cErr
+			}
+		}
 		return ghRelease{}, Manifest{}, nil, "", "", err
 	}
 	var rel ghRelease
@@ -1005,16 +1106,9 @@ func (m *Manager) CheckOrApply(ctx context.Context, trigger string, forceApply b
 			"reason":  "trigger disabled by policy",
 		}, nil
 	}
-	// Skip scheduled polls during an IP-level rate-limit backoff. Authenticated
-	// clients have a per-token quota (5000 req/hr) and must not inherit an
-	// IP-level reset recorded while the fleet was unauthenticated.
-	if !forceApply && trigger == "poll" && m.githubToken == "" && rateReset > time.Now().Unix() {
-		return map[string]any{
-			"ok":      true,
-			"applied": false,
-			"reason":  "rate-limit backoff active",
-		}, nil
-	}
+	// When unauthenticated and rate-limited, fetchReleaseCandidate routes
+	// straight to the quota-free GitHub Releases CDN fallback instead of stalling.
+	_ = rateReset
 
 	rel, manifest, assetMap, etagURL, pendingETag, err := m.fetchReleaseCandidate(ctx, policy, explicitRef, !forceApply)
 	if err != nil {
@@ -1466,7 +1560,10 @@ func checkBearerToken(r *http.Request, adminToken string) bool {
 
 // RegisterRoutes attaches runtime serving, GitHub webhook, and optional admin routes.
 func (m *Manager) RegisterRoutes(mux *http.ServeMux, adminToken string) {
-	mux.HandleFunc("/weather-fx-runtime/", m.HandleRuntime)
+	mux.HandleFunc(m.basePath+"/", m.HandleRuntime)
+	if m.basePath != "/weather-fx-runtime" {
+		mux.HandleFunc("/weather-fx-runtime/", m.HandleRuntime)
+	}
 	mux.HandleFunc("/webhooks/weather-fx", m.HandleWebhook)
 	if adminToken != "" {
 		mux.HandleFunc("/api/weather-fx/status", func(w http.ResponseWriter, r *http.Request) {
@@ -1553,7 +1650,20 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, adminToken string) {
 }
 
 func (m *Manager) HandleRuntime(w http.ResponseWriter, r *http.Request) {
-	sub := strings.TrimPrefix(r.URL.Path, "/weather-fx-runtime/")
+	setRuntimeCORSHeaders(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	prefix := m.basePath + "/"
+	var sub string
+	if strings.HasPrefix(r.URL.Path, prefix) {
+		sub = strings.TrimPrefix(r.URL.Path, prefix)
+	} else if idx := strings.Index(r.URL.Path, "/weather-fx-runtime/"); idx >= 0 {
+		sub = r.URL.Path[idx+len("/weather-fx-runtime/"):]
+	} else {
+		sub = strings.TrimPrefix(r.URL.Path, "/")
+	}
 	if sub == "report-failure" {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
@@ -1567,10 +1677,7 @@ func (m *Manager) HandleRuntime(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
 			return
 		}
-		clientKey := r.Header.Get("X-Forwarded-For")
-		if clientKey == "" {
-			clientKey = r.RemoteAddr
-		}
+		clientKey := extractClientIP(r)
 		res := m.ReportClientFailure(body.CommitSHA, body.Reason, clientKey)
 		writeJSON(w, http.StatusOK, res)
 		return
@@ -1584,8 +1691,8 @@ func (m *Manager) HandleRuntime(w http.ResponseWriter, r *http.Request) {
 		jsURL := ""
 		cssURL := ""
 		if st.ActiveSHA != "" {
-			jsURL = "/weather-fx-runtime/" + st.ActiveSHA + "/weather-fx-runtime.js"
-			cssURL = "/weather-fx-runtime/" + st.ActiveSHA + "/weather-fx-runtime.css"
+			jsURL = m.basePath + "/" + st.ActiveSHA + "/weather-fx-runtime.js"
+			cssURL = m.basePath + "/" + st.ActiveSHA + "/weather-fx-runtime.css"
 		}
 		_, holErr := os.Stat(filepath.Join(m.baseDir, "holidays"))
 		holidaysReady := holErr == nil
@@ -1598,7 +1705,7 @@ func (m *Manager) HandleRuntime(w http.ResponseWriter, r *http.Request) {
 			"css": st.ActiveCSSSHA256,
 		}
 		if holidaysReady {
-			assetsMap["holidays"] = "/weather-fx-runtime/holidays"
+			assetsMap["holidays"] = m.basePath + "/holidays"
 		}
 		if st.ActiveHolidaysSHA256 != "" {
 			shaMap["holidays"] = st.ActiveHolidaysSHA256
@@ -1618,12 +1725,13 @@ func (m *Manager) HandleRuntime(w http.ResponseWriter, r *http.Request) {
 			resp["cssUrl"] = cssURL
 		}
 		if holidaysReady {
-			resp["holidaysUrl"] = "/weather-fx-runtime/holidays"
+			resp["holidaysUrl"] = m.basePath + "/holidays"
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
 		w.Header().Set("Pragma", "no-cache")
 		w.Header().Set("CDN-Cache-Control", "no-store")
+		w.Header().Set("Cloudflare-CDN-Cache-Control", "no-store")
 		w.Header().Set("Surrogate-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(resp)
 		return

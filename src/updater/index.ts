@@ -30,8 +30,15 @@ export function normalizeRuntimeManifest(raw: unknown): RuntimeManifest | null {
   const rawSha = (r['sha256'] && typeof r['sha256'] === 'object' ? r['sha256'] : {}) as Record<string, unknown>;
   const jsUrl = typeof r['jsUrl'] === 'string' ? r['jsUrl'] : undefined;
   const cssUrl = typeof r['cssUrl'] === 'string' ? r['cssUrl'] : undefined;
+  const holidaysUrl = typeof r['holidaysUrl'] === 'string' ? r['holidaysUrl'] : undefined;
   const jsAsset = typeof rawAssets['js'] === 'string' && rawAssets['js'] ? rawAssets['js'] : jsUrl ?? '';
   const cssAsset = typeof rawAssets['css'] === 'string' && rawAssets['css'] ? rawAssets['css'] : cssUrl ?? '';
+  const holidaysAsset =
+    typeof rawAssets['holidays'] === 'string' && rawAssets['holidays']
+      ? rawAssets['holidays']
+      : holidaysUrl;
+  const holidaysSha =
+    typeof rawSha['holidays'] === 'string' && rawSha['holidays'] ? rawSha['holidays'] : undefined;
   if (!jsAsset) return null;
 
   return {
@@ -42,13 +49,19 @@ export function normalizeRuntimeManifest(raw: unknown): RuntimeManifest | null {
     branch: typeof r['branch'] === 'string' && r['branch'] ? r['branch'] : 'main',
     builtAt: typeof r['builtAt'] === 'string' ? r['builtAt'] : '',
     prerelease: Boolean(r['prerelease']),
-    assets: { js: jsAsset, css: cssAsset },
+    assets: {
+      js: jsAsset,
+      css: cssAsset,
+      ...(holidaysAsset ? { holidays: holidaysAsset } : {}),
+    },
     sha256: {
       js: typeof rawSha['js'] === 'string' ? rawSha['js'] : '',
       css: typeof rawSha['css'] === 'string' ? rawSha['css'] : '',
+      ...(holidaysSha ? { holidays: holidaysSha } : {}),
     },
     ...(jsUrl ? { jsUrl } : {}),
     ...(cssUrl ? { cssUrl } : {}),
+    ...(holidaysUrl ? { holidaysUrl } : {}),
     ...(typeof r['updatedAt'] === 'number' ? { updatedAt: r['updatedAt'] } : {}),
     ...(typeof r['holidayDisplay'] === 'string' ? { holidayDisplay: r['holidayDisplay'] as RuntimeManifest['holidayDisplay'] } : {}),
   };
@@ -60,7 +73,7 @@ export async function fetchRuntimeManifest(manifestUrl: string): Promise<Runtime
     const bustedUrl = `${manifestUrl}${sep}_=${Date.now()}`;
     const res = await fetch(bustedUrl, {
       cache: 'no-store',
-      headers: { Accept: 'application/json' },
+      headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
     });
     if (!res.ok) return null;
     const ct = res.headers.get('content-type') ?? '';
@@ -95,6 +108,29 @@ function resolveAssetUrl(baseUrl: string, relOrAbs: string): string {
     return new URL(relOrAbs, baseUrl).toString();
   } catch {
     return relOrAbs;
+  }
+}
+
+export function deriveReportFailureUrl(manifestUrl?: string, baseUrl?: string): string {
+  const fallbackBase =
+    baseUrl ?? (typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
+  if (manifestUrl) {
+    try {
+      const mUrl = new URL(manifestUrl, fallbackBase);
+      return new URL('report-failure', mUrl).toString();
+    } catch {
+      /* fall through */
+    }
+  }
+  return resolveAssetUrl(fallbackBase, '/weather-fx-runtime/report-failure');
+}
+
+function resolveManifestBase(manifestUrl: string): string {
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';
+  try {
+    return new URL(manifestUrl, origin).origin;
+  } catch {
+    return origin;
   }
 }
 
@@ -271,11 +307,16 @@ export function watchRuntimeManifest(options: WatchRuntimeOptions): () => void {
       consecutiveFailures = 0;
       nextAttemptAt = 0;
       if (manifest.commitSha && manifest.commitSha !== activeSha) {
+        const resolvedBase = options.baseUrl ?? resolveManifestBase(manifestUrl);
+        const resolvedReportUrl =
+          options.reportFailureUrl !== undefined
+            ? options.reportFailureUrl
+            : deriveReportFailureUrl(manifestUrl, resolvedBase);
         const loaded = await loadRuntimeBundle(manifest, {
-          baseUrl: options.baseUrl,
+          baseUrl: resolvedBase,
           hostReact: options.hostReact,
           verifyIntegrity: options.verifyIntegrity,
-          reportFailureUrl: options.reportFailureUrl,
+          reportFailureUrl: resolvedReportUrl,
         });
         if (!stopped) {
           activeSha = manifest.commitSha;

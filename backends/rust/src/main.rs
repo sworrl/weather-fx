@@ -33,6 +33,8 @@ async fn main() {
             data_dir: PathBuf::from(&data_dir),
             repo: repo.clone(),
             github_api_base: std::env::var("WEATHER_FX_GITHUB_API_URL").ok(),
+            github_download_base: std::env::var("WEATHER_FX_GITHUB_DOWNLOAD_URL").ok(),
+            base_path: std::env::var("WEATHER_FX_BASE_PATH").ok(),
             github_token: std::env::var("WEATHER_FX_GITHUB_TOKEN").ok(),
             webhook_secret: std::env::var("WEATHER_FX_WEBHOOK_SECRET").ok(),
             notify_webhook_url: std::env::var("WEATHER_FX_NOTIFY_WEBHOOK").ok(),

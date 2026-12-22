@@ -11,10 +11,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -380,5 +382,69 @@ func TestHolidayArchiveExtractAndServe(t *testing.T) {
 	mgr.HandleRuntime(badRec, httptest.NewRequest(http.MethodGet, "/weather-fx-runtime/holidays/../evil/01.webp", nil))
 	if badRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for traversal path, got %d", badRec.Code)
+	}
+}
+
+func TestDirectCDNFallbackAndCustomBasePath(t *testing.T) {
+	jsBody := append([]byte("export const AtmosphereProvider=()=>{};export const AtmosphereLayer=()=>{};"), bytes.Repeat([]byte(" "), 128)...)
+	cssBody := append([]byte(".wfx-layer{pointer-events:none;}"), bytes.Repeat([]byte(" "), 32)...)
+	jsHash := sha256Hex(jsBody)
+	cssHash := sha256Hex(cssBody)
+	sha := "abcdef1234567890abcdef1234567890abcdef12"
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10))
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+	}))
+	defer apiSrv.Close()
+
+	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sworrl/weather-fx/releases/download/latest-runtime/manifest.json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"version":"1.18.0","commitSha":"%s","shortSha":"abcdef12","branch":"main","assets":{"js":"weather-fx-runtime.js","css":"weather-fx-runtime.css"},"sha256":{"js":"%s","css":"%s"}}`, sha, jsHash, cssHash)
+		case "/sworrl/weather-fx/releases/download/latest-runtime/weather-fx-runtime.js":
+			_, _ = w.Write(jsBody)
+		case "/sworrl/weather-fx/releases/download/latest-runtime/weather-fx-runtime.css":
+			_, _ = w.Write(cssBody)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cdnSrv.Close()
+
+	mgr, err := NewManager(Config{
+		DataDir:            filepath.Join(t.TempDir(), "data"),
+		GitHubAPIBase:      apiSrv.URL,
+		GitHubDownloadBase: cdnSrv.URL,
+		BasePath:           "/sub/weather-fx-runtime/",
+	})
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	res, err := mgr.CheckOrApply(context.Background(), "poll", false, "")
+	if err != nil {
+		t.Fatalf("expected CDN fallback to succeed on API 403, got err: %v", err)
+	}
+	if res["applied"] != true {
+		t.Fatalf("expected applied=true, got %v", res)
+	}
+
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux, "")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sub/weather-fx-runtime/manifest.json", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on custom basePath manifest, got %d", rec.Code)
+	}
+	if rec.Header().Get("Access-Control-Allow-Origin") != "*" ||
+		rec.Header().Get("Cross-Origin-Resource-Policy") != "cross-origin" ||
+		rec.Header().Get("Cloudflare-CDN-Cache-Control") != "no-store" {
+		t.Fatalf("missing expected CORS/CORP/CDN headers: %v", rec.Header())
+	}
+	if !strings.Contains(rec.Body.String(), "/sub/weather-fx-runtime/"+sha+"/weather-fx-runtime.js") {
+		t.Fatalf("expected custom basePath in manifest jsUrl, got %s", rec.Body.String())
 	}
 }

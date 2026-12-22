@@ -73,6 +73,8 @@ pub struct ManagerConfig {
     pub data_dir: PathBuf,
     pub repo: Option<String>,
     pub github_api_base: Option<String>,
+    pub github_download_base: Option<String>,
+    pub base_path: Option<String>,
     pub github_token: Option<String>,
     pub webhook_secret: Option<String>,
     pub notify_webhook_url: Option<String>,
@@ -89,6 +91,8 @@ impl Default for ManagerConfig {
             data_dir: PathBuf::from("./weather-fx-data"),
             repo: None,
             github_api_base: None,
+            github_download_base: None,
+            base_path: None,
             github_token: None,
             webhook_secret: None,
             notify_webhook_url: None,
@@ -132,6 +136,8 @@ pub struct WeatherFxManager {
     base_dir: PathBuf,
     client: reqwest::Client,
     github_api_base: String,
+    github_download_base: String,
+    base_path: String,
     github_token: String,
     webhook_secret: String,
     notify_webhook_url: String,
@@ -170,6 +176,24 @@ pub fn verify_webhook_signature(secret: &str, body: &[u8], header_sig: &str) -> 
     mac.update(body);
     let want = mac.finalize().into_bytes();
     want.as_slice().ct_eq(&got).into()
+}
+
+fn normalize_base_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/weather-fx-runtime".to_string();
+    }
+    let with_lead = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    let clean = with_lead.trim_end_matches('/');
+    if clean.is_empty() {
+        "/weather-fx-runtime".to_string()
+    } else {
+        clean.to_string()
+    }
 }
 
 fn contains_sha(list: &[String], sha: &str) -> bool {
@@ -305,6 +329,31 @@ impl WeatherFxManager {
             .trim_end_matches('/')
             .to_string();
 
+        let github_download_base = cfg
+            .github_download_base
+            .or_else(|| std::env::var("WEATHER_FX_GITHUB_DOWNLOAD_URL").ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "https://github.com".to_string())
+            .trim_end_matches('/')
+            .to_string();
+
+        let base_path = normalize_base_path(
+            cfg.base_path
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| None)
+                .unwrap_or_else(|| ""),
+        );
+        let base_path = if cfg
+            .base_path
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            base_path
+        } else {
+            normalize_base_path(&std::env::var("WEATHER_FX_BASE_PATH").unwrap_or_default())
+        };
+
         let github_token = cfg
             .github_token
             .or_else(|| std::env::var("WEATHER_FX_GITHUB_TOKEN").ok())
@@ -401,6 +450,8 @@ impl WeatherFxManager {
             base_dir,
             client,
             github_api_base: api_base,
+            github_download_base,
+            base_path,
             github_token,
             webhook_secret,
             notify_webhook_url,
@@ -559,6 +610,68 @@ impl WeatherFxManager {
         }
     }
 
+    pub fn base_path(&self) -> &str {
+        &self.base_path
+    }
+
+    async fn fetch_release_direct_cdn(
+        &self,
+        owner: &str,
+        repo: &str,
+        tag: &str,
+        use_etag: bool,
+    ) -> Result<Option<(GhRelease, Manifest, HashMap<String, GhReleaseAsset>, String, Option<String>)>, String> {
+        let manifest_url = format!(
+            "{}/{owner}/{repo}/releases/download/{tag}/manifest.json",
+            self.github_download_base
+        );
+        let Some((mb, etag)) = self
+            .gh_get_conditional(&manifest_url, "application/octet-stream", use_etag)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let manifest: Manifest =
+            serde_json::from_slice(&mb).map_err(|e| format!("invalid manifest.json from CDN: {e}"))?;
+        let js_url = resolve_relative_url(&manifest_url, "weather-fx-runtime.js");
+        let css_url = resolve_relative_url(&manifest_url, "weather-fx-runtime.css");
+        let mut asset_map = HashMap::new();
+        asset_map.insert(
+            "weather-fx-runtime.js".to_string(),
+            GhReleaseAsset {
+                name: "weather-fx-runtime.js".to_string(),
+                url: js_url.clone(),
+                browser_download_url: js_url,
+            },
+        );
+        asset_map.insert(
+            "weather-fx-runtime.css".to_string(),
+            GhReleaseAsset {
+                name: "weather-fx-runtime.css".to_string(),
+                url: css_url.clone(),
+                browser_download_url: css_url,
+            },
+        );
+        if !manifest.assets.holidays.is_empty() {
+            let hol_url = resolve_relative_url(&manifest_url, "weather-fx-holidays.tar.gz");
+            asset_map.insert(
+                "weather-fx-holidays.tar.gz".to_string(),
+                GhReleaseAsset {
+                    name: "weather-fx-holidays.tar.gz".to_string(),
+                    url: hol_url.clone(),
+                    browser_download_url: hol_url,
+                },
+            );
+        }
+        let rel = GhRelease {
+            tag_name: tag.to_string(),
+            prerelease: manifest.prerelease,
+            draft: false,
+            assets: Vec::new(),
+        };
+        Ok(Some((rel, manifest, asset_map, manifest_url, etag)))
+    }
+
     async fn fetch_release_candidate(
         &self,
         policy: &Policy,
@@ -624,6 +737,11 @@ impl WeatherFxManager {
             return Err("invalid repo".to_string());
         };
 
+        let rate_limited_now = {
+            let st = self.state.lock().await;
+            self.github_token.is_empty() && st.rate_limit_reset_at > Utc::now().timestamp()
+        };
+
         let mut tag = "latest-runtime".to_string();
         if !explicit_ref.is_empty() && !is_valid_hex_sha(&explicit_ref.to_ascii_lowercase()) {
             tag = explicit_ref.to_string();
@@ -632,10 +750,11 @@ impl WeatherFxManager {
             && !is_valid_hex_sha(&policy.pinned_ref.to_ascii_lowercase())
         {
             tag = policy.pinned_ref.clone();
-        } else if policy.channel == "stable"
-            || policy.mode == "auto-patch"
-            || policy.mode == "auto-minor"
-            || policy.mode == "auto-major"
+        } else if !rate_limited_now
+            && (policy.channel == "stable"
+                || policy.mode == "auto-patch"
+                || policy.mode == "auto-minor"
+                || policy.mode == "auto-major")
         {
             let list_url = format!("{}/repos/{owner}/{repo}/releases?per_page=15", self.github_api_base);
             if let Ok(bytes) = self.gh_get(&list_url, "application/vnd.github+json").await {
@@ -654,25 +773,44 @@ impl WeatherFxManager {
             }
         }
 
+        if rate_limited_now && !self.github_download_base.is_empty() {
+            return self.fetch_release_direct_cdn(owner, repo, &tag, use_etag).await;
+        }
+
         let rel_url = format!(
             "{}/repos/{owner}/{repo}/releases/tags/{tag}",
             self.github_api_base
         );
-        let Some((rel_bytes, etag)) = self
+        let rel_bytes_res = self
             .gh_get_conditional(&rel_url, "application/vnd.github+json", use_etag)
-            .await?
-        else {
+            .await;
+        let Some((rel_bytes, etag)) = (match rel_bytes_res {
+            Ok(v) => v,
+            Err(api_err) => {
+                if !self.github_download_base.is_empty() {
+                    if let Ok(cdn_res) = self.fetch_release_direct_cdn(owner, repo, &tag, use_etag).await {
+                        return Ok(cdn_res);
+                    }
+                }
+                return Err(api_err);
+            }
+        }) else {
             return Ok(None);
         };
         let rel: GhRelease = serde_json::from_slice(&rel_bytes).map_err(|e| e.to_string())?;
 
         let mut asset_map = HashMap::new();
         for a in &rel.assets {
+            let preferred_url = if !a.browser_download_url.is_empty() {
+                a.browser_download_url.clone()
+            } else {
+                a.url.clone()
+            };
             asset_map.insert(
                 a.name.clone(),
                 GhReleaseAsset {
                     name: a.name.clone(),
-                    url: a.url.clone(),
+                    url: preferred_url,
                     browser_download_url: a.browser_download_url.clone(),
                 },
             );
@@ -681,10 +819,10 @@ impl WeatherFxManager {
         let m_asset = asset_map
             .get("manifest.json")
             .ok_or_else(|| "release missing manifest.json asset".to_string())?;
-        let m_url = if !m_asset.url.is_empty() {
-            m_asset.url.as_str()
-        } else {
+        let m_url = if !m_asset.browser_download_url.is_empty() {
             m_asset.browser_download_url.as_str()
+        } else {
+            m_asset.url.as_str()
         };
         let mb = self.gh_get(m_url, "application/octet-stream").await?;
         let manifest: Manifest =
@@ -766,13 +904,9 @@ impl WeatherFxManager {
                 "reason": "trigger disabled by policy",
             }));
         }
-        if !force_apply && trigger == "poll" && rate_reset > Utc::now().timestamp() {
-            return Ok(serde_json::json!({
-                "ok": true,
-                "applied": false,
-                "reason": "rate-limit backoff active",
-            }));
-        }
+        // When unauthenticated and rate-limited, fetch_release_candidate routes
+        // straight to the quota-free GitHub Releases CDN fallback.
+        let _ = rate_reset;
 
         let candidate = self
             .fetch_release_candidate(&policy, explicit_ref, !force_apply)

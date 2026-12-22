@@ -70,13 +70,16 @@ export interface RuntimeManifest {
   assets: {
     js: string;
     css: string;
+    holidays?: string | undefined;
   };
   sha256: {
     js: string;
     css: string;
+    holidays?: string | undefined;
   };
   jsUrl?: string | undefined;
   cssUrl?: string | undefined;
+  holidaysUrl?: string | undefined;
   updatedAt?: number | undefined;
   holidayDisplay?: HolidayDisplayMode | undefined;
 }

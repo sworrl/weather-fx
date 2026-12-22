@@ -62,23 +62,99 @@ fn check_bearer(headers: &HeaderMap, admin_token: &str) -> bool {
     token.as_bytes().ct_eq(admin_token.as_bytes()).into()
 }
 
+fn add_runtime_cors(mut resp: Response) -> Response {
+    let h = resp.headers_mut();
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        header::HeaderValue::from_static("*"),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        header::HeaderValue::from_static("GET, HEAD, POST, OPTIONS"),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        header::HeaderValue::from_static("Content-Type"),
+    );
+    h.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        header::HeaderValue::from_static("cross-origin"),
+    );
+    resp
+}
+
+async fn handle_options() -> Response {
+    add_runtime_cors(StatusCode::NO_CONTENT.into_response())
+}
+
+fn extract_client_ip(headers: &HeaderMap) -> String {
+    if let Some(cf) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
+        let s = cf.trim();
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let s = real_ip.trim();
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+            return first.to_string();
+        }
+    }
+    "client".to_string()
+}
+
 pub fn build_router(manager: Arc<WeatherFxManager>, admin_token: Option<String>) -> Router {
     let tok = admin_token.unwrap_or_default();
+    let bp = manager.base_path().to_string();
     let state = AppState {
         manager,
         admin_token: tok.clone(),
     };
 
     let mut router = Router::new()
-        .route("/weather-fx-runtime/manifest.json", get(handle_manifest))
-        .route("/weather-fx-runtime/report-failure", post(handle_report_failure))
         .route(
-            "/weather-fx-runtime/holidays/:id/:file",
-            get(handle_holiday_sprite),
+            &format!("{bp}/manifest.json"),
+            get(handle_manifest).options(handle_options),
         )
-        .route("/weather-fx-runtime/:sha/:file", get(handle_asset))
+        .route(
+            &format!("{bp}/report-failure"),
+            post(handle_report_failure).options(handle_options),
+        )
+        .route(
+            &format!("{bp}/holidays/:id/:file"),
+            get(handle_holiday_sprite).options(handle_options),
+        )
+        .route(
+            &format!("{bp}/:sha/:file"),
+            get(handle_asset).options(handle_options),
+        )
         .route("/webhooks/weather-fx", post(handle_webhook))
         .route("/healthz", get(|| async { (StatusCode::OK, "ok\n") }));
+
+    if bp != "/weather-fx-runtime" {
+        router = router
+            .route(
+                "/weather-fx-runtime/manifest.json",
+                get(handle_manifest).options(handle_options),
+            )
+            .route(
+                "/weather-fx-runtime/report-failure",
+                post(handle_report_failure).options(handle_options),
+            )
+            .route(
+                "/weather-fx-runtime/holidays/:id/:file",
+                get(handle_holiday_sprite).options(handle_options),
+            )
+            .route(
+                "/weather-fx-runtime/:sha/:file",
+                get(handle_asset).options(handle_options),
+            );
+    }
 
     if !tok.is_empty() {
         router = router
@@ -94,11 +170,12 @@ pub fn build_router(manager: Arc<WeatherFxManager>, admin_token: Option<String>)
 
 async fn handle_manifest(State(state): State<AppState>) -> Response {
     let st = state.manager.status().await;
+    let bp = state.manager.base_path();
     let short = &st.active_sha[..st.active_sha.len().min(8)];
     let (js_url, css_url) = if !st.active_sha.is_empty() {
         (
-            format!("/weather-fx-runtime/{}/weather-fx-runtime.js", st.active_sha),
-            format!("/weather-fx-runtime/{}/weather-fx-runtime.css", st.active_sha),
+            format!("{bp}/{}/weather-fx-runtime.js", st.active_sha),
+            format!("{bp}/{}/weather-fx-runtime.css", st.active_sha),
         )
     } else {
         (String::new(), String::new())
@@ -125,23 +202,27 @@ async fn handle_manifest(State(state): State<AppState>) -> Response {
         payload["cssUrl"] = serde_json::json!(css_url);
     }
     if holidays_ready {
-        payload["assets"]["holidays"] = serde_json::json!("/weather-fx-runtime/holidays");
-        payload["holidaysUrl"] = serde_json::json!("/weather-fx-runtime/holidays");
+        let hol_url = format!("{bp}/holidays");
+        payload["assets"]["holidays"] = serde_json::json!(hol_url);
+        payload["holidaysUrl"] = serde_json::json!(hol_url);
     }
     if !st.active_holidays_sha256.is_empty() {
         payload["sha256"]["holidays"] = serde_json::json!(st.active_holidays_sha256);
     }
-    (
-        StatusCode::OK,
-        [
-            (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate, max-age=0"),
-            (header::PRAGMA, "no-cache"),
-            (header::HeaderName::from_static("cdn-cache-control"), "no-store"),
-            (header::HeaderName::from_static("surrogate-control"), "no-store"),
-        ],
-        Json(payload),
+    add_runtime_cors(
+        (
+            StatusCode::OK,
+            [
+                (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate, max-age=0"),
+                (header::PRAGMA, "no-cache"),
+                (header::HeaderName::from_static("cdn-cache-control"), "no-store"),
+                (header::HeaderName::from_static("cloudflare-cdn-cache-control"), "no-store"),
+                (header::HeaderName::from_static("surrogate-control"), "no-store"),
+            ],
+            Json(payload),
+        )
+            .into_response(),
     )
-        .into_response()
 }
 
 async fn handle_report_failure(
@@ -149,15 +230,12 @@ async fn handle_report_failure(
     headers: HeaderMap,
     Json(body): Json<ReportFailureBody>,
 ) -> Response {
-    let client_key = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("client");
+    let client_key = extract_client_ip(&headers);
     let res = state
         .manager
-        .report_client_failure(&body.commit_sha, &body.reason, client_key)
+        .report_client_failure(&body.commit_sha, &body.reason, &client_key)
         .await;
-    (StatusCode::OK, Json(res)).into_response()
+    add_runtime_cors((StatusCode::OK, Json(res)).into_response())
 }
 
 async fn handle_asset(
@@ -166,26 +244,28 @@ async fn handle_asset(
 ) -> Response {
     let sha_lower = sha.to_ascii_lowercase();
     if !is_valid_hex_sha(&sha_lower) {
-        return StatusCode::NOT_FOUND.into_response();
+        return add_runtime_cors(StatusCode::NOT_FOUND.into_response());
     }
     let content_type = match file.as_str() {
         "weather-fx-runtime.js" => "application/javascript; charset=utf-8",
         "weather-fx-runtime.css" => "text/css; charset=utf-8",
-        _ => return StatusCode::NOT_FOUND.into_response(),
+        _ => return add_runtime_cors(StatusCode::NOT_FOUND.into_response()),
     };
     let disk_path = state.manager.base_dir().join("releases").join(sha_lower).join(file);
     let Ok(bytes) = fs::read(disk_path) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return add_runtime_cors(StatusCode::NOT_FOUND.into_response());
     };
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-        ],
-        bytes,
+    add_runtime_cors(
+        (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            ],
+            bytes,
+        )
+            .into_response(),
     )
-        .into_response()
 }
 
 async fn handle_holiday_sprite(
@@ -193,7 +273,7 @@ async fn handle_holiday_sprite(
     AxumPath((id, file)): AxumPath<(String, String)>,
 ) -> Response {
     if !crate::manager::is_valid_holiday_id(&id) || !crate::manager::is_valid_holiday_file(&file) {
-        return StatusCode::NOT_FOUND.into_response();
+        return add_runtime_cors(StatusCode::NOT_FOUND.into_response());
     }
     let disk_path = state
         .manager
@@ -202,17 +282,19 @@ async fn handle_holiday_sprite(
         .join(&id)
         .join(&file);
     let Ok(bytes) = fs::read(disk_path) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return add_runtime_cors(StatusCode::NOT_FOUND.into_response());
     };
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "image/webp"),
-            (header::CACHE_CONTROL, "public, max-age=86400"),
-        ],
-        bytes,
+    add_runtime_cors(
+        (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/webp"),
+                (header::CACHE_CONTROL, "public, max-age=86400"),
+            ],
+            bytes,
+        )
+            .into_response(),
     )
-        .into_response()
 }
 
 async fn handle_webhook(

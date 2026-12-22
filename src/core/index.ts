@@ -25,3 +25,4 @@ export * from './wordartContour';
 export * from './webgpuAtmosphere';
 export * from './weatherAudio';
 export * from './fleetPulse';
+export * from './surfaceAvoidance';

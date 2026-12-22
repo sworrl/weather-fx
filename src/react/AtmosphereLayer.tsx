@@ -51,6 +51,13 @@ import {
   type PerformanceTierSetting,
 } from '../core/performanceTuner';
 import {
+  clipOutsideUiRects,
+  expandExclusionRect,
+  filterUiExclusionRects,
+  pickSafeMotifSpawn,
+  type UiExclusionRect,
+} from '../core/surfaceAvoidance';
+import {
   SurfacePhysicsEngine,
   type BasinDepositEvent,
   type EjectedLeaf,
@@ -622,51 +629,26 @@ function EventEmblemSvg({ event }: { event: SpecialEventInfo }) {
   );
 }
 
-function addRoundedRectPath(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  r: number,
-): void {
-  const rad = Math.max(0, Math.min(r, w * 0.5, h * 0.5));
-  if (typeof ctx.roundRect === 'function') {
-    ctx.roundRect(x, y, w, h, rad);
-    return;
-  }
-  ctx.moveTo(x + rad, y);
-  ctx.lineTo(x + w - rad, y);
-  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
-  ctx.lineTo(x + w, y + h - rad);
-  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
-  ctx.lineTo(x + rad, y + h);
-  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
-  ctx.lineTo(x, y + rad);
-  ctx.quadraticCurveTo(x, y, x + rad, y);
-  ctx.closePath();
-}
-
-interface UiExclusionRect {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-  radius: number;
-}
-
 const UI_EXCLUSION_SELECTOR = [
   '[role="dialog"]',
+  '[aria-modal="true"]',
   'dialog[open]',
   '.glass-panel',
   '.card-raised',
   '.jb-frosted-ui',
+  '.wfx-temp-frost',
+  '.jb-sensor-frost',
   '[data-wfx-exclude]',
+  '[data-wfx-no-clip]',
+  '[data-wfx-avoid]',
   '[data-wfx-surface]',
   '[data-wfx-pill]',
   '[data-wfx-temp-frost]',
   'button',
   'a[role="button"]',
+  'input',
+  'select',
+  'textarea',
   'article',
   '[class*="card"]',
   '[class*="modal"]',
@@ -680,32 +662,13 @@ function buildEphemeralMotif(
   zoneIdx: number,
   initialStagger = false,
   variantIndex = zoneIdx,
+  exclusions: readonly UiExclusionRect[] = [],
 ): EphemeralMotif {
   const zones: EphemeralZone[] = ['top-left', 'top-right', 'left-gutter', 'right-gutter', 'upper-band'];
-  const zone = zones[zoneIdx % zones.length]!;
-  let x: number;
-  let y: number;
-  let vx = (Math.random() - 0.5) * 4;
-  const vy = -4 - Math.random() * 6;
-
-  if (zone === 'top-left') {
-    x = 34 + Math.random() * Math.min(160, W * 0.16);
-    y = 74 + Math.random() * Math.min(120, H * 0.16);
-  } else if (zone === 'top-right') {
-    x = W - 34 - Math.random() * Math.min(160, W * 0.16);
-    y = 74 + Math.random() * Math.min(120, H * 0.16);
-  } else if (zone === 'left-gutter') {
-    x = 16 + Math.random() * Math.min(68, W * 0.065);
-    y = H * (0.28 + Math.random() * 0.52);
-    vx = (Math.random() - 0.5) * 1.8;
-  } else if (zone === 'right-gutter') {
-    x = W - 16 - Math.random() * Math.min(68, W * 0.065);
-    y = H * (0.28 + Math.random() * 0.52);
-    vx = (Math.random() - 0.5) * 1.8;
-  } else {
-    x = W * (0.22 + Math.random() * 0.56);
-    y = 72 + Math.random() * Math.min(80, H * 0.11);
-  }
+  const preferredZone = zones[zoneIdx % zones.length]!;
+  const scale = 0.78 + Math.random() * 0.42;
+  const spriteRadius = Math.max(20, 32 * scale);
+  const spawn = pickSafeMotifSpawn(preferredZone, W, H, spriteRadius, exclusions);
 
   const life = 7.5 + Math.random() * 5.5;
   return {
@@ -715,17 +678,17 @@ function buildEphemeralMotif(
     accent: ev.accent,
     sparkRgb: ev.sparkRgb,
     night: ev.night,
-    zone,
-    x,
-    y,
-    vx,
-    vy,
-    scale: 0.78 + Math.random() * 0.42,
+    zone: spawn.zone,
+    x: spawn.x,
+    y: spawn.y,
+    vx: spawn.vx,
+    vy: spawn.vy,
+    scale,
     rot: (Math.random() - 0.5) * 0.24,
     rotSpeed: (Math.random() - 0.5) * 0.06,
     age: initialStagger ? Math.random() * life : 0,
     life,
-    peakAlpha: 0.42 + Math.random() * 0.18,
+    peakAlpha: spawn.clear ? 0.42 + Math.random() * 0.18 : 0.16,
     phase: Math.random() * Math.PI * 2,
   };
 }
@@ -1571,59 +1534,57 @@ export function AtmosphereLayer({
     let uiExclusionRects: UiExclusionRect[] = [];
 
     const collectUiExclusionRects = () => {
-      const next: UiExclusionRect[] = [];
+      const raw: UiExclusionRect[] = [];
       for (let i = 0; i < physics.colliders.length; i++) {
         const col = physics.colliders[i]!;
         if (col.width < 24 || col.height < 18) continue;
         if (col.right < 0 || col.left > W || col.bottom < 0 || col.top > H) continue;
         if (col.width > W * 0.94 && col.height > H * 0.85) continue;
-        next.push({
-          left: col.left,
-          top: col.top,
-          width: col.width,
-          height: col.height,
-          radius: col.kind === 'circle' ? Math.min(col.width, col.height) * 0.5 : col.borderRadius,
-        });
+        raw.push(
+          expandExclusionRect(
+            {
+              left: col.left,
+              top: col.top,
+              width: col.width,
+              height: col.height,
+              radius: col.kind === 'circle' ? Math.min(col.width, col.height) * 0.5 : col.borderRadius,
+            },
+            3,
+          ),
+        );
       }
       if (typeof document !== 'undefined') {
         const nodes = document.querySelectorAll(UI_EXCLUSION_SELECTOR);
-        for (let i = 0; i < nodes.length && next.length < 96; i++) {
+        for (let i = 0; i < nodes.length && raw.length < 140; i++) {
           const el = nodes[i]!;
           if (el.hasAttribute('data-wfx-ignore') || el.closest('.wfx-basin-bar, [data-wfx-ignore]')) continue;
           const r = el.getBoundingClientRect();
-          if (r.width < 28 || r.height < 20) continue;
+          if (r.width < 24 || r.height < 18) continue;
           if (r.right < 0 || r.left > W || r.bottom < 0 || r.top > H) continue;
-          if (r.width > W * 0.94 && r.height > H * 0.85) continue;
-          let dup = false;
-          for (let j = 0; j < next.length; j++) {
-            const ex = next[j]!;
-            if (
-              Math.abs(ex.left - r.left) < 2 &&
-              Math.abs(ex.top - r.top) < 2 &&
-              Math.abs(ex.width - r.width) < 2 &&
-              Math.abs(ex.height - r.height) < 2
-            ) {
-              dup = true;
-              break;
-            }
-          }
-          if (dup) continue;
+          const isExplicitModal =
+            el.matches('[role="dialog"], [aria-modal="true"], dialog[open], [data-wfx-no-clip], [data-wfx-avoid]');
+          if (!isExplicitModal && r.width > W * 0.94 && r.height > H * 0.85) continue;
           const cs = window.getComputedStyle(el);
           if (cs.visibility === 'hidden' || cs.display === 'none' || Number(cs.opacity) <= 0.05) continue;
           const rawRad = parseFloat(cs.borderTopLeftRadius) || 0;
           const radius = cs.borderTopLeftRadius.includes('%')
             ? (rawRad / 100) * Math.min(r.width, r.height)
             : rawRad;
-          next.push({
-            left: r.left,
-            top: r.top,
-            width: r.width,
-            height: r.height,
-            radius: Math.min(radius, r.width * 0.5, r.height * 0.5),
-          });
+          raw.push(
+            expandExclusionRect(
+              {
+                left: r.left,
+                top: r.top,
+                width: r.width,
+                height: r.height,
+                radius: Math.min(radius, r.width * 0.5, r.height * 0.5),
+              },
+              3,
+            ),
+          );
         }
       }
-      uiExclusionRects = next;
+      uiExclusionRects = filterUiExclusionRects(raw, W, H, 48);
     };
 
     const markExclusionsDirty = () => {
@@ -1632,18 +1593,7 @@ export function AtmosphereLayer({
     window.addEventListener('scroll', markExclusionsDirty, { passive: true });
     window.addEventListener('resize', markExclusionsDirty, { passive: true });
 
-    const applyUiExclusionClip = () => {
-      if (uiExclusionRects.length === 0) return false;
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, 0, W, H);
-      for (let idx = 0; idx < uiExclusionRects.length; idx++) {
-        const r = uiExclusionRects[idx]!;
-        addRoundedRectPath(ctx, r.left, r.top, r.width, r.height, r.radius);
-      }
-      ctx.clip('evenodd');
-      return true;
-    };
+    const applyUiExclusionClip = () => clipOutsideUiRects(ctx, W, H, uiExclusionRects);
 
     // Reusable zero-allocation batch buffers for 240fps hot paths
     const dotWhiteDim: number[] = [];
@@ -2470,6 +2420,7 @@ export function AtmosphereLayer({
                 i + Math.floor(Math.random() * 5),
                 false,
                 nextVariantForEvent(ev.id),
+                uiExclusionRects,
               );
               continue;
             }
