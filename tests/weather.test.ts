@@ -110,6 +110,7 @@ import {
   selectCrystalHabitWeights,
   getTimeSlot,
   getBrandIconSvg,
+  buildFleetModalMarkup,
   buildUnifiedAttributionMarkup,
   compareAttributionSemver,
   WFX_VERSION,
@@ -3031,6 +3032,8 @@ describe('v1.16.0 granular leaf/snow stability and fleet pulse tracker', () => {
       sites: { total: 4, upToDate: 3, outOfDate: 1 },
       sessions: { total: 19, upToDate: 16, outOfDate: 3 },
     });
+    assert.ok(pulseMarkup.includes('<button type="button" class="fleet fleet--warn" data-ft-fleet-entry="weather-fx" aria-haspopup="dialog"'));
+    assert.equal(pulseMarkup.includes('<a class="fleet'), false);
     assert.ok(pulseMarkup.includes('4 sites &middot; 19 live &middot; 1 outdated'));
     assert.ok(pulseMarkup.includes('fleet--warn'));
     assert.ok(pulseMarkup.includes('Sites: 3 up to date, 1 outdated'));
@@ -3056,6 +3059,38 @@ describe('v1.16.0 granular leaf/snow stability and fleet pulse tracker', () => {
         { ts: 1797180000, sitesTotal: 3, sitesUpToDate: 2, sitesOutOfDate: 1, sessionsTotal: 12, sessionsUpToDate: 9, sessionsOutOfDate: 3 },
       ],
     };
+
+    const modalDark = buildFleetModalMarkup(entries[0]!, sampleStats, {
+      isDark: true,
+      hours: 24,
+      cacheBust: 12345,
+    });
+    assert.ok(modalDark.includes('role="dialog"'));
+    assert.ok(modalDark.includes('aria-modal="true"'));
+    assert.ok(modalDark.includes('data-ft-fleet-close="backdrop"'));
+    assert.ok(modalDark.includes('data-ft-fleet-close="button"'));
+    assert.ok(modalDark.includes('data-ft-fleet-hours="24"'));
+    assert.ok(modalDark.includes('data-ft-fleet-hours="168"'));
+    assert.ok(modalDark.includes('/graph.svg?theme=dark&amp;hours=24&amp;t=12345'));
+    assert.ok(modalDark.includes('2 up to date &middot; 1 outdated'));
+    assert.ok(modalDark.includes('9 up to date &middot; 3 outdated'));
+    assert.ok(modalDark.includes('v1.16.0 &middot; 2 sites &middot; 9 live'));
+    assert.ok(modalDark.includes('v1.15.0 &middot; 1 site &middot; 3 live'));
+    assert.equal(modalDark.includes('onerror='), false);
+
+    const modalLight = buildFleetModalMarkup(entries[0]!, sampleStats, {
+      isDark: false,
+      hours: 168,
+    });
+    assert.ok(modalLight.includes('/graph.svg?theme=light&amp;hours=168'));
+
+    const modalOffline = buildFleetModalMarkup(
+      { ...entries[0]!, pulseUrl: 'off' },
+      sampleStats,
+      { isDark: true, hours: 24 },
+    );
+    assert.equal(modalOffline.includes('<img class="chart"'), false);
+    assert.ok(modalOffline.includes('https://github.com/sworrl/weather-fx'));
 
     const badgeSvg = renderFleetBadgeSvg(sampleStats);
     assert.ok(badgeSvg.includes('<svg'));

@@ -45,22 +45,37 @@ interface FtAttributionRegistry {
   entries: Map<string, RegistryRecord>;
   host: HTMLElement | null;
   shadow: ShadowRoot | null;
+  modalHost: HTMLElement | null;
+  modalShadow: ShadowRoot | null;
+  openModalEntryId: string | null;
+  modalHours: 24 | 168;
   observer: MutationObserver | null;
   timer: number | null;
   render: () => void;
   ensureIntegrity: () => void;
+  openFleetModal: (entryId: string) => void;
+  closeFleetModal: () => void;
   register: (entry: FtAttributionEntry, isDark: boolean) => {
     updateTheme: (nextDark: boolean) => void;
     unregister: () => void;
   };
 }
 
+export interface FleetModalOptions {
+  readonly isDark: boolean;
+  readonly hours?: 24 | 168 | undefined;
+  readonly cacheBust?: string | number | undefined;
+}
+
 const REGISTRY_KEY = '__FT_ATTRIBUTION_REGISTRY__';
 const HOST_ATTR = 'data-ft-attribution-host';
+const MODAL_HOST_ATTR = 'data-ft-fleet-modal-host';
 const SHADOW_MAP = new WeakMap<HTMLElement, ShadowRoot>();
+const BOUND_PILL_SHADOWS = new WeakSet<ShadowRoot>();
 const UPDATE_CACHE_PREFIX = '__ft_attr_upd_v3_';
 const UPDATE_CHECK_TTL_MS = 10 * 60 * 1000;
 const PULSE_CHECK_INTERVAL_MS = 90 * 1000;
+const PULSE_MODAL_REFRESH_MS = 15 * 1000;
 
 function escHtml(raw: string): string {
   return String(raw).replace(/[&<>"]/g, (ch) => {
@@ -234,7 +249,6 @@ export function buildUnifiedAttributionMarkup(
           : idx === 0 || entry.id === 'weather-fx'
             ? pulseStats ?? null
             : null;
-      const pulseBase = normalizePulseBaseUrl(entry.pulseUrl ?? DEFAULT_FLEET_PULSE_URL);
       const verHtml = curVer
         ? `<span class="ver" title="Installed ${escHtml(entry.name)} v${escHtml(curVer)}">v${escHtml(curVer)}</span>`
         : '';
@@ -245,12 +259,12 @@ export function buildUnifiedAttributionMarkup(
         : '';
       const hasOutdated = Boolean(entryPulse && (entryPulse.sites.outOfDate > 0 || entryPulse.sessions.outOfDate > 0));
       const fleetHtml = entryPulse
-        ? `<a class="fleet${hasOutdated ? ' fleet--warn' : ''}" href="${escHtml(pulseBase ? `${pulseBase}/graph.svg` : `${entry.repoUrl}#live-fleet-tracker`)}" target="_blank" rel="noopener noreferrer" ` +
+        ? `<button type="button" class="fleet${hasOutdated ? ' fleet--warn' : ''}" data-ft-fleet-entry="${escHtml(entry.id)}" aria-haspopup="dialog" ` +
           `title="${escHtml(formatFleetSummary(entryPulse))} | Sites: ${entryPulse.sites.upToDate} up to date, ${entryPulse.sites.outOfDate} outdated | Sessions: ${entryPulse.sessions.upToDate} up to date, ${entryPulse.sessions.outOfDate} outdated (Latest v${escHtml(entryPulse.latestVersion)})">` +
           `<span class="fleet-dot" aria-hidden="true"></span>` +
           `<span>${entryPulse.sites.total} ${entryPulse.sites.total === 1 ? 'site' : 'sites'} &middot; ${entryPulse.sessions.total} live` +
           `${hasOutdated ? ` &middot; ${entryPulse.sites.outOfDate} outdated` : ''}</span>` +
-          `</a>`
+          `</button>`
         : '';
 
       return (
@@ -370,6 +384,9 @@ export function buildUnifiedAttributionMarkup(
         animation: ft-upd-pulse 1.8s ease-in-out infinite;
       }
       .fleet {
+        appearance: none;
+        -webkit-appearance: none;
+        margin: 0;
         display: inline-flex;
         align-items: center;
         gap: 4px;
@@ -383,6 +400,7 @@ export function buildUnifiedAttributionMarkup(
         font-weight: 600;
         line-height: 1.2;
         text-decoration: none;
+        cursor: pointer;
       }
       .fleet--warn {
         border-color: ${fleetWarnBorder};
@@ -391,6 +409,10 @@ export function buildUnifiedAttributionMarkup(
       }
       .fleet:hover {
         filter: brightness(1.12);
+      }
+      .fleet:focus-visible {
+        outline: 2px solid ${fleetBorder};
+        outline-offset: 2px;
       }
       .fleet-dot {
         width: 5px;
@@ -505,10 +527,412 @@ async function fetchJsonVersion(url: string): Promise<string | null> {
   }
 }
 
+function pulseStatsSignature(stats: FleetPulseStats | null | undefined): string {
+  if (!stats) return '';
+  const versions = (stats.versions ?? [])
+    .map((v) => `${v.version}:${v.sites}:${v.sessions}:${v.upToDate ? 1 : 0}`)
+    .join(',');
+  return [
+    stats.latestVersion,
+    stats.sites.total,
+    stats.sites.upToDate,
+    stats.sites.outOfDate,
+    stats.sessions.total,
+    stats.sessions.upToDate,
+    stats.sessions.outOfDate,
+    versions,
+  ].join('|');
+}
+
+export function buildFleetModalMarkup(
+  entry: FtAttributionEntry,
+  stats: FleetPulseStats,
+  options: FleetModalOptions,
+): string {
+  const isDark = options.isDark;
+  const theme = isDark ? 'dark' : 'light';
+  const hours: 24 | 168 = options.hours === 168 ? 168 : 24;
+  const pulseBase = normalizePulseBaseUrl(entry.pulseUrl ?? DEFAULT_FLEET_PULSE_URL);
+  const directGraphUrl = pulseBase
+    ? `${pulseBase}/graph.svg?theme=${theme}&hours=${hours}`
+    : `${entry.repoUrl}#live-fleet-tracker`;
+  const chartSrc = pulseBase
+    ? `${directGraphUrl}${options.cacheBust !== undefined ? `&t=${encodeURIComponent(String(options.cacheBust))}` : ''}`
+    : '';
+  const curVer = entry.currentVersion ? entry.currentVersion.trim().replace(/^v/i, '') : '';
+  const latestVer = stats.latestVersion.trim().replace(/^v/i, '');
+  const hasOutdated = stats.sites.outOfDate > 0 || stats.sessions.outOfDate > 0;
+
+  const scrim = isDark ? 'rgba(2, 6, 23, 0.72)' : 'rgba(15, 23, 42, 0.48)';
+  const surface = isDark ? '#0b1220' : '#f8fafc';
+  const cardBg = isDark ? '#0f172a' : '#ffffff';
+  const border = isDark ? 'rgba(148, 163, 184, 0.22)' : 'rgba(15, 23, 42, 0.14)';
+  const fg = isDark ? '#f1f5f9' : '#0f172a';
+  const muted = isDark ? '#94a3b8' : '#475569';
+  const accent = isDark ? '#38bdf8' : '#0284c7';
+  const ok = isDark ? '#34d399' : '#059669';
+  const okBg = isDark ? 'rgba(16, 185, 129, 0.14)' : 'rgba(5, 150, 105, 0.10)';
+  const okBorder = isDark ? 'rgba(52, 211, 153, 0.36)' : 'rgba(5, 150, 105, 0.28)';
+  const warn = isDark ? '#fbbf24' : '#b45309';
+  const warnBg = isDark ? 'rgba(245, 158, 11, 0.14)' : 'rgba(217, 119, 6, 0.10)';
+  const warnBorder = isDark ? 'rgba(251, 191, 36, 0.38)' : 'rgba(217, 119, 6, 0.32)';
+  const pillBg = isDark ? 'rgba(148, 163, 184, 0.12)' : 'rgba(15, 23, 42, 0.06)';
+  const activeTabBg = isDark ? 'rgba(56, 189, 248, 0.18)' : 'rgba(2, 132, 199, 0.12)';
+  const activeTabBorder = isDark ? 'rgba(56, 189, 248, 0.48)' : 'rgba(2, 132, 199, 0.38)';
+  const activeTabFg = isDark ? '#bae6fd' : '#0369a1';
+  const outdatedColor = hasOutdated ? warn : muted;
+  const dotColor = hasOutdated ? '#f59e0b' : '#10b981';
+
+  const installedBadge = curVer
+    ? `<span class="tag">Installed v${escHtml(curVer)}</span>`
+    : '';
+
+  const chartHtml = pulseBase
+    ? `<div class="chart-wrap">` +
+      `<img class="chart" src="${escHtml(chartSrc)}" alt="${escHtml(entry.name)} live fleet tracker graph (${hours}h)" loading="eager" decoding="async" />` +
+      `<div class="chart-fallback" hidden>Live SVG chart could not be loaded on this page. Use the direct chart link below.</div>` +
+      `</div>`
+    : '';
+
+  const versionsHtml =
+    stats.versions && stats.versions.length > 0
+      ? `<div class="versions">` +
+        stats.versions
+          .map((row) => {
+            const ver = row.version.trim().replace(/^v/i, '');
+            const cls = row.upToDate ? 'ver-chip ver-chip--ok' : 'ver-chip ver-chip--warn';
+            return (
+              `<span class="${cls}">` +
+              `<span class="ver-dot" aria-hidden="true"></span>` +
+              `<span>v${escHtml(ver)} &middot; ${row.sites} ${row.sites === 1 ? 'site' : 'sites'} &middot; ${row.sessions} live</span>` +
+              `</span>`
+            );
+          })
+          .join('') +
+        `</div>`
+      : '';
+
+  const openSvgLink = pulseBase
+    ? `<a class="foot-link" href="${escHtml(directGraphUrl)}" target="_blank" rel="noopener noreferrer">Open SVG</a>`
+    : '';
+
+  return `
+    <style>
+      :host {
+        all: initial;
+        position: fixed !important;
+        inset: 0 !important;
+        z-index: 2147483647 !important;
+        display: block !important;
+      }
+      *, *::before, *::after {
+        box-sizing: border-box;
+      }
+      .backdrop {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+        background: ${scrim};
+        backdrop-filter: blur(6px);
+        -webkit-backdrop-filter: blur(6px);
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        color: ${fg};
+      }
+      .dialog {
+        width: min(780px, 100%);
+        max-height: min(90vh, 760px);
+        overflow-y: auto;
+        border-radius: 14px;
+        border: 1px solid ${border};
+        background: ${surface};
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.42);
+        padding: 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      .header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .title-wrap {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+      .status-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 9999px;
+        background: ${dotColor};
+        flex-shrink: 0;
+      }
+      h2 {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 700;
+        line-height: 1.2;
+        letter-spacing: -0.01em;
+        color: ${fg};
+      }
+      .tag {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 7px;
+        border-radius: 9999px;
+        border: 1px solid ${border};
+        background: ${pillBg};
+        color: ${muted};
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 10px;
+        font-weight: 600;
+        line-height: 1.2;
+      }
+      .controls {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .range-btn {
+        appearance: none;
+        -webkit-appearance: none;
+        margin: 0;
+        padding: 4px 9px;
+        border-radius: 8px;
+        border: 1px solid ${border};
+        background: ${cardBg};
+        color: ${muted};
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1.2;
+        cursor: pointer;
+      }
+      .range-btn[aria-pressed="true"] {
+        border-color: ${activeTabBorder};
+        background: ${activeTabBg};
+        color: ${activeTabFg};
+      }
+      .range-btn:hover {
+        filter: brightness(1.08);
+      }
+      .close {
+        appearance: none;
+        -webkit-appearance: none;
+        margin: 0;
+        width: 28px;
+        height: 28px;
+        border-radius: 8px;
+        border: 1px solid ${border};
+        background: ${cardBg};
+        color: ${fg};
+        font-size: 18px;
+        line-height: 1;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+      }
+      .close:hover {
+        filter: brightness(1.1);
+      }
+      .range-btn:focus-visible,
+      .close:focus-visible,
+      .foot-link:focus-visible {
+        outline: 2px solid ${accent};
+        outline-offset: 2px;
+      }
+      .kpis {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+        gap: 10px;
+      }
+      .kpi {
+        border-radius: 10px;
+        border: 1px solid ${border};
+        background: ${cardBg};
+        padding: 10px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+      .kpi-label {
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.05em;
+        text-transform: uppercase;
+        color: ${muted};
+      }
+      .kpi-value {
+        font-size: 20px;
+        font-weight: 800;
+        line-height: 1.2;
+        color: ${fg};
+      }
+      .kpi-value--accent { color: ${accent}; }
+      .kpi-value--ok { color: ${ok}; }
+      .kpi-value--outdated { color: ${outdatedColor}; }
+      .kpi-sub {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 10px;
+        color: ${muted};
+        line-height: 1.3;
+      }
+      .chart-wrap {
+        border-radius: 10px;
+        border: 1px solid ${border};
+        background: ${cardBg};
+        padding: 8px;
+        overflow: hidden;
+      }
+      .chart {
+        display: block;
+        width: 100%;
+        height: auto;
+        border-radius: 6px;
+      }
+      .chart-fallback {
+        padding: 20px 12px;
+        text-align: center;
+        font-size: 12px;
+        color: ${muted};
+      }
+      .versions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .ver-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 3px 8px;
+        border-radius: 9999px;
+        border: 1px solid ${border};
+        background: ${cardBg};
+        color: ${fg};
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 10.5px;
+        font-weight: 600;
+        line-height: 1.2;
+      }
+      .ver-chip--ok {
+        border-color: ${okBorder};
+        background: ${okBg};
+        color: ${ok};
+      }
+      .ver-chip--warn {
+        border-color: ${warnBorder};
+        background: ${warnBg};
+        color: ${warn};
+      }
+      .ver-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 9999px;
+        background: currentColor;
+      }
+      .footer {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding-top: 2px;
+        border-top: 1px solid ${border};
+      }
+      .hint {
+        font-size: 11px;
+        color: ${muted};
+      }
+      .links {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .foot-link {
+        color: ${accent};
+        font-size: 11px;
+        font-weight: 600;
+        text-decoration: none;
+      }
+      .foot-link:hover {
+        text-decoration: underline;
+      }
+    </style>
+    <div class="backdrop" data-ft-fleet-close="backdrop">
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="ft-fleet-modal-title">
+        <div class="header">
+          <div class="title-wrap">
+            <span class="status-dot" aria-hidden="true"></span>
+            <h2 id="ft-fleet-modal-title">${escHtml(entry.name)} Live Fleet</h2>
+            <span class="tag">Latest v${escHtml(latestVer)}</span>
+            ${installedBadge}
+          </div>
+          <div class="controls">
+            <button type="button" class="range-btn" data-ft-fleet-hours="24" aria-pressed="${hours === 24}">24h</button>
+            <button type="button" class="range-btn" data-ft-fleet-hours="168" aria-pressed="${hours === 168}">7d</button>
+            <button type="button" class="close" data-ft-fleet-close="button" aria-label="Close fleet tracker">&times;</button>
+          </div>
+        </div>
+        <div class="kpis">
+          <div class="kpi">
+            <span class="kpi-label">Sites</span>
+            <span class="kpi-value kpi-value--accent">${stats.sites.total}</span>
+            <span class="kpi-sub">${stats.sites.upToDate} up to date &middot; ${stats.sites.outOfDate} outdated</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">Live Sessions</span>
+            <span class="kpi-value">${stats.sessions.total}</span>
+            <span class="kpi-sub">${stats.sessions.upToDate} up to date &middot; ${stats.sessions.outOfDate} outdated</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">Up to Date</span>
+            <span class="kpi-value kpi-value--ok">${stats.sites.upToDate} ${stats.sites.upToDate === 1 ? 'site' : 'sites'}</span>
+            <span class="kpi-sub">${stats.sessions.upToDate} ${stats.sessions.upToDate === 1 ? 'session' : 'sessions'}</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-label">Outdated</span>
+            <span class="kpi-value kpi-value--outdated">${stats.sites.outOfDate} ${stats.sites.outOfDate === 1 ? 'site' : 'sites'}</span>
+            <span class="kpi-sub">${stats.sessions.outOfDate} ${stats.sessions.outOfDate === 1 ? 'session' : 'sessions'}</span>
+          </div>
+        </div>
+        ${chartHtml}
+        ${versionsHtml}
+        <div class="footer">
+          <span class="hint">Press Esc or click outside to close</span>
+          <div class="links">
+            ${openSvgLink}
+            <a class="foot-link" href="${escHtml(entry.repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function applyMandatoryModalHostStyles(el: HTMLElement): void {
+  el.setAttribute(MODAL_HOST_ATTR, '1');
+  el.setAttribute('data-wfx-ignore', '1');
+  el.style.setProperty('position', 'fixed', 'important');
+  el.style.setProperty('inset', '0', 'important');
+  el.style.setProperty('z-index', '2147483647', 'important');
+  el.style.setProperty('display', 'block', 'important');
+  el.style.setProperty('pointer-events', 'auto', 'important');
+}
+
 function getOrCreateRegistry(): FtAttributionRegistry {
   const g = globalThis as unknown as Record<string, unknown>;
   const existing = g[REGISTRY_KEY] as FtAttributionRegistry | undefined;
-  if (existing && typeof existing.register === 'function' && existing.version >= 3) {
+  if (existing && typeof existing.register === 'function' && existing.version >= 4) {
     return existing;
   }
 
@@ -521,11 +945,148 @@ function getOrCreateRegistry(): FtAttributionRegistry {
         isDark: rec.isDark,
         latestVersion: rec.latestVersion ?? null,
         checkedAt: rec.checkedAt ?? 0,
+        pulseStats: rec.pulseStats ?? null,
+        pulseCheckedAt: rec.pulseCheckedAt ?? 0,
       });
     }
     if (existing.observer) existing.observer.disconnect();
     if (existing.timer !== null && typeof window !== 'undefined') window.clearInterval(existing.timer);
+    if (typeof existing.closeFleetModal === 'function') existing.closeFleetModal();
   }
+
+  let previousFocus: HTMLElement | null = null;
+  let modalCacheBust = 0;
+  let lastModalRenderKey = '';
+
+  const resolveDarkMode = (): boolean => {
+    for (const rec of entries.values()) {
+      if (rec.isDark) return true;
+    }
+    return false;
+  };
+
+  const cleanupModalHosts = (activeHost: HTMLElement | null) => {
+    if (typeof document === 'undefined') return;
+    const nodes = document.querySelectorAll(`[${MODAL_HOST_ATTR}="1"]`);
+    nodes.forEach((node) => {
+      if (node !== activeHost && node.parentNode) {
+        node.parentNode.removeChild(node);
+      }
+    });
+  };
+
+  const onModalKeyDown = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeFleetModal();
+    }
+  };
+
+  const closeFleetModal = () => {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('keydown', onModalKeyDown, true);
+    }
+    if (reg.modalHost?.parentNode) {
+      reg.modalHost.parentNode.removeChild(reg.modalHost);
+    }
+    cleanupModalHosts(null);
+    reg.modalHost = null;
+    reg.modalShadow = null;
+    reg.openModalEntryId = null;
+    lastModalRenderKey = '';
+    const toFocus = previousFocus;
+    previousFocus = null;
+    if (toFocus && typeof document !== 'undefined' && document.contains(toFocus)) {
+      try {
+        toFocus.focus();
+      } catch {
+        // Ignore focus restoration errors on detached or non-focusable elements
+      }
+    }
+  };
+
+  const renderModal = (focusClose = false, forceCacheBust = false) => {
+    if (typeof document === 'undefined' || !reg.openModalEntryId) return;
+    const rec = entries.get(reg.openModalEntryId);
+    if (!rec || !rec.pulseStats) {
+      closeFleetModal();
+      return;
+    }
+    if (!reg.modalHost || !reg.modalShadow || !document.contains(reg.modalHost)) {
+      const host = document.createElement('div');
+      applyMandatoryModalHostStyles(host);
+      const shadow = host.attachShadow({ mode: 'closed' });
+      shadow.addEventListener('click', (ev) => {
+        const target = ev.target instanceof Element ? ev.target : null;
+        if (!target) return;
+        if (target.getAttribute('data-ft-fleet-close') === 'backdrop' || target.closest('[data-ft-fleet-close="button"]')) {
+          ev.preventDefault();
+          closeFleetModal();
+          return;
+        }
+        const hoursBtn = target.closest('[data-ft-fleet-hours]');
+        if (hoursBtn) {
+          const nextHours: 24 | 168 = hoursBtn.getAttribute('data-ft-fleet-hours') === '168' ? 168 : 24;
+          if (reg.modalHours !== nextHours) {
+            reg.modalHours = nextHours;
+            renderModal(false, true);
+          }
+        }
+      });
+      reg.modalHost = host;
+      reg.modalShadow = shadow;
+      (document.body || document.documentElement).appendChild(host);
+    }
+    cleanupModalHosts(reg.modalHost);
+
+    const isDark = resolveDarkMode();
+    if (forceCacheBust || !modalCacheBust) {
+      modalCacheBust = Date.now();
+    }
+    const renderKey = `${reg.openModalEntryId}|${isDark ? 1 : 0}|${reg.modalHours}|${pulseStatsSignature(rec.pulseStats)}|${modalCacheBust}`;
+    if (renderKey !== lastModalRenderKey) {
+      lastModalRenderKey = renderKey;
+      reg.modalShadow.innerHTML = buildFleetModalMarkup(rec.entry, rec.pulseStats, {
+        isDark,
+        hours: reg.modalHours,
+        cacheBust: modalCacheBust,
+      });
+      const chartImg = reg.modalShadow.querySelector('img.chart');
+      const fallback = reg.modalShadow.querySelector('.chart-fallback');
+      if (chartImg && fallback) {
+        chartImg.addEventListener('error', () => {
+          chartImg.setAttribute('hidden', '');
+          fallback.removeAttribute('hidden');
+        });
+      }
+    }
+
+    if (focusClose) {
+      const closeBtn = reg.modalShadow.querySelector('[data-ft-fleet-close="button"]') as HTMLElement | null;
+      if (closeBtn) {
+        try {
+          closeBtn.focus();
+        } catch {
+          // Ignore focus errors in restricted environments
+        }
+      }
+    }
+  };
+
+  const openFleetModal = (entryId: string) => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const rec = entries.get(entryId);
+    if (!rec || !rec.pulseStats) return;
+    if (reg.openModalEntryId !== entryId) {
+      previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
+    reg.openModalEntryId = entryId;
+    window.removeEventListener('keydown', onModalKeyDown, true);
+    window.addEventListener('keydown', onModalKeyDown, true);
+    renderModal(true, true);
+    checkEntryPulse(rec, PULSE_MODAL_REFRESH_MS);
+  };
 
   const syncLegacyAttrs = (host: HTMLElement) => {
     for (const rec of entries.values()) {
@@ -553,9 +1114,24 @@ function getOrCreateRegistry(): FtAttributionRegistry {
     });
   };
 
+  const bindPillShadowEvents = (shadow: ShadowRoot) => {
+    if (BOUND_PILL_SHADOWS.has(shadow)) return;
+    BOUND_PILL_SHADOWS.add(shadow);
+    shadow.addEventListener('click', (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      const btn = target?.closest('button.fleet[data-ft-fleet-entry]') as HTMLElement | null;
+      if (!btn) return;
+      const entryId = btn.getAttribute('data-ft-fleet-entry');
+      if (!entryId) return;
+      ev.preventDefault();
+      openFleetModal(entryId);
+    });
+  };
+
   const render = () => {
     if (typeof document === 'undefined') return;
     if (entries.size === 0) {
+      closeFleetModal();
       if (reg.observer) {
         reg.observer.disconnect();
         reg.observer = null;
@@ -598,27 +1174,36 @@ function getOrCreateRegistry(): FtAttributionRegistry {
       }
     }
 
+    bindPillShadowEvents(reg.shadow);
     cleanupDuplicateOrLegacyHosts(reg.host);
 
     const activeEntries: FtAttributionEntry[] = [];
     const latestVersions = new Map<string, string | null | undefined>();
     const pulseMap = new Map<string, FleetPulseStats | null | undefined>();
-    let resolvedDark = false;
+    const resolvedDark = resolveDarkMode();
     for (const rec of entries.values()) {
       activeEntries.push(rec.entry);
       latestVersions.set(rec.entry.id, rec.latestVersion);
       pulseMap.set(rec.entry.id, rec.pulseStats);
-      if (rec.isDark) resolvedDark = true;
     }
     reg.shadow.innerHTML = buildUnifiedAttributionMarkup(activeEntries, resolvedDark, latestVersions, pulseMap);
+
+    if (reg.openModalEntryId) {
+      const modalRec = entries.get(reg.openModalEntryId);
+      if (!modalRec || !modalRec.pulseStats) {
+        closeFleetModal();
+      } else {
+        renderModal(false, false);
+      }
+    }
   };
 
-  const checkEntryPulse = (rec: RegistryRecord) => {
+  const checkEntryPulse = (rec: RegistryRecord, minIntervalMs = PULSE_CHECK_INTERVAL_MS) => {
     const e = rec.entry;
     if (typeof window === 'undefined' || e.disablePulse || !e.pulseUrl || !e.currentVersion) return;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     const now = Date.now();
-    if (rec.pulseChecking || (rec.pulseCheckedAt && now - rec.pulseCheckedAt < PULSE_CHECK_INTERVAL_MS)) return;
+    if (rec.pulseChecking || (rec.pulseCheckedAt && now - rec.pulseCheckedAt < minIntervalMs)) return;
 
     rec.pulseChecking = true;
     rec.pulseCheckedAt = now;
@@ -738,14 +1323,20 @@ function getOrCreateRegistry(): FtAttributionRegistry {
   };
 
   const reg: FtAttributionRegistry = {
-    version: 3,
+    version: 4,
     entries,
     host: null,
     shadow: null,
+    modalHost: null,
+    modalShadow: null,
+    openModalEntryId: null,
+    modalHours: 24,
     observer: null,
     timer: null,
     render,
     ensureIntegrity,
+    openFleetModal,
+    closeFleetModal,
     register(entry, isDark) {
       const prev = entries.get(entry.id);
       let rec: RegistryRecord;
